@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/adi,adv7401.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Analog Devices ADV7401 Video Decoder
+
+maintainers:
+  - Jorge Casanova <jorge.casanova@polycom.com>
+
+description: |
+  The ADV7401 decodes analogue video (composite, S-Video, component and
+  VGA) and delivers it as digital RGB.  It is the decoder of the
+  cameras of the Polycom HDX.
+
+  The registers of the "video adjustment" block (the ones that hold the
+  brightness, the contrast, the saturation and the hue) are properties
+  of the device tree, because the revision of the chip that the
+  equipment carries is not documented and the firmware of the vendor
+  never programs them.
+
+properties:
+  compatible:
+    const: adi,adv7401
+
+  reg:
+    maxItems: 1
+
+  adi,brightness-reg:
+    maxItems: 1
+    description:
+      Address of the register that holds the brightness (the control
+      V4L2_CID_BRIGHTNESS).
+
+  adi,contrast-reg:
+    maxItems: 1
+    description:
+      Address of the register that holds the contrast (the control
+      V4L2_CID_CONTRAST).
+
+  adi,saturation-reg:
+    maxItems: 1
+    description:
+      Address of the register that holds the saturation (the control
+      V4L2_CID_SATURATION).
+
+  adi,hue-reg:
+    maxItems: 1
+    description:
+      Address of the register that holds the hue (the control
+      V4L2_CID_HUE).
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        adv7401: adv7401@20 {
+            compatible = "adi,adv7401";
+            reg = <0x20>;
+            adi,brightness-reg = <0x0f>;
+            adi,contrast-reg = <0x10>;
+            adi,saturation-reg = <0x11>;
+            adi,hue-reg = <0x12>;
+        };
+    };

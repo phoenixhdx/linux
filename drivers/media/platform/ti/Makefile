@@ -6,3 +6,5 @@ obj-y += davinci/
 obj-y += j721e-csi2rx/
 obj-y += omap/
 obj-y += omap3isp/
+obj-$(CONFIG_VIDEO_TI_DM642_LINK) += ti_dm642_link.o
+obj-$(CONFIG_VIDEO_TI_DM642_LINK_COMPAT) += ti_dm642_link_compat.o

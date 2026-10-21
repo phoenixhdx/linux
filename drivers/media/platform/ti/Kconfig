@@ -79,3 +79,31 @@ source "drivers/media/platform/ti/am437x/Kconfig"
 source "drivers/media/platform/ti/davinci/Kconfig"
 source "drivers/media/platform/ti/omap/Kconfig"
 source "drivers/media/platform/ti/omap3isp/Kconfig"
+
+config VIDEO_TI_DM642_LINK
+	tristate "Host side of the PCI link of the TMS320DM642"
+	depends on PCI
+	depends on OF || COMPILE_TEST
+	help
+	  Support for the host side of the PCI link of the TMS320DM642, the
+	  video processor of the Polycom HDX terminal.  The driver programs
+	  the configuration of the processor (the memory interface and the
+	  cache), the page of the memory that the host sees and the master
+	  of the processor, so that the frames can be moved to the memory
+	  of another device of the bus without the CPU in the middle.
+
+	  The device is a PCI device (104c:9065) and the driver is a plain
+	  PCI driver.
+
+config VIDEO_TI_DM642_LINK_COMPAT
+	tristate "Legacy nodes of the PCI link of the TMS320DM642"
+	depends on VIDEO_TI_DM642_LINK
+	help
+	  Publish the names of the devices that the factory firmware of the
+	  Polycom HDX expects, /dev/dsp/sdramN and /dev/dsp/mmioN, with
+	  the ioctls of the ipc.ko of the factory, so that the vload and the
+	  avc of the firmware run on the guest without being modified.
+
+	  The API of the driver is the one of /dev/dm642N and this layer is
+	  only a convenience: it can be left out of the build.
+

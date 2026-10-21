@@ -477,7 +477,8 @@ static int __init rmem_cma_setup(struct reserved_mem *rmem)
 
 	err = cma_init_reserved_mem(rmem->base, rmem->size, 0, rmem->name, &cma);
 	if (err) {
-		pr_err("Reserved memory: unable to setup CMA region\n");
+		pr_err("Reserved memory: unable to setup CMA region (err %d, base %pa, size %ld)\n",
+		       err, &rmem->base, (long)rmem->size);
 		return err;
 	}
 

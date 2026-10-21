@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/polycom,hdx-video.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Polycom HDX Video Capture
+
+maintainers:
+  - Jorge Casanova <jorge.casanova@polycom.com>
+
+description: |
+  The capture node of the cameras of the Polycom HDX.  It is the V4L2
+  video device of the chain of the cameras and the owner of the media
+  controller of that chain.
+
+  The node names the chips of the chain with phandles: the amplifiers
+  (the THS7303), the decoders (the ADV7401) and the input crossbar (the
+  Knute).  The subdevices are bound with the asynchronous subdevice API
+  of V4L2 (v4l2-async), which is what makes the media controller know
+  the topology.
+
+properties:
+  compatible:
+    const: polycom,hdx-video
+
+  polycom,ths7303-0:
+    maxItems: 1
+    description:
+      Phandle of the amplifier (the THS7303) of the first camera
+      HDCI/BNC.
+
+  polycom,adv7401-0:
+    maxItems: 1
+    description:
+      Phandle of the decoder (the ADV7401) of the first camera HDCI/BNC.
+
+  polycom,ths7303-1:
+    maxItems: 1
+    description:
+      Phandle of the amplifier (the THS7303) of the second camera
+      HDCI/BNC.
+
+  polycom,adv7401-1:
+    maxItems: 1
+    description:
+      Phandle of the decoder (the ADV7401) of the second camera
+      HDCI/BNC.
+
+  polycom,knute:
+    maxItems: 1
+    description:
+      Phandle of the input crossbar (the Knute).
+
+required:
+  - compatible
+  - polycom,knute
+
+additionalProperties: false
+
+examples:
+  - |
+    hdx-video {
+        compatible = "polycom,hdx-video";
+        polycom,ths7303-0 = <&ths7303_cam1>;
+        polycom,adv7401-0 = <&adv7401_cam1>;
+        polycom,ths7303-1 = <&ths7303_cam2>;
+        polycom,adv7401-1 = <&adv7401_cam2>;
+        polycom,knute = <&knute>;
+    };

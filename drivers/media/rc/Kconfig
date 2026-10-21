@@ -191,6 +191,20 @@ config IR_GPIO_TX
 	   To compile this driver as a module, choose M here: the module will
 	   be called gpio-ir-tx.
 
+config IR_HDX
+	tristate "Polycom HDX infrared remote control"
+	depends on OF && HAS_IOMEM
+	help
+	  Say Y here if you want to use the infrared remote control of a
+	  Polycom HDX video conferencing system.  The receiver is the control
+	  FPGA, which decodes the remote and reports the key code in one of
+	  its registers.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called hdx-ir.
+
+	  If you're not sure, select N here
+
 config IR_HIX5HD2
 	tristate "Hisilicon hix5hd2 IR remote control"
 	depends on (OF && HAS_IOMEM) || COMPILE_TEST

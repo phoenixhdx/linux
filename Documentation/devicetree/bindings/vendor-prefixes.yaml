@@ -1170,6 +1170,8 @@ patternProperties:
     description: PocketBook International SA
   "^polaroid,.*":
     description: Polaroid Corporation
+  "^polycom,.*":
+    description: Polycom Corporation
   "^polyhex,.*":
     description: Polyhex Technology Co. Ltd.
   "^portwell,.*":

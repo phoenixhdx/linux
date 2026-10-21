@@ -13,6 +13,11 @@ obj-y += atmel/
 obj-y += broadcom/
 obj-y += cadence/
 obj-y += chips-media/
+obj-$(CONFIG_VIDEO_TI_DAVINCI_HD) += ti_davinci_hd/
+obj-$(CONFIG_VIDEO_HDX_JCCP) += hdx/
+obj-$(CONFIG_VIDEO_HDX_KNUTE) += hdx/
+obj-$(CONFIG_VIDEO_HDX_VCAP) += hdx/
+
 obj-y += imagination/
 obj-y += intel/
 obj-y += marvell/

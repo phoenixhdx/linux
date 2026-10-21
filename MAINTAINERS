@@ -11101,6 +11101,20 @@ F:	drivers/gpu/drm/ci/xfails/powervr*
 F:	drivers/gpu/drm/imagination/
 F:	include/uapi/drm/pvr_drm.h
 
+POLYCOM HDX INFRARED REMOTE CONTROL
+M:	Polycom HDX Linux bring-up
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/rc/hdx-ir.c
+
+POLYCOM HDX TI DAVINCI-HD VIDEO ACCELERATOR
+M:	Polycom HDX Linux bring-up
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/platform/ti_davinci_hd/
+F:	Documentation/devicetree/bindings/media/ti,davinci-hd.yaml
+F:	include/uapi/linux/ti_davinci_hd.h
+
 IMON SOUNDGRAPH USB IR RECEIVER
 M:	Sean Young <sean@mess.org>
 L:	linux-media@vger.kernel.org

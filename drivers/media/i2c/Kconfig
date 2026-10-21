@@ -1561,6 +1561,18 @@ config VIDEO_THS7303
 	  To compile this driver as a module, choose M here: the
 	  module will be called ths7303.
 
+config VIDEO_ADV7401
+	tristate "ADV7401 Video Decoder"
+	depends on VIDEO_DEV && I2C
+	select V4L2_ASYNC
+	help
+	  Support for the Analog Devices ADV7401 video decoder, the
+	  decoder of the analogue video (component, S-Video, composite and
+	  VGA) of the cameras of the Polycom HDX.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called adv7401.
+
 endmenu
 
 #

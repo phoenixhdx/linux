@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/polycom,hdx-knute.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Polycom HDX Knute Input Crossbar
+
+maintainers:
+  - Jorge Casanova <jorge.casanova@polycom.com>
+
+description: |
+  The Knute is the FPGA of the video input of the Polycom HDX.  It has
+  four input channels (the ones of the cameras), it routes the selected
+  channel to the DSP and it counts the lines of every channel, which is
+  the mechanism of detection of the signal of the equipment.
+
+  The chip is an I2C device with a file of one byte registers and an
+  autoincrementing pointer.
+
+properties:
+  compatible:
+    const: polycom,hdx-knute
+
+  reg:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        knute: knute@5a {
+            compatible = "polycom,hdx-knute";
+            reg = <0x5a>;
+        };
+    };

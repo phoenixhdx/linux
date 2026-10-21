@@ -605,6 +605,21 @@ config SND_FM801_TEA575X_BOOL
 	  FM801 chip with a TEA5757 tuner (MediaForte SF256-PCS, SF256-PCP and
 	  SF64-PCR) into the snd-fm801 driver.
 
+config SND_HDX_TRIMEDIA
+	tristate "Philips/NXP TriMedia audio accelerator (Polycom HDX)"
+	select SND_PCM
+	help
+	  Say Y here to include support for the TriMedia audio accelerator
+	  of the Polycom HDX 7000 (PCI ID 1131:5406).
+
+	  The TriMedia is the DSP that owns the audio of the HDX: it mixes
+	  the microphones of the bus CLink2 and encodes the audio that the
+	  host exchanges with it.  The host has no audio controller of its
+	  own, so this is a plain PCM card.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called snd-hdx-trimedia.
+
 config SND_HDSP
 	tristate "RME Hammerfall DSP Audio"
 	select FW_LOADER

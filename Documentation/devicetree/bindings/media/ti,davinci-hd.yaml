@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/ti,davinci-hd.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: TI DaVinci-HD Video Accelerator
+
+maintainers:
+  - Jorge Casanova <jorge.casanova@polycom.com>
+
+description:
+  The DaVinci-HD is the video accelerator of the Polycom HDX 7000: the
+  codec engine that decodes the frames of the cameras of the board.  It
+  is a PCI device (the PCI ID 104c:b002) with five windows:
+
+    BAR0  32 KiB   the register file of the VPE (the video processing
+                   engine: the scaler and the colour space converter)
+    BAR1  32 KiB   the second half of the register file of the VPE
+    BAR2   4 MiB   the host interface: the doorbells and the path of the
+                   copy between the DDR of the SoC and the SDRAM of the DSP
+    BAR3 128 KiB   the register block of the VPDMA (the engine of DMA)
+    BAR4 256 MiB   the SDRAM of the DSP
+
+  The driver is the one of the node: it binds the PCI device (the
+  compatible is only informative, the driver matches the PCI ID) and it
+  exposes the engine as a memory-to-memory codec of V4L2 and as a
+  character device (/dev/davinci_hdN) with the state of the engine and with
+  the buffer of scanout.
+
+  The node describes the three instances of the board at once: the host of
+  the PCI of the MPC83xx does not create a node for each PCI device, so
+  the properties below are the ones of the block of video of the board.
+
+properties:
+  compatible:
+    const: ti,davinci-hd
+
+  reg:
+    maxItems: 5
+    description:
+      The five windows of the device, in the order of the BARs: the
+      register file of the VPE, the second half of it, the host
+      interface, the register block of the VPDMA and the SDRAM of the DSP.
+
+  ti,scanout-buffer-size:
+    description:
+      The size in bytes of the buffer of scanout, the memory of the DDR of
+      the SoC where the decoded frames land.  That buffer is the contract
+      with the other drivers of the video path of the board (the DRM and
+      the media link bridge): it is exported as a dma-buf and its address
+      is published, so that the frame can reach the memory of video of the
+      FPGA without passing through the CPU.
+
+      If it is not there, the driver uses a frame of 1920x1080 in NV12.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    davinci-hd@c0000 {
+        compatible = "ti,davinci-hd";
+        reg = <0x0 0x73c00000 0x0 0x8000>,
+              <0x0 0x73c08000 0x0 0x8000>,
+              <0x0 0x73800000 0x0 0x400000>,
+              <0x0 0xb0000000 0x0 0x20000>,
+              <0x0 0x80000000 0x0 0x10000000>;
+        ti,scanout-buffer-size = <0x00300000>;
+    };
+...

@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/of_platform.h>
 #include <linux/pci.h>
+#include <linux/timer.h>
 
 #include <asm/debug.h>
 #include <asm/io.h>
@@ -55,6 +56,61 @@ void __noreturn mpc83xx_restart(char *cmd)
 
 	for (;;) ;
 }
+
+/*
+ * Early System Watchdog servicing.
+ *
+ * The MPC834x System Watchdog, once enabled by the boot ROM / U-Boot (which is
+ * the case on the Polycom HDX), fires a hard reset ~16 s after its last service
+ * unless it is pinged with the 0x556c/0xaa39 sequence to SWSRR.  The in-tree
+ * mpc8xxx_wdt driver only pings from its probe(), which runs at device_initcall
+ * level; on the HDX's slow 400 MHz e300 that is reached well past 16 s into
+ * boot, so the board resets before the driver ever runs.
+ *
+ * The vendor 2.6.33 kernel avoids this by feeding the watchdog from the kernel
+ * much earlier.  Replicate that: ping it from a periodic kernel timer started
+ * at arch_initcall time (long before the device_initcalls), so the dog stays
+ * fed from early boot until the wdt driver / userspace takes over.  Both paths
+ * write the same service sequence, so this never conflicts with the driver.
+ */
+#define SWDT_OFFSET	0x200
+#define SWDT_SWCRR	0x04
+#define SWDT_SWSRR	0x0e
+#define SWDT_SWCRR_SWEN	0x00000004
+#define SWDT_PING_SECS	8
+
+static void __iomem *swdt_base;
+static struct timer_list swdt_timer;
+
+static void mpc83xx_swdt_ping(struct timer_list *unused)
+{
+	/* Service sequence: keeps the counter from reaching 0 (reset). */
+	out_be16(swdt_base + SWDT_SWSRR, 0x556c);
+	out_be16(swdt_base + SWDT_SWSRR, 0xaa39);
+	mod_timer(&swdt_timer, jiffies + SWDT_PING_SECS * HZ);
+}
+
+static int __init mpc83xx_swdt_init(void)
+{
+	swdt_base = ioremap(get_immrbase() + SWDT_OFFSET, 0x10);
+	if (!swdt_base)
+		return 0;
+
+	/* Only feed it if firmware actually turned it on. */
+	if (!(in_be32(swdt_base + SWDT_SWCRR) & SWDT_SWCRR_SWEN)) {
+		iounmap(swdt_base);
+		swdt_base = NULL;
+		return 0;
+	}
+
+	pr_info("mpc83xx: System Watchdog enabled by firmware; feeding it from "
+		"the kernel every %d s until the wdt driver takes over\n",
+		SWDT_PING_SECS);
+	timer_setup(&swdt_timer, mpc83xx_swdt_ping, 0);
+	mpc83xx_swdt_ping(&swdt_timer);
+	return 0;
+}
+arch_initcall(mpc83xx_swdt_init);
 
 long __init mpc83xx_time_init(void)
 {

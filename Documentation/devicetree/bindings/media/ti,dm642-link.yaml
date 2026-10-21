@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/ti,dm642-link.yaml#
+$schema: http://devicetree.org/schemas/dt-schema.yaml#
+
+title: Texas Instruments TMS320DM642 PCI link
+
+maintainers:
+  - Polycom HDX clean-room reimplementation <hdx@example.com>
+
+description:
+  The TMS320DM642 is the video processor of the Polycom HDX terminal.  It
+  is a PCI device (104c:9065) with a DMA engine of its own, so it can move
+  the frames between its own memory and the memory of another device of
+  the bus without the CPU in the middle.
+
+  The host side of the link publishes two windows of memory:
+
+    - the memory of the processor (BAR0, 4 MiB), which is the window of
+      the address space of the processor that the DSPP register points
+      at;
+    - the window of the registers (BAR1, 8 MiB), which is the address
+      space of the processor as the host sees it.
+
+  The driver is a plain PCI driver, so the properties that describe the
+  windows are optional: the driver reads them from the PCI configuration
+  space.  They are here for the platforms that want to say them out loud.
+
+properties:
+  compatible:
+    const: ti,dm642-link
+
+  reg:
+    description: the windows of the processor, in the order of the BARs.
+    minItems: 2
+    maxItems: 3
+
+  interrupts:
+    description: the interrupt of the processor.  It is shared with the
+      other devices of the board.
+    maxItems: 1
+
+  vendor-id:
+    description: the vendor of the device (0x104c is Texas Instruments).
+    default: 0x104c
+
+  device-id:
+    description: the device of the processor (0x9065 is the TMS320DM642).
+    default: 0x9065
+
+  memory-window:
+    description: the size of the window of the memory of the processor.
+    default: 0x400000
+
+  registers-window:
+    description: the size of the window of the registers.
+    default: 0x800000
+
+additionalProperties: false
+
+examples:
+  - |
+    ti-dm642-link {
+        compatible = "ti,dm642-link";
+        reg = <0x0 0xbfc00000 0x0 0x400000>,
+              <0x0 0x7f800000 0x0 0x800000>,
+              <0x0 0xfffff0 0x0 0x10>;
+        interrupts = <22>;
+        vendor-id = <0x104c>;
+        device-id = <0x9065>;
+        memory-window = <0x400000>;
+        registers-window = <0x800000>;
+    };
+...

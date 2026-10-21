@@ -610,6 +610,28 @@ config MARVELL_CN10K_DPI
 	  To compile this driver as a module, choose M here: the module
 	  will be called mrvl_cn10k_dpi.
 
+config HDX_PARAMS
+	bool "HDX platform parameters"
+	depends on PPC
+	help
+	  Tunables of the Polycom HDX terminal (Freescale MPC83xx / e300)
+	  that the platform drivers need before they are probed.  They are
+	  set from the kernel command line with the "hdx." prefix, for
+	  example:
+
+	    hdx.debug=1 hdx.log=1 hdx.quiet=0 hdx.hsi=-1 hdx.i2c=-1
+
+	  and are read back from sysfs:
+
+	    /sys/module/hdx_params/parameters/debug
+
+	  The parameters are built in (not a loadable module) on purpose:
+	  only built-in module parameters are matched against the kernel
+	  command line at boot, so a loadable module would need the
+	  parameter to be passed again by modprobe.
+
+	  If unsure, say N here.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

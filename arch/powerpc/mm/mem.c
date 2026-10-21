@@ -16,6 +16,7 @@
 #include <linux/highmem.h>
 #include <linux/suspend.h>
 #include <linux/dma-direct.h>
+#include <linux/dma-map-ops.h>
 #include <linux/execmem.h>
 #include <linux/vmalloc.h>
 
@@ -268,6 +269,22 @@ void __init paging_init(void)
 #ifdef CONFIG_HIGHMEM
 	max_zone_pfns[ZONE_HIGHMEM] = max_pfn;
 #endif
+
+	/*
+	 * Reserve the CMA area for the DMA API (CONFIG_DMA_CMA): the e300 has
+	 * no IOMMU, so the contiguous buffers that the devices need (the
+	 * framebuffer of the FPGA, the buffers of the codec) are taken from
+	 * this area.  The size is CONFIG_CMA_SIZE_MBYTES (or "cma=" on the
+	 * command line).
+	 *
+	 * It has to be BEFORE free_area_init(): the pages of the area are
+	 * reserved from the memblock, and if the zones were already set up
+	 * they would be in the free lists of the buddy allocator as well, and
+	 * the same page could be handed out twice (once by the CMA and once
+	 * by the allocator).  The x86, the mips and the xtensa do it in the
+	 * same place.
+	 */
+	dma_contiguous_reserve(PFN_PHYS(max_low_pfn));
 
 	free_area_init(max_zone_pfns);
 

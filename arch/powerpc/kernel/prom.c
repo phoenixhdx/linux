@@ -790,6 +790,24 @@ void __init early_init_devtree(void *params)
 
 	DBG(" -> early_init_devtree(%px)\n", params);
 
+	/*
+	 * Workaround for U-Boot 1.2.0 (as shipped in the Polycom HDX flash):
+	 * when it expands the device tree in place to add /chosen it leaves
+	 * size_dt_struct stale (far smaller than the real structure block),
+	 * which the current libfdt's strict bounds check then rejects with
+	 * -FDT_ERR_BADSTRUCTURE. The old 2.6.33 parser didn't check the field,
+	 * so the stock firmware boots. Recompute it from the struct/strings
+	 * offsets before anything parses the tree.
+	 */
+	if (params && fdt_magic(params) == FDT_MAGIC) {
+		struct fdt_header *fdt = params;
+		u32 off_s = fdt_off_dt_struct(fdt);
+		u32 off_str = fdt_off_dt_strings(fdt);
+
+		if (off_str > off_s && fdt_size_dt_struct(fdt) < off_str - off_s)
+			fdt->size_dt_struct = cpu_to_fdt32(off_str - off_s);
+	}
+
 	/* Too early to BUG_ON(), do it by hand */
 	if (!early_init_dt_verify(params, __pa(params)))
 		panic("BUG: Failed verifying flat device tree, bad version?");

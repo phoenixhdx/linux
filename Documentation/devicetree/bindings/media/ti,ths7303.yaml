@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/ti,ths7303.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Texas Instruments THS7303/THS7353 Video Amplifier
+
+maintainers:
+  - Jorge Casanova <jorge.casanova@polycom.com>
+
+description: |
+  The THS7303 is a three channel video amplifier with a programmable
+  filter.  It is used in the Polycom HDX to normalise the analogue
+  signal of the cameras (component, S-Video and composite) before the
+  video decoder.
+
+  Each of the three channels of the chip has its own bias value, which
+  selects how the channel is biased (the "DC bias select" of the
+  datasheet).
+
+properties:
+  compatible:
+    enum:
+      - ti,ths7303
+      - ti,ths7353
+
+  reg:
+    maxItems: 1
+
+  ch-1-bias:
+    maxItems: 1
+    description:
+      Bias value of the first channel of the amplifier.  The value is
+      the one of the "in bias select / dis / cont" field of the
+      register of the channel (0x01), and only its three lower bits are
+      used.
+
+  ch-2-bias:
+    maxItems: 1
+    description:
+      Bias value of the second channel of the amplifier (register 0x02).
+
+  ch-3-bias:
+    maxItems: 1
+    description:
+      Bias value of the third channel of the amplifier (register 0x03).
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        ths7303: ths7303@2c {
+            compatible = "ti,ths7303";
+            reg = <0x2c>;
+            ch-1-bias = <0x00>;
+            ch-2-bias = <0x00>;
+            ch-3-bias = <0x00>;
+        };
+    };
