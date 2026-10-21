@@ -312,8 +312,12 @@ struct ofdrm_device_funcs {
  * con su propio crossbar Drake (I2C 0x59), su propia ROM EDID (0x50) y su
  * transmisor:
  *
- *   MON1  CH7303 (0x75)   DVI digital  timing del escalador 9450 por HSI
- *   MON2  CH7303 (0x76)   DVI digital  timing del escalador 9450 por HSI
+ *   MON1  CH7303 (0x75)   DVI-I        timing del escalador 9450 por HSI
+ *   MON2  CH7303 (0x76)   DVI-I        timing del escalador 9450 por HSI
+ *
+ * Las dos tomas DVI son DVI-I: el CH7303 saca la señal digital (DVI-D) o
+ * la analogica (DVI-A, RGB por el THS7303).  Cual, lo dice el EDID del
+ * monitor (ver ofdrm_output_update_subconnector()).
  *   MON3  FS453 (0x6a) + ADV7171 (0x2a)  RCA (S-Video/compuesto), timing por I2C
  *
  * OJO: el chip de 0x20/0x21 NO es un transmisor de salida. En la familia IKE
@@ -405,15 +409,23 @@ struct ofdrm_output {
 	enum ofdrm_output_kind kind;
 	int type;			/* tipo de conector DRM (DRM_MODE_CONNECTOR_*) */
 
-	/* buses i2c: el de la tarjeta (Drake + ROM EDID) y el del transmisor */
-	struct i2c_adapter *ddc;
-	struct i2c_adapter *tx;
-	struct i2c_adapter *gipper;	/* crossbar Gipper (0x58) */
-	u8 tx_addr;		/* CH7303: 0x75 (MON1) / 0x76 (MON2) */
-	u8 fs453_addr;		/* FS453: 0x6a */
-	u8 adv7171_addr;	/* ADV7171: 0x2a */
+	/*
+	 * Los chips I2C de la salida, cada uno con su bus y su direccion,
+	 * tal como los describe el device tree (ver ofdrm_get_i2c()):
+	 */
+	struct i2c_adapter *ddc;	/* crossbar Drake; la ROM EDID, detras */
+	u8 drake_addr;
+	struct i2c_adapter *gipper;	/* crossbar Gipper */
+	u8 gipper_addr;
+	struct i2c_adapter *tx;		/* CH7303 (DVI-I) o FS453 (RCA) */
+	u8 tx_addr;
+	struct i2c_adapter *amp;	/* THS7303 de la salida RGB (DVI-I) */
+	u8 amp_addr;
+	struct i2c_adapter *enc;	/* ADV7171 (RCA) */
+	u8 adv7171_addr;
 	u8 gipper_out;		/* puerto del Gipper (GIPPER_OUT_*) */
 	u8 de;			/* Data Enable del cable de esta salida */
+	u8 hw_de;		/* el DE con el que se programo el hardware */
 
 	/* estado del monitor */
 	bool edid_valid;
@@ -471,7 +483,7 @@ static const struct {
 	u8 mon_reg;
 	u8 gipper_out;
 } ofdrm_output_desc[OFDRM_NUM_OUTPUTS] = {
-	{ OFDRM_OUT_DVI, DRM_MODE_CONNECTOR_HDMIA,     DRAKE_REG_MON1, GIPPER_OUT_MAIN_A },
+	{ OFDRM_OUT_DVI, DRM_MODE_CONNECTOR_DVII,      DRAKE_REG_MON1, GIPPER_OUT_MAIN_A },
 	{ OFDRM_OUT_DVI, DRM_MODE_CONNECTOR_DVII,      DRAKE_REG_MON2, GIPPER_OUT_SEC_A },
 	{ OFDRM_OUT_SD,  DRM_MODE_CONNECTOR_Composite, DRAKE_REG_MON3, GIPPER_OUT_MAIN_B },
 };
@@ -501,6 +513,7 @@ struct ofdrm_device {
 
 	/* puente de scanout: DMA del fb de firmware (0x0F800000) a la FPGA (BAR2) */
 	void __iomem *fpga_ctrl;	/* regs de control HSI de la FPGA (BAR0+0xa000) */
+	u32 hsi_page_idle[2];		/* el registro de pagina OSD0/OSD1 en reposo */
 	void __iomem *fpga_osd0;	/* ventana OSD0 de 8 MB (BAR2) */
 	void __iomem *fpga_rw;		/* comm regs del escalador 9450 (BAR1) */
 	unsigned int scaler_w, scaler_h;	/* modo programado en el 9450 (0 = ninguno) */
@@ -1142,7 +1155,6 @@ MODULE_PARM_DESC(scanout_p2p_frames, "frames de video entregados por el motor pe
 #define HSI_CTRL_OFF	0xa000
 #define HSI_OSD0_CTRL	0x08		/* gpHSIControlMaster[2] */
 #define HSI_OSD1_CTRL	0x0c
-#define HSI_OSD_PAGE_DEFAULT	0x07000006	/* la pagina que deja el init */
 
 /* El registro de pagina de la ventana OSD de una fuente (OSD0 / OSD1). */
 static void __iomem *ofdrm_hsi_page_reg(struct ofdrm_device *odev,
@@ -1171,12 +1183,16 @@ static void ofdrm_set_hsi_page(struct ofdrm_device *odev,
 	out_be32(ofdrm_hsi_page_reg(odev, src), pv);
 }
 
-/* Deja el registro de pagina de la fuente en el estado conocido del init. */
+/*
+ * Deja el registro de pagina de la fuente como estaba en reposo (lo que
+ * dejo el firmware).  No es indiferente: con el OSD1ctrl distinto de 0 el
+ * OSD1 tapa la imagen de la fuente MAIN (medido en el HDX real).
+ */
 static void ofdrm_restore_hsi_page(struct ofdrm_device *odev,
 				   const struct ofdrm_source *src)
 {
 	lockdep_assert_held(&odev->hsi_lock);
-	out_be32(ofdrm_hsi_page_reg(odev, src), HSI_OSD_PAGE_DEFAULT);
+	out_be32(ofdrm_hsi_page_reg(odev, src), odev->hsi_page_idle[src->index]);
 }
 
 /*
@@ -1392,12 +1408,21 @@ static int ofdrm_scanout_dma(struct ofdrm_device *odev,
 	if (!dst_bus)
 		return -ENODEV;
 
+	/*
+	 * El motor copia los bytes tal cual: solo sirve si el fb ya esta en
+	 * el formato del OSD.  Si no (p.ej. el XRGB8888 de fbcon, con el alfa
+	 * en 0), el frame va por el blit de la CPU, que lo convierte.
+	 */
+	if (fb->format->format != odev->format->format)
+		return -EINVAL;
+
 	ret = ofdrm_fb_dma_addr(fb, &src_dma);
 	if (ret)
 		return ret;
 
 	fb_pitch = fb->pitches[0];
-	osd_pitch = osd_stride ? osd_stride : fb_pitch;
+	/* el stride del OSD es el del fb de firmware, no el del fb del cliente */
+	osd_pitch = osd_stride ? osd_stride : odev->pitch;
 	rowlen = min(fb_pitch, osd_pitch);
 
 	/* la ventana de 8 MB tiene que alcanzar las filas que se mandan */
@@ -1626,6 +1651,37 @@ fail:
 }
 
 /*
+ * BGRX8888 -> ARGB8888 (alfa 0xff).  Es el XRGB8888 en el orden de bytes
+ * del host big-endian, el que usa fbdev con quirk_addfb_prefer_host_byte_order,
+ * y drm_fb_blit() no lo convierte: en memoria x,R,G,B -> B,G,R,A.
+ */
+static void ofdrm_bgrx8888_to_argb8888(struct iosys_map *dst, unsigned int dst_pitch,
+				       const struct iosys_map *src,
+				       const struct drm_framebuffer *fb,
+				       const struct drm_rect *clip,
+				       struct drm_format_conv_state *state)
+{
+	unsigned int w = drm_rect_width(clip), y, x;
+	size_t len = w * sizeof(u32);
+	const u8 *sline = src->vaddr + clip->y1 * fb->pitches[0] + clip->x1 * 4;
+	__le32 *buf = drm_format_conv_state_reserve(state, len, GFP_KERNEL);
+	struct iosys_map d = *dst;
+
+	if (!buf)
+		return;
+
+	for (y = clip->y1; y < clip->y2; y++) {
+		const __le32 *sp = (const __le32 *)sline;
+
+		for (x = 0; x < w; x++)
+			buf[x] = cpu_to_le32(swab32(le32_to_cpu(sp[x])) | 0xff000000);
+		iosys_map_memcpy_to(&d, 0, buf, len);
+		iosys_map_incr(&d, dst_pitch);
+		sline += fb->pitches[0];
+	}
+}
+
+/*
  * Compone el rectangulo "damage" del plano en el fb de firmware
  * (screen_base) y amplia [*y0, *y1) con las filas tocadas.  Con hsi_lock.
  */
@@ -1646,8 +1702,14 @@ static void ofdrm_blit_damage(struct ofdrm_device *odev,
 		return;
 
 	iosys_map_incr(&dst, drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip));
-	drm_fb_blit(&dst, &dst_pitch, dst_format->format, shadow_plane_state->data,
-		    plane_state->fb, damage, &shadow_plane_state->fmtcnv_state);
+	if (plane_state->fb->format->format == DRM_FORMAT_BGRX8888 &&
+	    dst_format->format == DRM_FORMAT_ARGB8888)
+		ofdrm_bgrx8888_to_argb8888(&dst, dst_pitch, shadow_plane_state->data,
+					   plane_state->fb, damage,
+					   &shadow_plane_state->fmtcnv_state);
+	else
+		drm_fb_blit(&dst, &dst_pitch, dst_format->format, shadow_plane_state->data,
+			    plane_state->fb, damage, &shadow_plane_state->fmtcnv_state);
 
 	if (dst_clip.y1 < *y0)
 		*y0 = dst_clip.y1;
@@ -1708,6 +1770,7 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	 * DRM_MODE_ROTATE_MASK, asi que hay que compararlo, no negarlo.)
 	 */
 	if (scanout_osd && odev->scanout_chan &&
+	    fb->format->format == odev->format->format &&
 	    (plane_state->rotation & DRM_MODE_ROTATE_MASK) == DRM_MODE_ROTATE_0 &&
 	    !plane_state->src_x && !plane_state->src_y) {
 		ret = ofdrm_scanout_dma(odev, src, fb, 0, fb->height);
@@ -2009,87 +2072,17 @@ static int ofdrm_i2c_write_multi(struct i2c_adapter *ad, u8 addr, u8 reg,
 
 /* --------------------------------------------------------------------- */
 /*
- * Topologia del HDX.  Cada tarjeta de monitor (MON1/MON2/MON3) tiene su
- * propio bus i2c con el crossbar DRAKE (0x59) y su ROM EDID (0x50); el
- * transmisor (CH7303 / FS453+ADV7171) esta en el bus de la tarjeta.  El
- * crossbar GIPPER (0x58) esta en el bus de sistema.
- *
- * Los numeros de bus por defecto son los del emulador (QEMU mpc83xx), que
- * coloca los chips donde el firmware real los busca (ver
- * docs/hdx-fisico/catalogo/07-chips-i2c-video-qemu.md §2).
+ * Topologia del HDX (medida en el equipo real): todos los chips de video
+ * cuelgan de los canales del mux PCA9544 del i2c@3100.  Canal 1: el
+ * crossbar Gipper (0x58).  Canal 2: los CH7303 de MON1/MON2 (0x75/0x76),
+ * sus amplificadores THS7303 (0x2c/0x2d) y el FS453 de MON3 (0x6a).
+ * Canal 3: el crossbar Drake (0x59), que ademas encamina la DDC de cada
+ * monitor, y detras de el la ROM EDID (0x50).  Donde esta cada chip lo
+ * dice el device tree (ofdrm_get_i2c()), no un numero de bus.
  */
 
-static unsigned int ddc_bus1;
-module_param(ddc_bus1, uint, 0444);
-MODULE_PARM_DESC(ddc_bus1, "i2c bus de la tarjeta de MON1 (DRAKE + ROM EDID), por defecto 0");
-
-static unsigned int ddc_bus2 = 2;
-module_param(ddc_bus2, uint, 0444);
-MODULE_PARM_DESC(ddc_bus2, "i2c bus de la tarjeta de MON2 (DRAKE + ROM EDID), por defecto 2");
-
-static unsigned int ddc_bus3 = 5;
-module_param(ddc_bus3, uint, 0444);
-MODULE_PARM_DESC(ddc_bus3, "i2c bus de la tarjeta de MON3 (DRAKE + ROM EDID), por defecto 5");
-
-static unsigned int ch7303_bus = 4;
-module_param(ch7303_bus, uint, 0444);
-MODULE_PARM_DESC(ch7303_bus, "i2c bus de los transmisores CH7303 (MON1/MON2), por defecto 4");
-
-static unsigned int sd_bus = 4;
-module_param(sd_bus, uint, 0444);
-MODULE_PARM_DESC(sd_bus, "i2c bus del FS453 y del ADV7171 (MON3), por defecto 4");
-
-static unsigned int gipper_bus = 3;
-module_param(gipper_bus, uint, 0444);
-MODULE_PARM_DESC(gipper_bus, "i2c bus del crossbar GIPPER (0x58), por defecto 3");
-
-static unsigned int drake_addr = 0x59;
-module_param(drake_addr, uint, 0444);
-MODULE_PARM_DESC(drake_addr, "direccion i2c del crossbar DRAKE, por defecto 0x59");
-
-static unsigned int gipper_addr = 0x58;
-module_param(gipper_addr, uint, 0444);
-MODULE_PARM_DESC(gipper_addr, "direccion i2c del crossbar GIPPER, por defecto 0x58");
-
-static unsigned int ddc_addr = 0x50;
-module_param(ddc_addr, uint, 0444);
-MODULE_PARM_DESC(ddc_addr, "direccion i2c del DDC_ROM (EDID), por defecto 0x50");
-
-static unsigned int ch7303_addr1 = 0x75;
-module_param(ch7303_addr1, uint, 0444);
-MODULE_PARM_DESC(ch7303_addr1, "direccion i2c del CH7303 de MON1, por defecto 0x75");
-
-static unsigned int ch7303_addr2 = 0x76;
-module_param(ch7303_addr2, uint, 0444);
-MODULE_PARM_DESC(ch7303_addr2, "direccion i2c del CH7303 de MON2, por defecto 0x76");
-
-static unsigned int fs453_addr = 0x6a;
-module_param(fs453_addr, uint, 0444);
-MODULE_PARM_DESC(fs453_addr, "direccion i2c del FS453 (MON3), por defecto 0x6a");
-
-static unsigned int adv7171_addr = 0x2a;
-module_param(adv7171_addr, uint, 0444);
-MODULE_PARM_DESC(adv7171_addr, "direccion i2c del ADV7171 (MON3), por defecto 0x2a");
-
-/*
- * El cable de cada salida, como el "--cable" de i2c-vcfg-legacy:
- *
- *   2 = dvi-d / dvi  (digital:  el DE del Gipper = GIPPER_DE_PASS_THRU)
- *   0 = dvi-a / vga  (analogico: el DE del Gipper = GIPPER_DE_FORCE_NO)
- *
- * Por defecto (-1) se deduce del tipo de conector DRM de la salida.
- */
-static int cable1 = -1;
-module_param(cable1, int, 0444);
-MODULE_PARM_DESC(cable1, "cable de MON1: 2 = dvi-d (digital), 0 = dvi-a (analogico), -1 = segun el conector");
-
-static int cable2 = -1;
-module_param(cable2, int, 0444);
-MODULE_PARM_DESC(cable2, "cable de MON2: 2 = dvi-d (digital), 0 = dvi-a (analogico), -1 = segun el conector");
-
-static int cable3 = -1;
-module_param(cable3, int, 0444);
-MODULE_PARM_DESC(cable3, "cable de MON3: 2 = dvi-d (digital), 0 = dvi-a (analogico), -1 = segun el conector");
+/* La ROM EDID del monitor: la direccion estandar del DDC (VESA E-DDC). */
+#define OFDRM_DDC_ADDR	0x50
 
 /*
  * Estandar de television de la salida RCA (MON3): 0 = el que toque al modo
@@ -2140,13 +2133,13 @@ static int ofdrm_output_read_edid_mux(struct ofdrm_output *out, u8 mux, u8 *buf)
 	struct i2c_adapter *a = out->ddc;
 	u8 reg = DRAKE_REG_DDC_CTRL, old = 0, w[2], off = 0;
 	struct i2c_msg rd3[2] = {
-		{ .addr = drake_addr, .flags = 0,        .len = 1, .buf = &reg },
-		{ .addr = drake_addr, .flags = I2C_M_RD, .len = 1, .buf = &old },
+		{ .addr = out->drake_addr, .flags = 0,        .len = 1, .buf = &reg },
+		{ .addr = out->drake_addr, .flags = I2C_M_RD, .len = 1, .buf = &old },
 	};
-	struct i2c_msg wr3 = { .addr = drake_addr, .flags = 0, .len = 2, .buf = w };
+	struct i2c_msg wr3 = { .addr = out->drake_addr, .flags = 0, .len = 2, .buf = w };
 	struct i2c_msg ed[2] = {
-		{ .addr = ddc_addr, .flags = 0,        .len = 1, .buf = &off },
-		{ .addr = ddc_addr, .flags = I2C_M_RD, .len = EDID_LENGTH, .buf = buf },
+		{ .addr = OFDRM_DDC_ADDR, .flags = 0,        .len = 1, .buf = &off },
+		{ .addr = OFDRM_DDC_ADDR, .flags = I2C_M_RD, .len = EDID_LENGTH, .buf = buf },
 	};
 	bool ok;
 	int ret = 0;
@@ -2180,6 +2173,10 @@ out_unlock:
 /* El EDID de este monitor: el mux de DDC es el de su numero de monitor. */
 static int ofdrm_output_read_edid(struct ofdrm_output *out, u8 *buf)
 {
+	/* la RCA no tiene DDC: la ruta 4 del Drake es la del monitor de MON2 */
+	if (out->kind != OFDRM_OUT_DVI)
+		return -ENODEV;
+
 	return ofdrm_output_read_edid_mux(out, out->ddc_ctrl, buf);
 }
 
@@ -2239,9 +2236,13 @@ static const char *ofdrm_orientation_name(enum drm_panel_orientation o)
  * (catalogo 01 §2.4.1):
  *
  *   0x08 = 0x01                    (GCTRL: watchdog + modo moderno)
- *   MONx = (input << 1) | 1 | 0x80  (fuente, progresivo, enable)
+ *   MONx = (input << 1) | 0x80     (fuente, enable)
  *   INx  = 0x80                    (strobe de la entrada)
- *   0x30/0x31 = 0x01 y luego |0x80 (INTLC: progresivo + commit)
+ *   0x30/0x31 = 0x00 y luego 0x80  (INTLC + commit)
+ *
+ * El bit 0 de MONx y de INTLC NO es "progresivo": con el OSD (progresivo)
+ * en 1 la salida queda negra.  U-Boot deja MON1 = 0x80 e INTLC = 0x80 y
+ * asi se ve (medido en el HDX real, 2026-10-21, tools/hdxreg/pasos.sh).
  */
 static void ofdrm_drake_set_route(struct ofdrm_output *out, bool sec)
 {
@@ -2254,12 +2255,12 @@ static void ofdrm_drake_set_route(struct ofdrm_output *out, bool sec)
 	in_reg = sec ? DRAKE_REG_IN_SEC : DRAKE_REG_IN_MAIN;
 	intlc_reg = sec ? DRAKE_REG_INTLC_SEC : DRAKE_REG_INTLC_MAIN;
 
-	ofdrm_i2c_write_byte(a, drake_addr, DRAKE_REG_GCTRL, 0x01);
-	ofdrm_i2c_write_byte(a, drake_addr, out->mon_reg,
-			      (sec ? 0x02 : 0x00) | 0x01 | 0x80);
-	ofdrm_i2c_write_byte(a, drake_addr, in_reg, 0x80);
-	ofdrm_i2c_write_byte(a, drake_addr, intlc_reg, 0x01);
-	ofdrm_i2c_write_byte(a, drake_addr, intlc_reg, 0x81);
+	ofdrm_i2c_write_byte(a, out->drake_addr, DRAKE_REG_GCTRL, 0x01);
+	ofdrm_i2c_write_byte(a, out->drake_addr, out->mon_reg,
+			      (sec ? 0x02 : 0x00) | 0x80);
+	ofdrm_i2c_write_byte(a, out->drake_addr, in_reg, 0x80);
+	ofdrm_i2c_write_byte(a, out->drake_addr, intlc_reg, 0x00);
+	ofdrm_i2c_write_byte(a, out->drake_addr, intlc_reg, 0x80);
 }
 
 /* --------------------------------------------------------------------- */
@@ -2312,10 +2313,10 @@ static void ofdrm_gipper_set_de(struct ofdrm_output *out, u8 de)
 	struct i2c_adapter *a = out->gipper;
 	u8 reg = GIPPER_REG_DLL_CTRL, old = 0, w[2];
 	struct i2c_msg rd[2] = {
-		{ .addr = gipper_addr, .flags = 0,        .len = 1, .buf = &reg },
-		{ .addr = gipper_addr, .flags = I2C_M_RD, .len = 1, .buf = &old },
+		{ .addr = out->gipper_addr, .flags = 0,        .len = 1, .buf = &reg },
+		{ .addr = out->gipper_addr, .flags = I2C_M_RD, .len = 1, .buf = &old },
 	};
-	struct i2c_msg wr = { .addr = gipper_addr, .flags = 0, .len = 2, .buf = w };
+	struct i2c_msg wr = { .addr = out->gipper_addr, .flags = 0, .len = 2, .buf = w };
 
 	lockdep_assert_held(&out->odev->xbar_lock);
 
@@ -2347,11 +2348,40 @@ static void ofdrm_gipper_set_route(struct ofdrm_output *out,
 	in = src->index;			/* MAIN = 0 (DSP0), SEC = 1 (DSP1) */
 
 	/* IN-SELECT: habilitar la entrada del DSP de esta fuente */
-	ofdrm_i2c_write_byte(a, gipper_addr, GIPPER_REG_IN_SELECT + in, 0x80);
+	ofdrm_i2c_write_byte(a, out->gipper_addr, GIPPER_REG_IN_SELECT + in, 0x80);
 	/* OUT-SELECT: enable + DE + fuente */
 	sel = (u8)(((de & 0x07) << 5) | 0x80 | (in & 0x1f));
-	ofdrm_i2c_write_byte(a, gipper_addr,
+	ofdrm_i2c_write_byte(a, out->gipper_addr,
 			     GIPPER_REG_OUT_SELECT + out->gipper_out, sel);
+}
+
+/*
+ * THS7303: el amplificador de la salida RGB analogica de la toma DVI-I (el
+ * de MON1 en 0x2c, el de MON2 en 0x2d, en el bus del CH7303).  Sin
+ * programar, la toma no saca la señal analogica: U-Boot solo deja el de
+ * MON1 (medido en el HDX real, 2026-10-21).  El firmware lo escribe al
+ * configurar el monitor, con cable digital o analogico, con
+ * VIOP_ths7303SetDcMode(pSelf, 0, 1): los tres canales = 0xdb (offset de
+ * DC).  Ver docs/hdx-fisico/catalogo/02-transmisores-salida.md §8 y la
+ * traza de catalogo/17 §2.
+ */
+#define OFDRM_THS7303_DC_OFFSET	0xdb
+
+static int ofdrm_ths7303_set_dc_mode(struct ofdrm_output *out)
+{
+	unsigned int ch;
+	int ret;
+
+	if (!out->amp)
+		return 0;	/* sin amplificador descrito: nada que hacer */
+
+	for (ch = 1; ch <= 3; ch++) {
+		ret = ofdrm_i2c_write_byte(out->amp, out->amp_addr, ch,
+					   OFDRM_THS7303_DC_OFFSET);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 /* --------------------------------------------------------------------- */
@@ -2596,61 +2626,61 @@ static int ofdrm_fs453_set_mode(struct ofdrm_output *out,
 	      (mode->flags & DRM_MODE_FLAG_PVSYNC ? 0x000 : 0x800);
 
 	/* 0x9e CTRL_DAC: 0xbb compuesto, 0x44 S-Video (2 bytes) */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_DAC,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_DAC,
 				    sd_svideo ? 0x44 : 0xbb, 2);
 	if (ret)
 		return ret;
 	/* 0xa0 CTRL_PWR_MGMT = 0x20f: apagar la salida */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_PWR_MGMT,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_PWR_MGMT,
 				    0x20f, 2);
 	if (ret)
 		return ret;
 	/* 0x0c CTRL_CMD: modo de comando */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_CMD, cmd, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_CMD, cmd, 2);
 	if (ret)
 		return ret;
 	/* 0x0c = cmd & 0x2100 */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_CMD,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_CMD,
 				    cmd & 0x2100, 2);
 	if (ret)
 		return ret;
 	/* 0x7e SDOUT_SOFT_RST: 0x01 -> 0x00 (toggle) */
-	ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x7e, 0x01);
+	ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x7e, 0x01);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x7e, 0x00);
+	ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x7e, 0x00);
 	if (ret)
 		return ret;
 	/* 0x04 SDIN_HW: ancho de entrada (con el pre-escala) */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_SDIN_HW,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_SDIN_HW,
 				    p->hactive_in >> (p->hpre_scale & 0x3f), 2);
 	if (ret)
 		return ret;
 	/* 0x00 SDIN_HO: delay horizontal */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_SDIN_HO,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_SDIN_HO,
 				    p->hdelay, 2);
 	if (ret)
 		return ret;
 	/* 0x02 SDIN_VO: delay vertical */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_SDIN_VO,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_SDIN_VO,
 				    p->vdelay, 2);
 	if (ret)
 		return ret;
 	/* 0x92 CTRL_VID: polaridades de sync */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_VID, vid, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_VID, vid, 2);
 	if (ret)
 		return ret;
 	/* 0x06 SDIN_VSC: escala vertical */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_SDIN_VSC,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_SDIN_VSC,
 				    p->vscale, 2);
 	if (ret)
 		return ret;
 	/* 0x38 SDIN_FIFO_LAT: latencia del FIFO */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x38, p->fifo_latency, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x38, p->fifo_latency, 2);
 	if (ret)
 		return ret;
 	/* 0x08 SDIN_HSC: escala horizontal (el firmware usa un byte) */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_SDIN_HSC,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_SDIN_HSC,
 				    (p->hscale & 0xff) << 8, 2);
 	if (ret)
 		return ret;
@@ -2658,177 +2688,177 @@ static int ofdrm_fs453_set_mode(struct ofdrm_output *out,
 	 * 0x0a CTRL_BYPASS: el firmware pone 10 mientras el byte de la
 	 * escala horizontal no sea negativo (siempre en esta tabla)
 	 */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x0a, 10, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x0a, 10, 2);
 	if (ret)
 		return ret;
 	/* 0x0e CTRL_MISC_0E */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x0e,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x0e,
 				    (p->hpre_scale << 7) | 0x13, 2);
 	if (ret)
 		return ret;
 	/* 0x18 CLK_PLLM, 0x1a CLK_PLLN, 0x1c CLK_PLLP */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x18,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x18,
 				    (p->pll_qpgain << 12) | (p->pll_m - 0x11), 2);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x1a, p->pll_n - 1, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x1a, p->pll_n - 1, 2);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x1c,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x1c,
 				    ((p->pll_pext - 1) << 8) |
 				    ((p->pll_pint << (p->hpre_scale & 0x3f)) - 1), 2);
 	if (ret)
 		return ret;
 	/* matriz de color: 0xa2/0xa4/0xa6 */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0xa2, 0x4d, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0xa2, 0x4d, 2);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0xa4, 0x96, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0xa4, 0x96, 2);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0xa6, 0x1d, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0xa6, 0x1d, 2);
 	if (ret)
 		return ret;
 	/* escalado de color: 0xa8/0xaa/0xac */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0xa8, 0xa0, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0xa8, 0xa0, 2);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0xaa, 0xdb, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0xaa, 0xdb, 2);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0xac, 0x7e, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0xac, 0x7e, 2);
 	if (ret)
 		return ret;
 	if (ntsc) {
 		/* 0x40 SDOUT_CHR_FREQ: 4 bytes */
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x40, 0xcb8a092a, 4);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x40, 0xcb8a092a, 4);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x60, 0xa8);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x60, 0xa8);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x62, 0xa8);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x62, 0xa8);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x4b, 0x39);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x4b, 0x39);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x4c, 0x1f);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x4c, 0x1f);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x49, 0x3c);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x49, 0x3c);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x69, 0x1a);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x69, 0x1a);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x6c, 0x28);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x6c, 0x28);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x4a, 0x97);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x4a, 0x97);
 		if (ret)
 			return ret;
 		/* 0x4e/0x50/0x7c: 2 bytes cada uno */
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x4e, 0x3f, 2);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x4e, 0x3f, 2);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x50, 0x33e, 2);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x50, 0x33e, 2);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x7c, 0x33e, 2);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x7c, 0x33e, 2);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x74, 0x59);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x74, 0x59);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x46, 0x0d);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x46, 0x0d);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x8d, 0x0d);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x8d, 0x0d);
 		if (ret)
 			return ret;
 	} else {
 		/* PAL */
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x40, 0x1f7cf021, 4);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x40, 0x1f7cf021, 4);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x60, 0x98);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x60, 0x98);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x62, 0x96);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x62, 0x96);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x4b, 0x44);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x4b, 0x44);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x4c, 0x00);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x4c, 0x00);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x49, 0x44);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x49, 0x44);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x69, 0x10);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x69, 0x10);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x6c, 0x24);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x6c, 0x24);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x4a, 0x7c);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x4a, 0x7c);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x4e, 0x47, 2);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x4e, 0x47, 2);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x50, 0x3c, 2);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x50, 0x3c, 2);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x7c, 0x3c, 2);
+		ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x7c, 0x3c, 2);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x74, 0x04);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x74, 0x04);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x46, 0x09);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x46, 0x09);
 		if (ret)
 			return ret;
-		ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x8d, 0x0a);
+		ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x8d, 0x0a);
 		if (ret)
 			return ret;
 	}
 	/* 0x48 SDOUT_HSYNC_WID, 0x75 SDOUT_SYNC_LVL */
-	ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x48, 0x7f);
+	ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x48, 0x7f);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x75, 0x08);
+	ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x75, 0x08);
 	if (ret)
 		return ret;
 	/* 0x5e SDOUT_WSS_LVL (2 bytes) */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x5e, 0x3c8, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x5e, 0x3c8, 2);
 	if (ret)
 		return ret;
 	/* 0x4d SDOUT_MISC_4D */
-	ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x4d, 0x01);
+	ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x4d, 0x01);
 	if (ret)
 		return ret;
 	/* 0x26 SDOUT_FLK (2 bytes) */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, 0x26, 0x10, 2);
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, 0x26, 0x10, 2);
 	if (ret)
 		return ret;
 	/* 0x73 SDOUT_1ST_LINE */
-	ret = ofdrm_i2c_write_byte(a, out->fs453_addr, 0x73, 0x14);
+	ret = ofdrm_i2c_write_byte(a, out->tx_addr, 0x73, 0x14);
 	if (ret)
 		return ret;
 	/* 0x0c CTRL_CMD = cmd | 2 y luego cmd & 0x2100 */
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_CMD,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_CMD,
 				    cmd | 2, 2);
 	if (ret)
 		return ret;
-	ret = ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_CMD,
+	ret = ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_CMD,
 				    cmd & 0x2100, 2);
 	if (ret)
 		return ret;
 	/* 0xa0 CTRL_PWR_MGMT = 0x200: encender la salida */
-	return ofdrm_i2c_write_multi(a, out->fs453_addr, FS453_REG_CTRL_PWR_MGMT,
+	return ofdrm_i2c_write_multi(a, out->tx_addr, FS453_REG_CTRL_PWR_MGMT,
 				     0x200, 2);
 }
 
@@ -2840,7 +2870,7 @@ static int ofdrm_fs453_set_mode(struct ofdrm_output *out,
  */
 static int ofdrm_adv7171_set_mode(struct ofdrm_output *out, bool ntsc)
 {
-	struct i2c_adapter *a = out->tx;
+	struct i2c_adapter *a = out->enc;
 	u8 addr = out->adv7171_addr;
 	bool svideo = sd_svideo != 0;
 	int ret;
@@ -2893,15 +2923,55 @@ static int ofdrm_adv7171_set_mode(struct ofdrm_output *out, bool ntsc)
  * EDID, su codificador y su ruta de programacion.
  */
 
+/*
+ * DVI-I: la salida es digital (DVI-D) o analogica (DVI-A) segun el monitor,
+ * como en los demas drivers de DRM con DVI-I: lo fuerza el usuario con
+ * "video=DVI-I-1:D" o con "on-digital" en el status del sysfs
+ * (DRM_FORCE_ON_DIGITAL), y si no, lo dice el bit de entrada digital del
+ * EDID (byte 20).  Sin EDID ni forzado queda lo ultimo que se supo.  El
+ * resultado sale en la propiedad estandar "subconnector".
+ */
+static void ofdrm_output_update_subconnector(struct ofdrm_output *out,
+					     const struct edid *edid)
+{
+	struct drm_connector *connector = &out->connector;
+	struct drm_property *prop =
+		connector->dev->mode_config.dvi_i_subconnector_property;
+	bool digital;
+
+	if (out->type != DRM_MODE_CONNECTOR_DVII)
+		return;
+
+	if (connector->force == DRM_FORCE_ON_DIGITAL)
+		digital = true;
+	else if (edid)
+		digital = edid->input & DRM_EDID_INPUT_DIGITAL;
+	else if (connector->force == DRM_FORCE_ON)
+		digital = false;
+	else
+		return;
+
+	out->de = digital ? OFDRM_DE_PASS_THRU : OFDRM_DE_FORCE_NO;
+	if (prop)
+		drm_object_property_set_value(&connector->base, prop,
+					      digital ? DRM_MODE_SUBCONNECTOR_DVID :
+							DRM_MODE_SUBCONNECTOR_DVIA);
+}
+
 static enum drm_connector_status
 ofdrm_connector_detect(struct drm_connector *connector, bool force)
 {
 	struct ofdrm_output *out = to_ofdrm_output(connector);
 	u8 buf[EDID_LENGTH];
 
+	/* la RCA no detecta la carga: no se sabe si hay una TV */
+	if (out->kind != OFDRM_OUT_DVI)
+		return connector_status_unknown;
+
 	/* hay monitor si se pudo rutear el DDC y leer un EDID valido */
 	if (ofdrm_output_read_edid(out, buf) == 0) {
 		out->edid_valid = true;
+		ofdrm_output_update_subconnector(out, (const struct edid *)buf);
 		return connector_status_connected;
 	}
 	out->edid_valid = false;
@@ -2926,19 +2996,44 @@ static int ofdrm_connector_helper_get_modes(struct drm_connector *connector)
 				drm_connector_update_edid_property(connector, edid);
 				count = drm_add_edid_modes(connector, edid);
 				out->edid_valid = count > 0;
+				ofdrm_output_update_subconnector(out, edid);
 			}
 			kfree(buf);
 		}
 		if (count)
 			return count;
 	}
+	ofdrm_output_update_subconnector(out, NULL);
 
 	/* Sin EDID: caemos al modo del framebuffer de firmware. */
 	return drm_connector_helper_get_modes_fixed(connector, &odev->mode);
 }
 
+/*
+ * Si el monitor cambio de DVI-A a DVI-D (o al reves) hay que reprogramar el
+ * transmisor y el Gipper aunque el modo sea el mismo: se pide el modeset.
+ */
+static int ofdrm_connector_helper_atomic_check(struct drm_connector *connector,
+						struct drm_atomic_state *state)
+{
+	struct ofdrm_output *out = to_ofdrm_output(connector);
+	struct drm_connector_state *conn_state =
+		drm_atomic_get_new_connector_state(state, connector);
+	struct drm_crtc_state *crtc_state;
+
+	if (!conn_state->crtc || out->de == out->hw_de)
+		return 0;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+	if (crtc_state)
+		crtc_state->connectors_changed = true;
+
+	return 0;
+}
+
 static const struct drm_connector_helper_funcs ofdrm_connector_helper_funcs = {
 	.get_modes = ofdrm_connector_helper_get_modes,
+	.atomic_check = ofdrm_connector_helper_atomic_check,
 };
 
 static const struct drm_connector_funcs ofdrm_connector_funcs = {
@@ -2974,6 +3069,8 @@ static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
 	bool digital = out->de == OFDRM_DE_PASS_THRU;
 	bool sec = false;
 	int ret;
+
+	out->hw_de = out->de;
 
 	if (conn_state->crtc) {
 		src = to_ofdrm_source(conn_state->crtc);
@@ -3019,6 +3116,10 @@ static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
 	/* DVI: el 9450 de la fuente pone el timing, el CH7303 el transmisor */
 	if (src)
 		ofdrm_set_scaler(src, mode->hdisplay, mode->vdisplay);
+	ret = ofdrm_ths7303_set_dc_mode(out);
+	if (ret)
+		drm_warn(dev, "MON%u: el THS7303 no responde (r=%d)\n",
+			 out->mon_num, ret);
 	ret = ofdrm_ch7303_set_mode(out, mode, digital);
 	if (ret)
 		drm_warn(dev, "MON%u: el CH7303 no responde (r=%d)\n",
@@ -3050,52 +3151,106 @@ static void ofdrm_put_i2c(struct drm_device *dev, void *data)
 	for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
 		struct ofdrm_output *out = &odev->outputs[i];
 
-		if (out->ddc)
-			i2c_put_adapter(out->ddc);
-		if (out->tx)
-			i2c_put_adapter(out->tx);
-		if (out->gipper)
-			i2c_put_adapter(out->gipper);
+		i2c_put_adapter(out->ddc);
+		i2c_put_adapter(out->gipper);
+		i2c_put_adapter(out->tx);
+		i2c_put_adapter(out->amp);
+		i2c_put_adapter(out->enc);
 	}
 }
 
 /*
- * Toma los buses i2c de las tres salidas: el de la tarjeta de monitor (el
- * crossbar DRAKE + la ROM EDID), el del transmisor y el del Gipper.  Se
- * devuelven al liberar el drm_device.
+ * El chip I2C al que apunta la phandle "prop" de "np": su bus (con una
+ * referencia) y su direccion.  Sin la propiedad, la salida va sin ese chip
+ * (0).  Si el cliente todavia no existe (el bus o el mux pca954x cargan
+ * despues que este driver), -EPROBE_DEFER.
+ */
+static int ofdrm_of_i2c_chip(struct device_node *np, const char *prop,
+			     struct i2c_adapter **adap, u8 *addr)
+{
+	struct device_node *chip;
+	struct i2c_client *client;
+
+	chip = of_parse_phandle(np, prop, 0);
+	if (!chip)
+		return 0;
+	client = of_find_i2c_device_by_node(chip);
+	of_node_put(chip);
+	if (!client)
+		return -EPROBE_DEFER;
+
+	*adap = i2c_get_adapter(i2c_adapter_id(client->adapter));
+	*addr = client->addr;
+	put_device(&client->dev);
+
+	return *adap ? 0 : -EPROBE_DEFER;
+}
+
+/*
+ * Los chips I2C de las salidas, del device tree.  El nodo del display
+ * tiene un subnodo por salida (reg = 0 MON1, 1 MON2, 2 MON3) con las
+ * phandles de sus chips, que viven en el canal del mux donde estan de
+ * verdad:
  *
- * Sin scanout_osd (no es un HDX) un bus que falta solo degrada su salida
- * (sin EDID -> modo del framebuffer).  En un HDX los buses los crean el
- * i2c-mpc y el mux pca954x, que pueden cargar despues que este driver:
- * entonces -EPROBE_DEFER, para no quedarse sin crossbar ni EDID.
+ *	display@f800000 {
+ *		polycom,drake = <&drake>;	   crossbar + router de la DDC
+ *		polycom,gipper = <&gipper>;	   crossbar de las fuentes
+ *		output@0 {
+ *			reg = <0>;
+ *			polycom,transmitter = <&ch7303_mon1>;
+ *			polycom,amplifier = <&ths7303_mon1>;
+ *		};
+ *		...
+ *		output@2 {
+ *			reg = <2>;
+ *			polycom,transmitter = <&fs453>;
+ *			polycom,tv-encoder = <&adv7171>;
+ *		};
+ *	};
+ *
+ * La ROM EDID del monitor esta detras del Drake, en su mismo bus.  Los
+ * numeros de bus no se usan: dependen del orden de probe.
  */
 static int ofdrm_get_i2c(struct ofdrm_device *odev)
 {
-	unsigned int ddc_buses[OFDRM_NUM_OUTPUTS] = {
-		ddc_bus1, ddc_bus2, ddc_bus3
-	};
-	bool missing = false;
-	unsigned int i;
+	struct device_node *np = odev->dev.dev->of_node;
+	struct device_node *onp;
 	int ret;
-
-	for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
-		struct ofdrm_output *out = &odev->outputs[i];
-		bool sd = ofdrm_output_desc[i].kind == OFDRM_OUT_SD;
-
-		out->ddc = i2c_get_adapter(ddc_buses[i]);
-		out->tx = i2c_get_adapter(sd ? sd_bus : ch7303_bus);
-		out->gipper = i2c_get_adapter(gipper_bus);
-		if (!out->ddc || !out->tx || !out->gipper)
-			missing = true;
-	}
 
 	ret = drmm_add_action_or_reset(&odev->dev, ofdrm_put_i2c, odev);
 	if (ret)
 		return ret;
 
-	if (missing && scanout_osd)
-		return dev_err_probe(odev->dev.dev, -EPROBE_DEFER,
-				     "faltan buses i2c de las salidas (DDC/transmisor/Gipper)\n");
+	for_each_child_of_node(np, onp) {
+		struct ofdrm_output *out;
+		u32 idx;
+
+		if (!of_node_name_eq(onp, "output") ||
+		    of_property_read_u32(onp, "reg", &idx) ||
+		    idx >= ARRAY_SIZE(odev->outputs))
+			continue;
+		out = &odev->outputs[idx];
+
+		ret = ofdrm_of_i2c_chip(np, "polycom,drake", &out->ddc, &out->drake_addr);
+		if (!ret)
+			ret = ofdrm_of_i2c_chip(np, "polycom,gipper", &out->gipper,
+						&out->gipper_addr);
+		if (!ret)
+			ret = ofdrm_of_i2c_chip(onp, "polycom,transmitter", &out->tx,
+						&out->tx_addr);
+		if (!ret)
+			ret = ofdrm_of_i2c_chip(onp, "polycom,amplifier", &out->amp,
+						&out->amp_addr);
+		if (!ret)
+			ret = ofdrm_of_i2c_chip(onp, "polycom,tv-encoder", &out->enc,
+						&out->adv7171_addr);
+		if (ret) {
+			of_node_put(onp);
+			return dev_err_probe(odev->dev.dev, ret,
+					     "salida %u: falta un chip I2C del device tree\n",
+					     idx);
+		}
+	}
 
 	return 0;
 }
@@ -3272,6 +3427,16 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 	format = display_get_validated_format(dev, depth, big_endian);
 	if (IS_ERR(format))
 		return ERR_CAST(format);
+	/*
+	 * En el HDX nadie escanea el fb de firmware: el frame se copia al OSD
+	 * de la FPGA, que lee ARGB de 32 bits en little-endian (B, G, R, A en
+	 * memoria) y mezcla con el alfa (0 = transparente).  Ese es el formato
+	 * nativo, diga lo que diga el nodo del fb de firmware; con XRGB el
+	 * drm_fb_blit() pone el alfa en 0xff.  Medido en el HDX real con
+	 * tools/hdxreg (2026-10-21).
+	 */
+	if (scanout_osd && format->cpp[0] == 4)
+		format = drm_format_info(DRM_FORMAT_ARGB8888);
 	if (!linebytes) {
 		linebytes = drm_format_info_min_pitch(format, 0, width);
 		if (drm_WARN_ON(dev, !linebytes))
@@ -3365,10 +3530,16 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 		odev->fpga_ctrl = devm_ioremap(&pdev->dev, fpga_ctrl + HSI_CTRL_OFF, 0x100);
 		odev->fpga_osd0 = devm_ioremap(&pdev->dev, scanout_osd, 0x800000);
 		if (odev->fpga_ctrl && odev->fpga_osd0) {
+			/*
+			 * El init del HSI de vhad.ko para el OSD0.  El OSD1 no
+			 * se toca: su registro en reposo es el que dejo el
+			 * firmware (0), y solo se pagina para escribir el SEC.
+			 */
+			odev->hsi_page_idle[1] = in_be32(odev->fpga_ctrl + HSI_OSD1_CTRL);
 			out_be32(odev->fpga_ctrl + 0, 0x000000c0);		/* master */
 			out_be32(odev->fpga_ctrl + HSI_OSD0_CTRL, 0x07008006);
 			out_be32(odev->fpga_ctrl + HSI_OSD0_CTRL, 0x07000006);
-			out_be32(odev->fpga_ctrl + HSI_OSD1_CTRL, 0x07000006);
+			odev->hsi_page_idle[0] = 0x07000006;
 			/* MAIN usa el OSD0 (BAR2) */
 			odev->sources[0].osd = odev->fpga_osd0;
 			drm_info(dev, "scanout OSD: fb -> FPGA OSD0 0x%lx (ctrl 0x%lx+0x%x, stride %u)\n",
@@ -3449,6 +3620,15 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 
 	nformats = drm_fb_build_fourcc_list(dev, &format->format, 1,
 					    odev->formats, ARRAY_SIZE(odev->formats));
+	/*
+	 * Con el OSD de la FPGA (ARGB8888) y un host big-endian, fbdev pide el
+	 * XRGB8888 en el orden de bytes del host (BGRX8888): se convierte en
+	 * ofdrm_bgrx8888_to_argb8888().
+	 */
+	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) &&
+	    format->format == DRM_FORMAT_ARGB8888 &&
+	    nformats < ARRAY_SIZE(odev->formats))
+		odev->formats[nformats++] = DRM_FORMAT_BGRX8888;
 
 	mutex_init(&odev->scanout_lock);
 
@@ -3490,6 +3670,11 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 
 	/* Los tres conectores (MON1, MON2, MON3) y sus codificadores */
 
+	/* la propiedad "subconnector" de las tomas DVI-I (DVI-D / DVI-A) */
+	ret = drm_mode_create_dvi_i_properties(dev);
+	if (ret)
+		return ERR_PTR(ret);
+
 	for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
 		struct ofdrm_output *out = &odev->outputs[i];
 
@@ -3502,36 +3687,9 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 		out->gipper_out = ofdrm_output_desc[i].gipper_out;
 		out->ddc_ctrl = ofdrm_ddc_ctrl_value(out->mon_num);
 		out->de = ofdrm_de_for_connector(out->type);
+		out->hw_de = out->de;
 
-		/*
-		 * El cable de cada salida (dvi-d / dvi-a) decide el Data
-		 * Enable del Gipper.  Por defecto se deduce del tipo de
-		 * conector; el parametro de modulo lo puede forzar (es el
-		 * "--cable" de i2c-vcfg-legacy).
-		 */
-		switch (i) {
-		case 0:
-			if (cable1 >= 0)
-				out->de = cable1;
-			break;
-		case 1:
-			if (cable2 >= 0)
-				out->de = cable2;
-			break;
-		default:
-			if (cable3 >= 0)
-				out->de = cable3;
-			break;
-		}
-
-		/* los buses i2c ya los ha tomado ofdrm_get_i2c() */
-		if (out->kind == OFDRM_OUT_SD) {
-			out->fs453_addr = fs453_addr;
-			out->adv7171_addr = adv7171_addr;
-			out->tx_addr = fs453_addr;
-		} else {
-			out->tx_addr = i == 0 ? ch7303_addr1 : ch7303_addr2;
-		}
+		/* los chips I2C ya los ha tomado ofdrm_get_i2c() */
 
 		encoder = &out->encoder;
 		ret = drm_simple_encoder_init(dev, encoder, DRM_MODE_ENCODER_NONE);
@@ -3547,6 +3705,10 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 		if (ret)
 			return ERR_PTR(ret);
 		drm_connector_helper_add(connector, &ofdrm_connector_helper_funcs);
+		if (out->type == DRM_MODE_CONNECTOR_DVII)
+			drm_object_attach_property(&connector->base,
+						   dev->mode_config.dvi_i_subconnector_property,
+						   DRM_MODE_SUBCONNECTOR_Unknown);
 		/* Sin IRQ de HPD cableada: que el helper sondee detect() periodicamente. */
 		connector->polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
 		drm_connector_set_panel_orientation_with_quirk(connector,
@@ -3578,6 +3740,7 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 			continue;
 		}
 		out->edid_valid = true;
+		ofdrm_output_update_subconnector(out, (const struct edid *)buf);
 		out->orientation = ofdrm_edid_orientation(buf);
 		if (out->orientation != DRM_MODE_PANEL_ORIENTATION_UNKNOWN)
 			drm_connector_set_panel_orientation(&out->connector,
