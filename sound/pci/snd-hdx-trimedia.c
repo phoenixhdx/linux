@@ -194,6 +194,8 @@ struct hdx_trimedia_pcm {
 	unsigned long hw_ptr;	/* the position in the ring buffer */
 	unsigned int frames;	/* the frames of the transfer in flight */
 	bool running;
+	bool params_set;	/* counted in active_streams */
+	u32 status_bit;		/* HDX_TM_STATUS_TX or HDX_TM_STATUS_RX */
 };
 
 struct hdx_trimedia {
@@ -300,7 +302,7 @@ MODULE_PARM_DESC(firmware_zero, "Zero the rest of the memory");
 
 /*
  * Read the program of the DSP.  Returns 0 and leaves the buffer in "buf"
- * (the caller frees it with kfree), or an error.
+ * (the caller frees it with kvfree), or an error.
  */
 static int hdx_trimedia_read_program(const char *name, void **buf,
 				     size_t *size)
@@ -341,11 +343,11 @@ static int hdx_trimedia_read_program(const char *name, void **buf,
 	n = kernel_read(file, data, *size, &pos);
 	filp_close(file, NULL);
 	if (n < 0) {
-		kfree(data);
+		kvfree(data);
 		return (int)n;
 	}
 	if ((size_t)n != *size) {
-		kfree(data);
+		kvfree(data);
 		return -EIO;
 	}
 
@@ -375,7 +377,7 @@ static int hdx_trimedia_load_program(struct hdx_trimedia *tm)
 		dev_err(&tm->pdev->dev,
 			"el programa del TriMedia (%zu bytes) no cabe en la SDRAM (%zu bytes)\n",
 			size, mem_size);
-		kfree(buf);
+		kvfree(buf);
 		return -EINVAL;
 	}
 
@@ -402,7 +404,7 @@ static int hdx_trimedia_load_program(struct hdx_trimedia *tm)
 	/* 5. "start the DSP" */
 	hdx_tm_write(tm, HDX_TM_CTRL, HDX_TM_CTRL_START);
 
-	kfree(buf);
+	kvfree(buf);
 	dev_info(&tm->pdev->dev,
 		 "el programa del TriMedia esta cargado (%zu bytes) y el DSP ha arrancado\n",
 		 size);
@@ -686,6 +688,19 @@ static int hdx_trimedia_open(struct snd_pcm_substream *substream)
 
 static int hdx_trimedia_close(struct snd_pcm_substream *substream)
 {
+	struct hdx_trimedia_pcm *pcm = substream->private_data;
+	struct hdx_trimedia *tm = pcm->chip;
+
+	spin_lock_irq(&tm->lock);
+	pcm->running = false;
+	spin_unlock_irq(&tm->lock);
+
+	/*
+	 * The tasklet may still be using the runtime of this substream,
+	 * which the core frees after the close: wait for it.
+	 */
+	tasklet_kill(&tm->tasklet);
+
 	return 0;
 }
 
@@ -727,9 +742,12 @@ static int hdx_trimedia_hw_params(struct snd_pcm_substream *substream,
 	spin_lock_irq(&tm->lock);
 	/* the interrupt of the audio engine */
 	hdx_tm_write(tm, HDX_TM_INT_ENABLE, 1);
+	/* hw_params can be called more than once before the hw_free */
+	if (!pcm->params_set) {
+		pcm->params_set = true;
+		atomic_inc(&tm->active_streams);
+	}
 	spin_unlock_irq(&tm->lock);
-
-	atomic_inc(&tm->active_streams);
 
 	return 0;
 }
@@ -748,8 +766,11 @@ static int hdx_trimedia_hw_free(struct snd_pcm_substream *substream)
 	 * the capture without interrupts.  It is only turned off when there
 	 * is no stream left.
 	 */
-	if (atomic_dec_and_test(&tm->active_streams))
-		hdx_tm_write(tm, HDX_TM_INT_ENABLE, 0);
+	if (pcm->params_set) {
+		pcm->params_set = false;
+		if (atomic_dec_and_test(&tm->active_streams))
+			hdx_tm_write(tm, HDX_TM_INT_ENABLE, 0);
+	}
 	spin_unlock_irq(&tm->lock);
 
 	return 0;
@@ -764,8 +785,12 @@ static int hdx_trimedia_prepare(struct snd_pcm_substream *substream)
 	pcm->hw_ptr = 0;
 	pcm->frames = 0;
 	pcm->running = false;
-	/* clear the status of the engine */
-	hdx_tm_write(tm, HDX_TM_STATUS, HDX_TM_STATUS_TX | HDX_TM_STATUS_RX);
+	/*
+	 * Clear the status of this direction only: the other one may be
+	 * running.
+	 */
+	hdx_tm_write(tm, HDX_TM_STATUS, pcm->status_bit);
+	tm->status &= ~pcm->status_bit;
 	spin_unlock_irq(&tm->lock);
 
 	return 0;
@@ -963,6 +988,8 @@ static int hdx_trimedia_probe(struct pci_dev *pdev, const struct pci_device_id *
 	tm->card = card;
 	tm->playback.chip = tm;
 	tm->capture.chip = tm;
+	tm->playback.status_bit = HDX_TM_STATUS_TX;
+	tm->capture.status_bit = HDX_TM_STATUS_RX;
 	card->private_data = tm;
 	pcm->private_data = tm;
 

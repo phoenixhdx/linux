@@ -52,8 +52,9 @@ enum hdx_fpga_uart_fpga {
 /*
  * One entry of the per-port register table of the vendor driver.
  *
- * The register file of an FPGA is a sparse array of 32-bit big-endian words
- * addressed by byte offset from the base of BAR0.  All the registers of a
+ * The register file of an FPGA is a sparse array of 32-bit little-endian
+ * words (the byte order of the PCI bus, see re/out/fpga.c:35-63) addressed by
+ * byte offset from the base of BAR0.  All the registers of a
  * port live in that array; the table only says where.
  */
 struct hdx_fpga_uart_regs {
@@ -63,8 +64,8 @@ struct hdx_fpga_uart_regs {
 	u32 rx_avail;		/* [3]  mask: any bit set => a byte is waiting */
 	u32 enable;		/* [4]  mask of the "port enabled" bit */
 	u32 parity_mask;	/* [5]|[8]  bits cleared before writing parity */
-	u32 parity_a[3];	/* [7],[6],0  value for none/even/odd */
-	u32 parity_b[3];	/* [10],[9],0  value for none/even/odd */
+	u32 parity_a[3];	/* 0,[7],[6]  value for none/odd/even */
+	u32 parity_b[3];	/* 0,[10],[9]  value for none/odd/even */
 	u32 baud_reg;		/* [11] register holding the baud divisor */
 	u32 baud_shift;		/* [12] bit position of the divisor */
 	u32 baud_mask;		/* [13] mask of the divisor */
@@ -101,8 +102,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x0000, .tx_ready = 0x00000010, .rx_avail = 0x00000020,
 		.enable = 0x00001000,
 		.parity_mask = 0x000f0000,
-		.parity_a = { 0x00010000, 0x00000000, 0x00020000 },
-		.parity_b = { 0x00040000, 0x00000000, 0x00080000 },
+		.parity_a = { 0x00000000, 0x00010000, 0x00020000 },
+		.parity_b = { 0x00000000, 0x00040000, 0x00080000 },
 		.baud_reg = 0x0020, .baud_shift = 0, .baud_mask = 0x00000007,
 		.data = 0x1004, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00010000,
@@ -115,8 +116,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x9000, .tx_ready = 0x00000010, .rx_avail = 0x00000020,
 		.enable = 0x00100000,
 		.parity_mask = 0x00f00000,
-		.parity_a = { 0x00100000, 0x00000000, 0x00200000 },
-		.parity_b = { 0x00400000, 0x00000000, 0x00800000 },
+		.parity_a = { 0x00000000, 0x00100000, 0x00200000 },
+		.parity_b = { 0x00000000, 0x00400000, 0x00800000 },
 		.baud_reg = 0x0020, .baud_shift = 3, .baud_mask = 0x00000038,
 		.data = 0x1014, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00020000,
@@ -129,8 +130,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x9000, .tx_ready = 0x00000040, .rx_avail = 0x00000080,
 		.enable = 0x00200000,
 		.parity_mask = 0x0f000000,
-		.parity_a = { 0x01000000, 0x00000000, 0x02000000 },
-		.parity_b = { 0x04000000, 0x00000000, 0x08000000 },
+		.parity_a = { 0x00000000, 0x01000000, 0x02000000 },
+		.parity_b = { 0x00000000, 0x04000000, 0x08000000 },
 		.baud_reg = 0x0020, .baud_shift = 6, .baud_mask = 0x000001c0,
 		.data = 0x1018, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00040000,
@@ -143,8 +144,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x9000, .tx_ready = 0x00000100, .rx_avail = 0x00000200,
 		.enable = 0x00400000,
 		.parity_mask = 0xf0000000,
-		.parity_a = { 0x10000000, 0x00000000, 0x20000000 },
-		.parity_b = { 0x40000000, 0x00000000, 0x80000000 },
+		.parity_a = { 0x00000000, 0x10000000, 0x20000000 },
+		.parity_b = { 0x00000000, 0x40000000, 0x80000000 },
 		.baud_reg = 0x0020, .baud_shift = 9, .baud_mask = 0x00000e00,
 		.data = 0x101c, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00080000,
@@ -157,8 +158,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x0000, .tx_ready = 0x00000004, .rx_avail = 0x00000008,
 		.enable = 0x00010000,
 		.parity_mask = 0x0000000f,
-		.parity_a = { 0x00000001, 0x00000000, 0x00000002 },
-		.parity_b = { 0x00000004, 0x00000000, 0x00000008 },
+		.parity_a = { 0x00000000, 0x00000001, 0x00000002 },
+		.parity_b = { 0x00000000, 0x00000004, 0x00000008 },
 		.baud_reg = 0x0000, .baud_shift = 24, .baud_mask = 0x07000000,
 		.data = 0x1000, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00000001,
@@ -171,8 +172,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x9000, .tx_ready = 0x00000004, .rx_avail = 0x00000008,
 		.enable = 0x00010000,
 		.parity_mask = 0x000000f0,
-		.parity_a = { 0x00000010, 0x00000000, 0x00000020 },
-		.parity_b = { 0x00000040, 0x00000000, 0x00000080 },
+		.parity_a = { 0x00000000, 0x00000010, 0x00000020 },
+		.parity_b = { 0x00000000, 0x00000040, 0x00000080 },
 		.baud_reg = 0x9000, .baud_shift = 24, .baud_mask = 0x07000000,
 		.data = 0x1010, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00000002,
@@ -185,8 +186,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x9000, .tx_ready = 0x00000001, .rx_avail = 0x00000002,
 		.enable = 0x00020000,
 		.parity_mask = 0x00000f00,
-		.parity_a = { 0x00000100, 0x00000000, 0x00000200 },
-		.parity_b = { 0x00000400, 0x00000000, 0x00000800 },
+		.parity_a = { 0x00000000, 0x00000100, 0x00000200 },
+		.parity_b = { 0x00000000, 0x00000400, 0x00000800 },
 		.baud_reg = 0x9000, .baud_shift = 29, .baud_mask = 0xe0000000,
 		.data = 0x1008, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00000004,
@@ -199,8 +200,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x0004, .tx_ready = 0x00000010, .rx_avail = 0x00000020,
 		.enable = 0x00000040,
 		.parity_mask = 0x0000f000,
-		.parity_a = { 0x00001000, 0x00000000, 0x00002000 },
-		.parity_b = { 0x00004000, 0x00000000, 0x00008000 },
+		.parity_a = { 0x00000000, 0x00001000, 0x00002000 },
+		.parity_b = { 0x00000000, 0x00004000, 0x00008000 },
 		.baud_reg = 0x0004, .baud_shift = 7, .baud_mask = 0x00000380,
 		.data = 0x100c, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00000008,
@@ -213,8 +214,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x0018, .tx_ready = 0x00000001, .rx_avail = 0x00000002,
 		.enable = 0x00000010,
 		.parity_mask = 0x0000000f,
-		.parity_a = { 0x00000001, 0x00000000, 0x00000002 },
-		.parity_b = { 0x00000004, 0x00000000, 0x00000008 },
+		.parity_a = { 0x00000000, 0x00000001, 0x00000002 },
+		.parity_b = { 0x00000000, 0x00000004, 0x00000008 },
 		.baud_reg = 0x0018, .baud_shift = 8, .baud_mask = 0x00000700,
 		.data = 0x1000, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00000001,
@@ -227,8 +228,8 @@ static const struct hdx_fpga_uart_regs hdx_fpga_uart_regs[HDX_FPGA_UART_NR_PORTS
 		.status = 0x0018, .tx_ready = 0x00000004, .rx_avail = 0x00000008,
 		.enable = 0x00000020,
 		.parity_mask = 0x000000f0,
-		.parity_a = { 0x00000010, 0x00000000, 0x00000020 },
-		.parity_b = { 0x00000040, 0x00000000, 0x00000080 },
+		.parity_a = { 0x00000000, 0x00000010, 0x00000020 },
+		.parity_b = { 0x00000000, 0x00000040, 0x00000080 },
 		.baud_reg = 0x0018, .baud_shift = 12, .baud_mask = 0x00007000,
 		.data = 0x1004, .rx_more = 0x00000100,
 		.stopbits_mask = 0x00000002,

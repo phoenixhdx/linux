@@ -29,6 +29,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -94,6 +95,12 @@ struct hdx_fpga_uart {
 	void __iomem *ctrl;		/* the control FPGA's registers */
 	void __iomem *brio;		/* the Brio FPGA's registers */
 	int irq;
+	/*
+	 * The status, baud and line control registers hold fields of several
+	 * ports (and of both FPGAs' ports in the same layout), so every
+	 * read-modify-write of them goes under this one lock.
+	 */
+	spinlock_t reg_lock;
 };
 
 /* There is only one of these blocks in a system. */
@@ -126,14 +133,18 @@ static void hdx_fpga_uart_write(struct hdx_fpga_uart_port *port, u32 offset,
 static void hdx_fpga_uart_set_enable(struct hdx_fpga_uart_port *port, bool on)
 {
 	const struct hdx_fpga_uart_regs *regs = port->regs;
-	u32 status = hdx_fpga_uart_read(port, regs->status);
+	unsigned long flags;
+	u32 status;
 
+	spin_lock_irqsave(&port->uart->reg_lock, flags);
+	status = hdx_fpga_uart_read(port, regs->status);
 	if (on)
 		status |= regs->enable;
 	else
 		status &= ~regs->enable;
 
 	hdx_fpga_uart_write(port, regs->status, status);
+	spin_unlock_irqrestore(&port->uart->reg_lock, flags);
 }
 
 /*
@@ -180,7 +191,7 @@ static void hdx_fpga_uart_apply_line(struct hdx_fpga_uart_port *p,
 	unsigned long flags;
 	u32 value;
 
-	uart_port_lock_irqsave(&p->port, &flags);
+	spin_lock_irqsave(&p->uart->reg_lock, flags);
 
 	/* Baud divisor: a three bit field of a per port register. */
 	value = hdx_fpga_uart_read(p, regs->baud_reg);
@@ -200,7 +211,7 @@ static void hdx_fpga_uart_apply_line(struct hdx_fpga_uart_port *p,
 	value |= stopbits > 1 ? regs->stopbits_two : regs->stopbits_one;
 	hdx_fpga_uart_write(p, HDX_FPGA_UART_REG_LINECTL, value);
 
-	uart_port_unlock_irqrestore(&p->port, flags);
+	spin_unlock_irqrestore(&p->uart->reg_lock, flags);
 }
 
 /*
@@ -224,8 +235,13 @@ static void hdx_fpga_uart_set_termios(struct uart_port *port,
 			 "port %u: %u baud is not available, using %u baud\n",
 			 p->index, baud, rate);
 
-	if (old)
-		tty_termios_copy_hw(termios, old);
+	/*
+	 * Only force what the FPGA cannot do: the characters are always
+	 * eight bits (the vendor driver has no register for the size), and
+	 * there is no mark/space parity and no hardware flow control.
+	 */
+	termios->c_cflag &= ~(CSIZE | CMSPAR | CRTSCTS);
+	termios->c_cflag |= CS8;
 	tty_termios_encode_baud_rate(termios, rate, rate);
 
 	/* The parity of a port is a two bit field of register 0x70. */
@@ -287,10 +303,9 @@ static int hdx_fpga_uart_verify_port(struct uart_port *port,
 static void hdx_fpga_uart_start_tx(struct uart_port *port)
 {
 	struct hdx_fpga_uart_port *p = container_of(port, struct hdx_fpga_uart_port, port);
-	unsigned long flags;
 	unsigned char ch;
 
-	uart_port_lock_irqsave(port, &flags);
+	/* The serial core calls this with the port lock held. */
 	while (uart_fifo_get(port, &ch)) {
 		unsigned int timeout = HDX_FPGA_UART_TX_TIMEOUT;
 
@@ -303,7 +318,6 @@ static void hdx_fpga_uart_start_tx(struct uart_port *port)
 		}
 		hdx_fpga_uart_write(p, p->regs->data, ch);
 	}
-	uart_port_unlock_irqrestore(port, flags);
 }
 
 static void hdx_fpga_uart_stop_tx(struct uart_port *port)
@@ -363,6 +377,10 @@ static irqreturn_t hdx_fpga_uart_irq(int irq, void *data)
 		u32 status, value;
 		bool claimed, opened;
 
+		/* the ports of the Brio FPGA, when its window is absent */
+		if (!p->mmio)
+			continue;
+
 		status = hdx_fpga_uart_read(p, p->regs->status);
 		if (!(status & p->regs->rx_avail))
 			continue;
@@ -419,6 +437,9 @@ static irqreturn_t hdx_fpga_uart_irq(int irq, void *data)
 static int hdx_fpga_uart_startup(struct uart_port *port)
 {
 	struct hdx_fpga_uart_port *p = container_of(port, struct hdx_fpga_uart_port, port);
+
+	if (!p->mmio)
+		return -ENODEV;
 
 	hdx_fpga_uart_set_enable(p, true);
 	WRITE_ONCE(p->opened, true);
@@ -667,6 +688,7 @@ static int hdx_fpga_uart_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	uart->dev = dev;
+	spin_lock_init(&uart->reg_lock);
 	platform_set_drvdata(pdev, uart);
 
 	if (!platform_get_resource(pdev, IORESOURCE_MEM, 0)) {
