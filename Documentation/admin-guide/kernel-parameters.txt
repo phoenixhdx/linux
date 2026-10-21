@@ -3674,6 +3674,13 @@
 			allocations which rules out almost all kernel
 			allocations. Use with caution!
 
+	mpc83xx_swdt_keepalive=
+			[PPC] On MPC83xx, service a System Watchdog left
+			enabled by the firmware from a kernel timer, from
+			arch_initcall until the mpc8xxx_wdt driver binds.
+			Format: <bool>
+			Default: CONFIG_PPC_83xx_SWDT_KEEPALIVE
+
 	MTD_Partition=	[MTD]
 			Format: <name>,<region-number>,<size>,<offset>
 

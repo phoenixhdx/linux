@@ -9,6 +9,8 @@
 #include <linux/kernel.h>
 #include <linux/of_platform.h>
 #include <linux/pci.h>
+#include <linux/platform_device.h>
+#include <linux/string.h>
 #include <linux/timer.h>
 
 #include <asm/debug.h>
@@ -70,8 +72,14 @@ void __noreturn mpc83xx_restart(char *cmd)
  * The vendor 2.6.33 kernel avoids this by feeding the watchdog from the kernel
  * much earlier.  Replicate that: ping it from a periodic kernel timer started
  * at arch_initcall time (long before the device_initcalls), so the dog stays
- * fed from early boot until the wdt driver / userspace takes over.  Both paths
- * write the same service sequence, so this never conflicts with the driver.
+ * fed from early boot until the wdt driver takes over.  Both paths write the
+ * same service sequence, so this never conflicts with the driver.
+ *
+ * Only for the boards that need it (CONFIG_PPC_83xx_SWDT_KEEPALIVE, or the
+ * "mpc83xx_swdt_keepalive=" boot parameter): on any other board a kernel
+ * timer servicing the watchdog forever would defeat it.  The timer stops when
+ * the mpc8xxx_wdt driver binds: with the watchdog running, the driver and the
+ * watchdog core keep it fed until userspace opens it.
  */
 #define SWDT_OFFSET	0x200
 #define SWDT_SWCRR	0x04
@@ -81,6 +89,13 @@ void __noreturn mpc83xx_restart(char *cmd)
 
 static void __iomem *swdt_base;
 static struct timer_list swdt_timer;
+static bool swdt_keepalive = IS_ENABLED(CONFIG_PPC_83xx_SWDT_KEEPALIVE);
+
+static int __init mpc83xx_swdt_keepalive_setup(char *str)
+{
+	return !kstrtobool(str, &swdt_keepalive);
+}
+__setup("mpc83xx_swdt_keepalive=", mpc83xx_swdt_keepalive_setup);
 
 static void mpc83xx_swdt_ping(struct timer_list *unused)
 {
@@ -90,8 +105,33 @@ static void mpc83xx_swdt_ping(struct timer_list *unused)
 	mod_timer(&swdt_timer, jiffies + SWDT_PING_SECS * HZ);
 }
 
+/* The real watchdog driver is bound: it takes over from the timer. */
+static int mpc83xx_swdt_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	struct device *dev = data;
+
+	if (action != BUS_NOTIFY_BOUND_DRIVER || !dev->driver ||
+	    strcmp(dev->driver->name, "mpc8xxx_wdt"))
+		return NOTIFY_DONE;
+
+	if (swdt_base) {
+		timer_shutdown_sync(&swdt_timer);
+		pr_info("mpc83xx: mpc8xxx_wdt took over the System Watchdog\n");
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block mpc83xx_swdt_nb = {
+	.notifier_call = mpc83xx_swdt_notify,
+};
+
 static int __init mpc83xx_swdt_init(void)
 {
+	if (!swdt_keepalive)
+		return 0;
+
 	swdt_base = ioremap(get_immrbase() + SWDT_OFFSET, 0x10);
 	if (!swdt_base)
 		return 0;
@@ -108,6 +148,7 @@ static int __init mpc83xx_swdt_init(void)
 		SWDT_PING_SECS);
 	timer_setup(&swdt_timer, mpc83xx_swdt_ping, 0);
 	mpc83xx_swdt_ping(&swdt_timer);
+	bus_register_notifier(&platform_bus_type, &mpc83xx_swdt_nb);
 	return 0;
 }
 arch_initcall(mpc83xx_swdt_init);

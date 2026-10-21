@@ -72,6 +72,23 @@ config KMETER1
 	help
 	  This enables support for the Keymile KMETER1 board.
 
+config PPC_83xx_SWDT_KEEPALIVE
+	bool "Feed a firmware-enabled System Watchdog from early boot"
+	default n
+	help
+	  Some boards (the Polycom HDX, which reuses the MPC834x ITX
+	  support) come out of the boot loader with the System Watchdog
+	  armed, and on a slow e300 the board resets before the
+	  mpc8xxx_wdt driver probes at device_initcall time.  This option
+	  services the watchdog from a kernel timer started at
+	  arch_initcall time, only if the firmware enabled it, and stops
+	  as soon as the mpc8xxx_wdt driver binds (the watchdog core then
+	  keeps it fed until userspace takes over).
+
+	  It can be forced on or off at boot with
+	  "mpc83xx_swdt_keepalive=1" or "mpc83xx_swdt_keepalive=0".
+
+	  If unsure, say N.
 
 endif
 
