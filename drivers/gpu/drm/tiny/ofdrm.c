@@ -3,7 +3,6 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
-#include <linux/of_dma.h>
 #include <linux/string.h>
 #include <linux/dmaengine.h>
 #include <linux/i2c.h>
@@ -458,9 +457,13 @@ struct ofdrm_source {
  * solo lleva lo fijo del hardware.
  *
  * El puerto del Gipper (GIPPER_OUT_*) es el que lleva la señal de cada
- * monitor: MAIN_A para MON1 (fuente MAIN = OSD0), SEC_A para MON2 (fuente
- * SEC = OSD1) y SEC_B para MON3 (la RCA), como el mapeo del firmware
- * (gipperOutputMap: MON1=MAIN_A, MON2=SEC_A, MON3=SEC_B).
+ * monitor, como el mapeo del firmware: la tabla gipperOutputMap del avc
+ * (firmware/3.0.2.1-17007/filesystem/polycom/bin/avc, 0x10977dfc =
+ * {-1, 0, 2, 1, 3, 4, -1, 0, 1}, indexada por eVideoMonitorID) da
+ * MON1 = MAIN_A (0), MON2 = SEC_A (2) y MON3 = MAIN_B (1); SEC_B (3) es
+ * de MON4, que el HDX 7000 no tiene.  El puerto de la RCA no se ha medido
+ * en el hardware: se usa el del firmware hasta medirlo.  El OUT-SELECT
+ * del puerto elige igualmente la fuente (MAIN o SEC) que lleva.
  */
 static const struct {
 	enum ofdrm_output_kind kind;
@@ -470,7 +473,7 @@ static const struct {
 } ofdrm_output_desc[OFDRM_NUM_OUTPUTS] = {
 	{ OFDRM_OUT_DVI, DRM_MODE_CONNECTOR_HDMIA,     DRAKE_REG_MON1, GIPPER_OUT_MAIN_A },
 	{ OFDRM_OUT_DVI, DRM_MODE_CONNECTOR_DVII,      DRAKE_REG_MON2, GIPPER_OUT_SEC_A },
-	{ OFDRM_OUT_SD,  DRM_MODE_CONNECTOR_Composite, DRAKE_REG_MON3, GIPPER_OUT_SEC_B },
+	{ OFDRM_OUT_SD,  DRM_MODE_CONNECTOR_Composite, DRAKE_REG_MON3, GIPPER_OUT_MAIN_B },
 };
 
 struct ofdrm_device {
@@ -489,6 +492,12 @@ struct ofdrm_device {
 	struct i2c_adapter *ddc;
 	/* serializa el ruteo del DDC: un solo Drake a la vez */
 	struct mutex ddc_lock;
+	/*
+	 * serializa la programacion de los crossbars (Drake y Gipper): el
+	 * registro 0x03 del Gipper es global y se hace read-modify-write
+	 * desde el modeset de cada salida
+	 */
+	struct mutex xbar_lock;
 
 	/* puente de scanout: DMA del fb de firmware (0x0F800000) a la FPGA (BAR2) */
 	void __iomem *fpga_ctrl;	/* regs de control HSI de la FPGA (BAR0+0xa000) */
@@ -506,6 +515,17 @@ struct ofdrm_device {
 	struct dma_chan *scanout_chan;
 	struct completion scanout_done;
 	dma_addr_t osd_bus[2];
+
+	/*
+	 * hsi_lock serializa el camino de la imagen de las dos fuentes: el
+	 * fb de firmware (screen_base) es UN solo buffer intermedio para los
+	 * dos CRTC, y el registro de pagina HSI de cada OSD se toca alrededor
+	 * de cada copia.  staging_owner dice de que fuente es el contenido
+	 * actual de screen_base (-1 = de ninguna): si es de la otra, el
+	 * siguiente frame se compone entero, no solo las filas dañadas.
+	 */
+	struct mutex hsi_lock;
+	int staging_owner;
 
 	/* colormap */
 	void __iomem *cmap_base;
@@ -1122,21 +1142,41 @@ MODULE_PARM_DESC(scanout_p2p_frames, "frames de video entregados por el motor pe
 #define HSI_CTRL_OFF	0xa000
 #define HSI_OSD0_CTRL	0x08		/* gpHSIControlMaster[2] */
 #define HSI_OSD1_CTRL	0x0c
+#define HSI_OSD_PAGE_DEFAULT	0x07000006	/* la pagina que deja el init */
+
+/* El registro de pagina de la ventana OSD de una fuente (OSD0 / OSD1). */
+static void __iomem *ofdrm_hsi_page_reg(struct ofdrm_device *odev,
+					const struct ofdrm_source *src)
+{
+	return odev->fpga_ctrl + (src->index ? HSI_OSD1_CTRL : HSI_OSD0_CTRL);
+}
 
 /*
- * SetHSIPage: mapea la ventana de 8 MB del BAR OSD a la dirección 'addr' del
- * espacio OSD de la FPGA, escribiendo el descriptor de página (byte-swapeado)
- * en gpHSIControlOSD0. Igual que vhad.ko.
+ * SetHSIPage: mapea la ventana de 8 MB del BAR OSD de la fuente a la
+ * dirección 'addr' del espacio OSD de la FPGA, escribiendo el descriptor de
+ * página (byte-swapeado) en su registro de control (gpHSIControlOSD0 u
+ * OSD1).  Igual que vhad.ko.  Se llama con hsi_lock tomado.
  */
-static void ofdrm_set_hsi_page(struct ofdrm_device *odev, u32 addr)
+static void ofdrm_set_hsi_page(struct ofdrm_device *odev,
+			       const struct ofdrm_source *src, u32 addr)
 {
 	u32 u = (((addr >> 1) & 0x7fc00000) + (u32)osd_base) | 7;
 	u32 pv;
 
+	lockdep_assert_held(&odev->hsi_lock);
+
 	if (u > 0x8ffffff)
 		u += 0xfd000000;
 	pv = ((u & 0xfffffffe) << 24) + (u >> 24) + ((u >> 8) & 0xff00);
-	out_be32(odev->fpga_ctrl + HSI_OSD0_CTRL, pv);
+	out_be32(ofdrm_hsi_page_reg(odev, src), pv);
+}
+
+/* Deja el registro de pagina de la fuente en el estado conocido del init. */
+static void ofdrm_restore_hsi_page(struct ofdrm_device *odev,
+				   const struct ofdrm_source *src)
+{
+	lockdep_assert_held(&odev->hsi_lock);
+	out_be32(ofdrm_hsi_page_reg(odev, src), HSI_OSD_PAGE_DEFAULT);
 }
 
 /*
@@ -1158,7 +1198,8 @@ static void ofdrm_set_hsi_page(struct ofdrm_device *odev, u32 addr)
  *   180°: dest(x,y) = src(w-1-x, h-1-y)
  *   270°: dest(x,y) = src(y, h-1-x)      (antihorario)
  */
-static void ofdrm_scanout_hsi_rot(struct ofdrm_device *odev, void __iomem *osd,
+static void ofdrm_scanout_hsi_rot(struct ofdrm_device *odev,
+				  const struct ofdrm_source *osrc,
 				  unsigned int rot, unsigned int w,
 				  unsigned int h, unsigned int bpp)
 {
@@ -1166,9 +1207,12 @@ static void ofdrm_scanout_hsi_rot(struct ofdrm_device *odev, void __iomem *osd,
 	unsigned int dh = (rot & 1) ? w : h;	/* alto del OSD girado */
 	unsigned int stride = osd_stride ? osd_stride : dw * bpp;
 	const void __iomem *src = odev->screen_base.vaddr_iomem;
+	void __iomem *osd = osrc->osd;
 	unsigned int fb_pitch = odev->pitch;
 	u8 *rowbuf;
 	unsigned int dy;
+
+	lockdep_assert_held(&odev->hsi_lock);
 
 	if (!osd || !odev->fpga_ctrl)
 		return;
@@ -1206,13 +1250,13 @@ static void ofdrm_scanout_hsi_rot(struct ofdrm_device *odev, void __iomem *osd,
 			       (const u8 *)src + sy * fb_pitch + sx * bpp, bpp);
 		}
 
-		ofdrm_set_hsi_page(odev, osd_addr);
+		ofdrm_set_hsi_page(odev, osrc, osd_addr);
 		memcpy_toio(osd + (osd_addr & 0x7ffffc), rowbuf, dw * bpp);
 	}
 
 	kfree(rowbuf);
-	/* restaurar la página al default (deja el reg compartido en estado conocido) */
-	out_be32(odev->fpga_ctrl + HSI_OSD0_CTRL, 0x07000006);
+	/* restaurar la página al default (deja el reg en estado conocido) */
+	ofdrm_restore_hsi_page(odev, osrc);
 	scanout_cpu_bytes += (unsigned long)dw * dh * bpp;
 	odev->cpu_bytes += (unsigned long)dw * dh * bpp;
 }
@@ -1238,44 +1282,37 @@ static void ofdrm_scanout_hsi_rot(struct ofdrm_device *odev, void __iomem *osd,
 
 /*
  * La memoria del origen: el frame tiene que estar backed por un objeto GEM
- * con la memoria en una sola pieza fisicamente contigua (un dma-buf importado
- * por PRIME o un buffer CMA que crea el driver).  El eLo DMA no sabe
- * descriptor de tipo scatter-gather.
+ * DMA con la memoria en una sola pieza fisicamente contigua (un buffer CMA
+ * que crea el driver o un dma-buf importado por PRIME, que el helper de GEM
+ * DMA solo acepta si es contiguo).  El eLo DMA no sabe de scatter-gather.
  *
- * Devuelve la tabla de descriptores (la libera el llamante) y la direccion
- * de DMA del origen.
+ * La direccion es la dma_addr del objeto GEM DMA: la tabla de
+ * dma_get_sgtable() NO esta mapeada (no tiene sg_dma_address), asi que de
+ * ahi no se puede sacar.  Todos los objetos GEM de este driver son GEM DMA
+ * (DRM_GEM_DMA_DRIVER_OPS_VMAP).
+ *
+ * Devuelve 0 y la direccion de DMA del origen (con el offset del plano 0).
  */
-static struct sg_table *ofdrm_fb_dma_sgt(struct drm_framebuffer *fb,
-					 dma_addr_t *addr)
+static int ofdrm_fb_dma_addr(struct drm_framebuffer *fb, dma_addr_t *addr)
 {
 	struct drm_gem_object *obj;
-	struct sg_table *sgt;
+	struct drm_gem_dma_object *dma_obj;
 
 	if (!fb || fb->format->num_planes != 1)
-		return ERR_PTR(-EINVAL);
+		return -EINVAL;
 
 	obj = drm_gem_fb_get_obj(fb, 0);
-	if (!obj || !obj->funcs->get_sg_table)
-		return ERR_PTR(-EINVAL);
+	if (!obj)
+		return -EINVAL;
 
-	sgt = obj->funcs->get_sg_table(obj);
-	if (IS_ERR(sgt))
-		return sgt;
+	dma_obj = to_drm_gem_dma_obj(obj);
+	if (!dma_obj->dma_addr)
+		return -EINVAL;
+	if (fb->offsets[0] + (size_t)fb->pitches[0] * fb->height > obj->size)
+		return -EINVAL;
 
-	if (sgt->nents != 1) {
-		sg_free_table(sgt);
-		kfree(sgt);
-		return ERR_PTR(-ENOTSUPP);
-	}
-
-	*addr = sg_dma_address(sgt->sgl);
-	if (!*addr) {
-		sg_free_table(sgt);
-		kfree(sgt);
-		return ERR_PTR(-EINVAL);
-	}
-
-	return sgt;
+	*addr = dma_obj->dma_addr + fb->offsets[0];
+	return 0;
 }
 
 /* El fin de la transferencia: el motor DMA avisa y se despierta la espera. */
@@ -1291,28 +1328,38 @@ static int ofdrm_dma_copy(struct ofdrm_device *odev, dma_addr_t src,
 			  dma_addr_t dst, size_t len)
 {
 	struct dma_async_tx_descriptor *desc;
+	dma_cookie_t cookie;
 	int ret;
+
+	/* una transferencia a la vez: la completion es una sola */
+	lockdep_assert_held(&odev->hsi_lock);
 
 	desc = dmaengine_prep_dma_memcpy(odev->scanout_chan, dst, src, len,
 					  DMA_PREP_INTERRUPT);
 	if (!desc)
 		return -ENOMEM;
 
+	reinit_completion(&odev->scanout_done);
 	desc->callback = ofdrm_dma_complete;
 	desc->callback_param = &odev->scanout_done;
 
-	ret = dmaengine_submit(desc);
+	cookie = dmaengine_submit(desc);
+	ret = dma_submit_error(cookie);
 	if (ret)
 		return ret;
 
 	dma_async_issue_pending(odev->scanout_chan);
 
-	ret = wait_for_completion_timeout(&odev->scanout_done,
-					  msecs_to_jiffies(2000));
-	if (ret == 0)
+	if (!wait_for_completion_timeout(&odev->scanout_done,
+					 msecs_to_jiffies(2000))) {
+		/*
+		 * El motor no termino: pararlo antes de volver, para que no
+		 * siga escribiendo en la FPGA (ni llame al callback) cuando el
+		 * llamante ya ha seguido por la CPU.
+		 */
+		dmaengine_terminate_sync(odev->scanout_chan);
 		return -ETIMEDOUT;
-	if (ret < 0)
-		return ret;
+	}
 
 	return 0;
 }
@@ -1321,48 +1368,53 @@ static int ofdrm_dma_copy(struct ofdrm_device *odev, dma_addr_t src,
  * Manda las filas [y0,y1) del frame a la memoria de video de la FPGA con el
  * motor eLo DMA.  Los pixeles no pasan por la CPU: esto es el camino que
  * cumple el requisito de "escribir directo en el buffer de la FPGA".
+ *
+ * El destino es la ventana de 8 MB del OSD de la fuente, con su registro de
+ * pagina apuntando a osd_base, igual que en el camino de la CPU.  Se llama
+ * con hsi_lock tomado.
  */
 static int ofdrm_scanout_dma(struct ofdrm_device *odev,
 			      struct ofdrm_source *src,
 			      struct drm_framebuffer *fb,
 			      unsigned int y0, unsigned int y1)
 {
-	struct sg_table *sgt;
 	dma_addr_t src_dma, dst_bus;
 	unsigned int fb_pitch, osd_pitch, rowlen, y;
 	size_t moved = 0;
 	int ret;
 
-	if (!odev->scanout_chan)
+	lockdep_assert_held(&odev->hsi_lock);
+
+	if (!odev->scanout_chan || !odev->fpga_ctrl)
 		return -ENODEV;
 
 	dst_bus = odev->osd_bus[src->index];
 	if (!dst_bus)
 		return -ENODEV;
 
-	sgt = ofdrm_fb_dma_sgt(fb, &src_dma);
-	if (IS_ERR(sgt))
-		return PTR_ERR(sgt);
+	ret = ofdrm_fb_dma_addr(fb, &src_dma);
+	if (ret)
+		return ret;
 
 	fb_pitch = fb->pitches[0];
 	osd_pitch = osd_stride ? osd_stride : fb_pitch;
 	rowlen = min(fb_pitch, osd_pitch);
 
-	/*
-	 * El e300 no tiene DMA coherente con la cache de datos: hay que
-	 * volcar la cache de las paginas del origen antes de que el motor la
-	 * lea (el driver del vendor hace lo mismo: flush_dcache_range()).
-	 */
-	dma_sync_sgtable_for_device(odev->dev.dev, sgt, DMA_TO_DEVICE);
-#ifdef CONFIG_PPC
-	{
-		struct scatterlist *sg;
-		int iter;
+	/* la ventana de 8 MB tiene que alcanzar las filas que se mandan */
+	if ((size_t)y1 * osd_pitch > 0x800000)
+		return -E2BIG;
 
-		for_each_sgtable_sg(sgt, sg, iter)
-			flush_dcache_page(sg_page(sg));
-	}
-#endif
+	/*
+	 * Que el motor vea lo que la CPU escribio en el origen (en el 83xx
+	 * el DMA es coherente y esto no hace nada; en un SoC sin coherencia
+	 * vuelca la cache, como el flush_dcache_range() del driver del
+	 * vendor).
+	 */
+	dma_sync_single_for_device(odev->dev.dev,
+				   src_dma + (dma_addr_t)y0 * fb_pitch,
+				   (size_t)(y1 - y0) * fb_pitch, DMA_TO_DEVICE);
+
+	ofdrm_set_hsi_page(odev, src, (u32)osd_base);
 
 	if (fb_pitch == osd_pitch) {
 		/* las filas [y0,y1) son un bloque contiguo en las dos memorias */
@@ -1382,8 +1434,7 @@ static int ofdrm_scanout_dma(struct ofdrm_device *odev,
 		}
 	}
 
-	sg_free_table(sgt);
-	kfree(sgt);
+	ofdrm_restore_hsi_page(odev, src);
 
 	if (ret)
 		return ret;
@@ -1394,12 +1445,21 @@ static int ofdrm_scanout_dma(struct ofdrm_device *odev,
 	return 0;
 }
 
-static void ofdrm_scanout_hsi(struct ofdrm_device *odev, void __iomem *osd,
-			      int y0, int y1)
+/*
+ * Copia (con la CPU) las filas [y0,y1) de screen_base, donde se acaba de
+ * componer el frame de la fuente "osrc", a la ventana OSD de esa fuente
+ * (OSD0 para MAIN, OSD1 para SEC), paginando con su registro de pagina.  Se
+ * llama con hsi_lock tomado.
+ */
+static void ofdrm_scanout_hsi(struct ofdrm_device *odev,
+			      const struct ofdrm_source *osrc, int y0, int y1)
 {
 	const void __iomem *src = odev->screen_base.vaddr_iomem;
+	void __iomem *osd = osrc->osd;
 	unsigned int fb_pitch = odev->pitch;
 	unsigned int os = osd_stride ? osd_stride : fb_pitch;
+
+	lockdep_assert_held(&odev->hsi_lock);
 
 	if (!osd || !odev->fpga_ctrl)
 		return;
@@ -1420,8 +1480,8 @@ static void ofdrm_scanout_hsi(struct ofdrm_device *odev, void __iomem *osd,
 			u32 page_end = (a & ~0x7fffffu) + 0x800000;
 			u32 chunk = min(end, page_end) - a;
 
-			ofdrm_set_hsi_page(odev, a);
-			memcpy_toio(odev->fpga_osd0 + (a & 0x7ffffc),
+			ofdrm_set_hsi_page(odev, osrc, a);
+			memcpy_toio(osd + (a & 0x7ffffc),
 				    (const void __force *)s, chunk);
 			s += chunk;
 			a += chunk;
@@ -1434,13 +1494,13 @@ static void ofdrm_scanout_hsi(struct ofdrm_device *odev, void __iomem *osd,
 		for (y = y0; y < y1; y++) {
 			u32 osd_addr = (u32)osd_base + y * os;
 
-			ofdrm_set_hsi_page(odev, osd_addr);
-			memcpy_toio(odev->fpga_osd0 + (osd_addr & 0x7ffffc),
+			ofdrm_set_hsi_page(odev, osrc, osd_addr);
+			memcpy_toio(osd + (osd_addr & 0x7ffffc),
 				    (const void __force *)(src + y * fb_pitch), rowlen);
 		}
 	}
-	/* restaurar la página al default (deja el reg compartido en estado conocido) */
-	out_be32(odev->fpga_ctrl + HSI_OSD0_CTRL, 0x07000006);
+	/* restaurar la página al default (deja el reg en estado conocido) */
+	ofdrm_restore_hsi_page(odev, osrc);
 	scanout_cpu_bytes += (unsigned long)(y1 - y0) * min(fb_pitch, os);
 	odev->cpu_bytes += (unsigned long)(y1 - y0) * min(fb_pitch, os);
 }
@@ -1565,6 +1625,36 @@ fail:
 		 src->index, r);
 }
 
+/*
+ * Compone el rectangulo "damage" del plano en el fb de firmware
+ * (screen_base) y amplia [*y0, *y1) con las filas tocadas.  Con hsi_lock.
+ */
+static void ofdrm_blit_damage(struct ofdrm_device *odev,
+			      struct drm_plane_state *plane_state,
+			      const struct drm_rect *damage, int *y0, int *y1)
+{
+	struct drm_shadow_plane_state *shadow_plane_state =
+		to_drm_shadow_plane_state(plane_state);
+	const struct drm_format_info *dst_format = odev->format;
+	unsigned int dst_pitch = odev->pitch;
+	struct iosys_map dst = odev->screen_base;
+	struct drm_rect dst_clip = plane_state->dst;
+
+	lockdep_assert_held(&odev->hsi_lock);
+
+	if (!drm_rect_intersect(&dst_clip, damage))
+		return;
+
+	iosys_map_incr(&dst, drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip));
+	drm_fb_blit(&dst, &dst_pitch, dst_format->format, shadow_plane_state->data,
+		    plane_state->fb, damage, &shadow_plane_state->fmtcnv_state);
+
+	if (dst_clip.y1 < *y0)
+		*y0 = dst_clip.y1;
+	if (dst_clip.y2 > *y1)
+		*y1 = dst_clip.y2;
+}
+
 static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 						     struct drm_atomic_state *state)
 {
@@ -1572,14 +1662,12 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	struct ofdrm_device *odev = ofdrm_device_of_dev(dev);
 	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_plane_state *old_plane_state = drm_atomic_get_old_plane_state(state, plane);
-	struct drm_shadow_plane_state *shadow_plane_state = to_drm_shadow_plane_state(plane_state);
+	struct ofdrm_source *src = to_ofdrm_source_plane(plane);
 	struct drm_framebuffer *fb = plane_state->fb;
-	unsigned int dst_pitch = odev->pitch;
-	const struct drm_format_info *dst_format = odev->format;
 	struct drm_atomic_helper_damage_iter iter;
 	struct drm_rect damage;
 	int ret, idx;
-	int y0 = INT_MAX, y1 = 0;	/* rango de filas tocadas (para el DMA) */
+	int y0 = INT_MAX, y1 = 0;	/* rango de filas tocadas (para el OSD) */
 
 	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
 	if (ret)
@@ -1595,11 +1683,18 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	 * El DRM solo mantiene el timing (el modo del 9450) y da la direccion
 	 * de la ventana al driver del puente (ioctl HDX_SCANOUT_P2P).
 	 */
-	if (to_ofdrm_source_plane(plane)->p2p) {
+	if (src->p2p) {
 		scanout_p2p_bytes += (unsigned long)fb->pitches[0] * fb->height;
 		scanout_p2p_frames++;
 		goto out_drm_dev_exit;
 	}
+
+	/*
+	 * Todo lo que sigue usa el buffer intermedio (screen_base), las
+	 * ventanas OSD y sus registros de pagina, que son de las dos fuentes:
+	 * un commit no bloqueante de cada CRTC puede llegar aqui a la vez.
+	 */
+	mutex_lock(&odev->hsi_lock);
 
 	/*
 	 * Camino sin CPU: si el frame esta backed por un objeto GEM con
@@ -1609,48 +1704,38 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	 * firmware ni memcpy_toio).
 	 *
 	 * Solo con la rotacion 0: el HDX no tiene hardware de rotacion, y
-	 * girar es una operacion de la CPU.
+	 * girar es una operacion de la CPU.  (DRM_MODE_ROTATE_0 es un bit de
+	 * DRM_MODE_ROTATE_MASK, asi que hay que compararlo, no negarlo.)
 	 */
 	if (scanout_osd && odev->scanout_chan &&
-	    !(plane_state->rotation & DRM_MODE_ROTATE_MASK) &&
+	    (plane_state->rotation & DRM_MODE_ROTATE_MASK) == DRM_MODE_ROTATE_0 &&
 	    !plane_state->src_x && !plane_state->src_y) {
-		struct ofdrm_source *src = to_ofdrm_source_plane(plane);
-		struct sg_table *sgt;
-		dma_addr_t addr;
-
-		sgt = ofdrm_fb_dma_sgt(fb, &addr);
-		if (IS_ERR(sgt))
-			pr_warn_ratelimited("scanout: no puedo sacar el sgt del framebuffer (%ld)\n",
-					     PTR_ERR(sgt));
-		if (!IS_ERR(sgt)) {
-			sg_free_table(sgt);
-			kfree(sgt);
-
-			ret = ofdrm_scanout_dma(odev, src, fb, 0, fb->height);
-			if (!ret)
-				goto out_drm_dev_exit;
-			pr_warn_ratelimited("scanout por DMA fallo (%d); sigo por la CPU\n",
-					    ret);
-		}
+		ret = ofdrm_scanout_dma(odev, src, fb, 0, fb->height);
+		if (!ret)
+			goto out_unlock;
+		pr_warn_ratelimited("scanout por DMA fallo (%d); sigo por la CPU\n",
+				    ret);
 	}
 
-	drm_atomic_helper_damage_iter_init(&iter, old_plane_state, plane_state);
-	drm_atomic_for_each_plane_damage(&iter, &damage) {
-		struct iosys_map dst = odev->screen_base;
-		struct drm_rect dst_clip = plane_state->dst;
+	/*
+	 * El fb de firmware es un solo buffer para las dos fuentes: si lo
+	 * ultimo que se compuso en el era de la otra fuente, las filas no
+	 * dañadas no son de esta, y hay que componer el plano entero.
+	 */
+	if (odev->staging_owner != (int)src->index) {
+		struct drm_rect full = drm_plane_state_src(plane_state);
 
-		if (!drm_rect_intersect(&dst_clip, &damage))
-			continue;
-
-		iosys_map_incr(&dst, drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip));
-		drm_fb_blit(&dst, &dst_pitch, dst_format->format, shadow_plane_state->data, fb,
-			    &damage, &shadow_plane_state->fmtcnv_state);
-
-		if (dst_clip.y1 < y0)
-			y0 = dst_clip.y1;
-		if (dst_clip.y2 > y1)
-			y1 = dst_clip.y2;
+		drm_rect_init(&damage, full.x1 >> 16, full.y1 >> 16,
+			      drm_rect_width(&full) >> 16,
+			      drm_rect_height(&full) >> 16);
+		ofdrm_blit_damage(odev, plane_state, &damage, &y0, &y1);
+	} else {
+		drm_atomic_helper_damage_iter_init(&iter, old_plane_state,
+						   plane_state);
+		drm_atomic_for_each_plane_damage(&iter, &damage)
+			ofdrm_blit_damage(odev, plane_state, &damage, &y0, &y1);
 	}
+	odev->staging_owner = src->index;
 
 	/*
 	 * Puente de scanout: empujar las filas que cambiaron al OSD de la
@@ -1661,27 +1746,26 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	 * entera, girada.
 	 */
 	if (scanout_osd && y1 > y0) {
-		struct ofdrm_source *src = to_ofdrm_source_plane(plane);
 		unsigned int rot = plane_state->rotation & DRM_MODE_ROTATE_MASK;
 
 		switch (rot) {
 		case DRM_MODE_ROTATE_0:
-			ofdrm_scanout_hsi(odev, src->osd, y0, y1);
+			ofdrm_scanout_hsi(odev, src, y0, y1);
 			break;
 		case DRM_MODE_ROTATE_90:
-			ofdrm_scanout_hsi_rot(odev, src->osd, 1,
+			ofdrm_scanout_hsi_rot(odev, src, 1,
 					      odev->mode.hdisplay,
 					      odev->mode.vdisplay,
 					      odev->format->cpp[0]);
 			break;
 		case DRM_MODE_ROTATE_180:
-			ofdrm_scanout_hsi_rot(odev, src->osd, 2,
+			ofdrm_scanout_hsi_rot(odev, src, 2,
 					      odev->mode.hdisplay,
 					      odev->mode.vdisplay,
 					      odev->format->cpp[0]);
 			break;
 		case DRM_MODE_ROTATE_270:
-			ofdrm_scanout_hsi_rot(odev, src->osd, 3,
+			ofdrm_scanout_hsi_rot(odev, src, 3,
 					      odev->mode.hdisplay,
 					      odev->mode.vdisplay,
 					      odev->format->cpp[0]);
@@ -1689,6 +1773,8 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 		}
 	}
 
+out_unlock:
+	mutex_unlock(&odev->hsi_lock);
 out_drm_dev_exit:
 	drm_dev_exit(idx);
 out_drm_gem_fb_end_cpu_access:
@@ -1720,11 +1806,15 @@ static void ofdrm_primary_plane_helper_atomic_disable(struct drm_plane *plane,
 		return;
 
 	/* Clear buffer to black if disabled */
+	mutex_lock(&odev->hsi_lock);
 	dst_vmap += drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip);
 	for (i = 0; i < lines; ++i) {
 		memset_io(dst_vmap, 0, linepixels * dst_format->cpp[0]);
 		dst_vmap += dst_pitch;
 	}
+	/* el fb de firmware ya no tiene el frame de ninguna fuente */
+	odev->staging_owner = -1;
+	mutex_unlock(&odev->hsi_lock);
 
 	drm_dev_exit(idx);
 }
@@ -1898,9 +1988,10 @@ static int ofdrm_i2c_write_byte(struct i2c_adapter *ad, u8 addr, u8 reg, u8 val)
 }
 
 /*
- * El FS453 usa un acceso multi-byte "big-endian incremental" de 2 o 4 bytes:
- * el byte alto primero en "reg", luego reg+1, reg+2...  (fs453WriteMultiByte,
- * catalogo 02 §3.2).
+ * El FS453 usa un acceso multi-byte "little-endian incremental" de 2 o 4
+ * bytes: el byte BAJO en "reg", el siguiente en reg+1, reg+2...  Es lo que
+ * hace fs453WriteMultiByte() del firmware: escribe (uint8_t)data en reg y
+ * luego reg++ y data >>= 8 (re/out/avc-video/fs453.c.c:63-71).
  */
 static int ofdrm_i2c_write_multi(struct i2c_adapter *ad, u8 addr, u8 reg,
 				  u32 data, int bytes)
@@ -1909,7 +2000,7 @@ static int ofdrm_i2c_write_multi(struct i2c_adapter *ad, u8 addr, u8 reg,
 
 	for (i = 0; i < bytes; i++) {
 		ret = ofdrm_i2c_write_byte(ad, addr, reg + i,
-					   (u8)(data >> (8 * (bytes - 1 - i))));
+					   (u8)(data >> (8 * i)));
 		if (ret)
 			return ret;
 	}
@@ -2225,6 +2316,8 @@ static void ofdrm_gipper_set_de(struct ofdrm_output *out, u8 de)
 		{ .addr = gipper_addr, .flags = I2C_M_RD, .len = 1, .buf = &old },
 	};
 	struct i2c_msg wr = { .addr = gipper_addr, .flags = 0, .len = 2, .buf = w };
+
+	lockdep_assert_held(&out->odev->xbar_lock);
 
 	if (!a)
 		return;
@@ -2874,6 +2967,7 @@ static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
 						 struct drm_connector_state *conn_state)
 {
 	struct ofdrm_output *out = to_ofdrm_output_encoder(encoder);
+	struct ofdrm_device *odev = out->odev;
 	struct drm_device *dev = encoder->dev;
 	struct drm_display_mode *mode = &crtc_state->mode;
 	struct ofdrm_source *src = NULL;
@@ -2886,6 +2980,13 @@ static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
 		sec = src->index != 0;
 	}
 
+	/*
+	 * Los crossbars son de todas las salidas (el 0x03 del Gipper es un
+	 * registro global que se lee y se reescribe): el modeset de otra
+	 * salida (otro CRTC, commit no bloqueante) no puede intercalarse.
+	 */
+	mutex_lock(&odev->xbar_lock);
+
 	/* 1. el crossbar Drake: cada monitor elige su fuente (MAIN o SEC) */
 	ofdrm_drake_set_route(out, sec);
 
@@ -2896,6 +2997,8 @@ static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
 	ofdrm_gipper_set_de(out, out->de);
 	if (src)
 		ofdrm_gipper_set_route(out, src, out->de);
+
+	mutex_unlock(&odev->xbar_lock);
 
 	/* 3. el timing y el transmisor de esta salida */
 	if (out->kind == OFDRM_OUT_SD) {
@@ -2954,6 +3057,47 @@ static void ofdrm_put_i2c(struct drm_device *dev, void *data)
 		if (out->gipper)
 			i2c_put_adapter(out->gipper);
 	}
+}
+
+/*
+ * Toma los buses i2c de las tres salidas: el de la tarjeta de monitor (el
+ * crossbar DRAKE + la ROM EDID), el del transmisor y el del Gipper.  Se
+ * devuelven al liberar el drm_device.
+ *
+ * Sin scanout_osd (no es un HDX) un bus que falta solo degrada su salida
+ * (sin EDID -> modo del framebuffer).  En un HDX los buses los crean el
+ * i2c-mpc y el mux pca954x, que pueden cargar despues que este driver:
+ * entonces -EPROBE_DEFER, para no quedarse sin crossbar ni EDID.
+ */
+static int ofdrm_get_i2c(struct ofdrm_device *odev)
+{
+	unsigned int ddc_buses[OFDRM_NUM_OUTPUTS] = {
+		ddc_bus1, ddc_bus2, ddc_bus3
+	};
+	bool missing = false;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
+		struct ofdrm_output *out = &odev->outputs[i];
+		bool sd = ofdrm_output_desc[i].kind == OFDRM_OUT_SD;
+
+		out->ddc = i2c_get_adapter(ddc_buses[i]);
+		out->tx = i2c_get_adapter(sd ? sd_bus : ch7303_bus);
+		out->gipper = i2c_get_adapter(gipper_bus);
+		if (!out->ddc || !out->tx || !out->gipper)
+			missing = true;
+	}
+
+	ret = drmm_add_action_or_reset(&odev->dev, ofdrm_put_i2c, odev);
+	if (ret)
+		return ret;
+
+	if (missing && scanout_osd)
+		return dev_err_probe(odev->dev.dev, -EPROBE_DEFER,
+				     "faltan buses i2c de las salidas (DDC/transmisor/Gipper)\n");
+
+	return 0;
 }
 
 static const struct drm_mode_config_funcs ofdrm_mode_config_funcs = {
@@ -3052,6 +3196,22 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 		return ERR_CAST(odev);
 	dev = &odev->dev;
 	platform_set_drvdata(pdev, dev);
+
+	mutex_init(&odev->ddc_lock);
+	mutex_init(&odev->xbar_lock);
+	mutex_init(&odev->hsi_lock);
+	init_completion(&odev->scanout_done);
+	odev->staging_owner = -1;
+
+	/*
+	 * Los buses i2c de las salidas, lo primero: si falta alguno (el
+	 * driver del bus o del mux todavia no ha cargado) y el equipo es un
+	 * HDX (scanout_osd), se reintenta el probe mas tarde en vez de dejar
+	 * la salida degradada para siempre.
+	 */
+	ret = ofdrm_get_i2c(odev);
+	if (ret)
+		return ERR_PTR(ret);
 
 	ret = ofdrm_device_init_pci(odev);
 	if (ret)
@@ -3290,7 +3450,6 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 	nformats = drm_fb_build_fourcc_list(dev, &format->format, 1,
 					    odev->formats, ARRAY_SIZE(odev->formats));
 
-	mutex_init(&odev->ddc_lock);
 	mutex_init(&odev->scanout_lock);
 
 	for (i = 0; i < ARRAY_SIZE(odev->sources); i++) {
@@ -3333,9 +3492,6 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 
 	for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
 		struct ofdrm_output *out = &odev->outputs[i];
-		unsigned int ddc_buses[OFDRM_NUM_OUTPUTS] = {
-			ddc_bus1, ddc_bus2, ddc_bus3
-		};
 
 		out->odev = odev;
 		out->index = i;
@@ -3368,14 +3524,7 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 			break;
 		}
 
-		/*
-		 * Bus de la tarjeta de monitor (el crossbar DRAKE + la ROM EDID)
-		 * y bus del transmisor.  Si un bus no existe, el conector
-		 * degrada con elegancia (sin EDID -> modo del framebuffer).
-		 */
-		out->ddc = i2c_get_adapter(ddc_buses[i]);
-		out->tx = i2c_get_adapter(out->kind == OFDRM_OUT_SD ? sd_bus : ch7303_bus);
-		out->gipper = i2c_get_adapter(gipper_bus);
+		/* los buses i2c ya los ha tomado ofdrm_get_i2c() */
 		if (out->kind == OFDRM_OUT_SD) {
 			out->fs453_addr = fs453_addr;
 			out->adv7171_addr = adv7171_addr;
@@ -3408,11 +3557,6 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 		if (ret)
 			return ERR_PTR(ret);
 	}
-
-	/* Los adaptadores i2c se devuelven al quitar el dispositivo */
-	ret = drmm_add_action_or_reset(dev, ofdrm_put_i2c, odev);
-	if (ret)
-		return ERR_PTR(ret);
 
 	/*
 	 * La orientacion del panel de cada salida sale del EDID (byte 0x0f del
@@ -3507,38 +3651,72 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
  * FPGA (0x70000000) with the CPU out of the data path.
  *
  * The channel is the one the device tree points to with "dmas" (the channel 0
- * of the eLo DMA of the MPC83xx).
+ * of the eLo DMA of the MPC83xx), found by hand: fsldma has no OF DMA xlate.
  */
 static int ofdrm_source_channel(struct dma_chan *chan)
 {
 	return chan ? chan->chan_id : -1;
 }
 
-/* El motor del HDX: el eLo DMA del SoC (e00082a8.dma). */
+/*
+ * El canal que nombra el device tree con "dmas = <&dma N>": el fsldma no
+ * registra un traductor de OF DMA (of_dma_controller_register), asi que
+ * of_dma_request_slave_channel() / dma_request_chan() no lo encuentran (y
+ * el nodo no tiene "dma-names").  Se busca a mano: el controlador es el
+ * nodo de la phandle y el canal, el indice.  Sin "dmas", el primer canal
+ * del eLo (e00082a8.dma).
+ */
+struct ofdrm_elo_match {
+	struct device_node *np;		/* el controlador ("dmas"), o NULL */
+	int index;			/* el canal dentro de el, o -1 */
+};
+
 static bool ofdrm_elo_filter(struct dma_chan *chan, void *arg)
 {
+	const struct ofdrm_elo_match *m = arg;
 	struct device *dev = chan->device->dev;
 
-	return dev && dev_name(dev) && strstr(dev_name(dev), "82a8");
+	if (!dev)
+		return false;
+	if (m->np)
+		return dev->of_node == m->np &&
+		       (m->index < 0 || chan->chan_id == m->index);
+
+	return dev_name(dev) && strstr(dev_name(dev), "82a8");
+}
+
+static void ofdrm_release_scanout_channel(void *data)
+{
+	dma_release_channel(data);
 }
 
 static struct dma_chan *ofdrm_scanout_channel(struct platform_device *pdev)
 {
+	struct ofdrm_elo_match m = { .np = NULL, .index = -1 };
+	struct of_phandle_args args;
 	struct dma_chan *chan;
 	dma_cap_mask_t mask;
 
-	chan = of_dma_request_slave_channel(pdev->dev.of_node, "dmas");
-	if (IS_ERR(chan)) {
-		/* el canal que nombra el device tree, o el primero del eLo */
-		dma_cap_zero(mask);
-		dma_cap_set(DMA_SLAVE, mask);
-		chan = dma_request_channel(mask, ofdrm_elo_filter, NULL);
-		if (IS_ERR(chan)) {
-			dev_warn(&pdev->dev, "sin motor de DMA para el scanout (%ld): el scanout copiara con la CPU\n",
-				 PTR_ERR(chan));
-			return NULL;
-		}
+	if (!of_parse_phandle_with_args(pdev->dev.of_node, "dmas",
+					"#dma-cells", 0, &args)) {
+		m.np = args.np;
+		if (args.args_count >= 1)
+			m.index = args.args[0];
 	}
+
+	dma_cap_zero(mask);
+	dma_cap_set(DMA_MEMCPY, mask);
+	/* dma_request_channel() devuelve NULL si no hay canal, no un ERR_PTR */
+	chan = dma_request_channel(mask, ofdrm_elo_filter, &m);
+	of_node_put(m.np);
+	if (!chan) {
+		dev_warn(&pdev->dev, "sin motor de DMA para el scanout: el scanout copiara con la CPU\n");
+		return NULL;
+	}
+
+	if (devm_add_action_or_reset(&pdev->dev, ofdrm_release_scanout_channel,
+				     chan))
+		return NULL;
 
 	return chan;
 }
@@ -3681,7 +3859,10 @@ static int ofdrm_media_xfer(struct ofdrm_device *odev, struct hdx_xfer *xfer)
 	if (!odev->scanout_chan)
 		return -EOPNOTSUPP;
 
+	/* el canal y su completion son los del scanout: uno a la vez */
+	mutex_lock(&odev->hsi_lock);
 	ret = ofdrm_dma_copy(odev, src, dst, len);
+	mutex_unlock(&odev->hsi_lock);
 	if (ret)
 		return ret;
 

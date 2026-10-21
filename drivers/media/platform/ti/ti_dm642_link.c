@@ -221,6 +221,17 @@
 #define TI_DM642_PCIMC_READPREF	2	/* una lectura del master */
 #define TI_DM642_PCIMC_READNOPREF	3	/* una lectura del master */
 
+/*
+ * The bits of the PCIIS that say that the master aborted.
+ *
+ * TODO: the positions are not confirmed.  The reference code of TI names
+ * the sources (MASTEROK, PCIMASTER, PCITARGET, HOSTSW) but takes the masks
+ * from the CSL headers, which are not in docs/hdx-fisico/referencias/, and
+ * SPRU581 is not there either.  PCIMASTER and PCITARGET are probably the
+ * bits 2 and 3, not 0 and 1; the emulator raises 0x02 for an abort.
+ */
+#define TI_DM642_PCIIS_ABORTS	0x3
+
 /* El final de la transferencia: los bits de start vuelven a cero. */
 #define TI_DM642_PCIMC_START	0x7
 
@@ -317,6 +328,34 @@ static inline void __iomem *ti_dm642_page(struct ti_dm642_link *ln, u32 reg)
 	return ln->regs_io;
 }
 
+/**
+ * ti_dm642_reg_mapped - is the register in one of the pages that are mapped?
+ * @reg: the address of the register in the space of the processor
+ *
+ * ti_dm642_page() picks a page by ranges, so an address outside of the four
+ * mapped pages would alias a register of the page (0x01845004 would be
+ * 0x01840004).  The ioctl of the registers only accepts the mapped ones.
+ */
+static bool ti_dm642_reg_mapped(u32 reg)
+{
+	static const u32 pages[] = {
+		0x01800000,	/* regs_emif */
+		0x01840000,	/* regs_ccfg */
+		0x01c00000,	/* regs_pci */
+		0x01c1f000,	/* regs_io */
+	};
+	unsigned int i;
+
+	if (reg & 3)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(pages); i++)
+		if (reg >= pages[i] && reg - pages[i] < PAGE_SIZE)
+			return true;
+
+	return false;
+}
+
 static inline void ti_dm642_write_reg(struct ti_dm642_link *ln, u32 reg,
 				      u32 val)
 {
@@ -406,6 +445,14 @@ static inline void ti_dm642_write_hdcr(struct ti_dm642_link *ln, u32 val)
 		ti_dm642_io_write(ln, TI_DM642_IO_HDCR, val);
 	else
 		ti_dm642_write_reg(ln, TI_DM642_HDCR, val);
+}
+
+static inline u32 ti_dm642_read_hdcr(struct ti_dm642_link *ln)
+{
+	if (ln->io_ok)
+		return ti_dm642_io_read(ln, TI_DM642_IO_HDCR);
+
+	return ti_dm642_read_reg(ln, TI_DM642_HDCR);
 }
 
 static inline u32 ti_dm642_read_hsr(struct ti_dm642_link *ln)
@@ -537,12 +584,25 @@ static u32 ti_dm642_get_page(struct ti_dm642_link *ln)
  * it there, through the window of BAR0, and the processor reads it
  * [dm642.c: request_io()].  The page of the window is the one that says
  * the DSPP register.
+ *
+ * The answer is -EINVAL if the word is not inside the window or the page
+ * does not exist.
  */
-static void ti_dm642_handshake(struct ti_dm642_link *ln, u32 page,
-			       u32 offset, u32 value)
+static int ti_dm642_handshake(struct ti_dm642_link *ln, u32 page,
+			      u32 offset, u32 value)
 {
-	ti_dm642_set_page(ln, page);
+	int ret;
+
+	/* a whole word, aligned, inside the window of BAR0 */
+	if (offset > TI_DM642_LINK_MEM_WINDOW - 4 || (offset & 3))
+		return -EINVAL;
+
+	ret = ti_dm642_set_page(ln, page);
+	if (ret)
+		return ret;
+
 	writel(value, ln->dspmem + offset);
+	return 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -565,22 +625,44 @@ static int ti_dm642_dma(struct ti_dm642_link *ln,
 			const struct ti_dm642_link_dma *xfer)
 {
 	unsigned long deadline;
-	u32 stat;
+	u32 stat, start;
 
 	if (!xfer->len || xfer->len > TI_DM642_LINK_MAX_XFER)
 		return -EINVAL;
 
+	/*
+	 * The direction, seen from the master (the processor): WRITE moves
+	 * the memory of the processor to the bus, READ the bus to the memory
+	 * of the processor [SPRU581, Table 44; the reference driver of TI
+	 * does the same, dm642.c: dm642_dma_write() / dm642_dma_read()].
+	 */
+	if ((xfer->flags & TI_DM642_LINK_DMA_READ) &&
+	    (xfer->flags & TI_DM642_LINK_DMA_WRITE))
+		return -EINVAL;
+	start = (xfer->flags & TI_DM642_LINK_DMA_READ) ?
+		TI_DM642_PCIMC_READNOPREF : TI_DM642_PCIMC_WRITE;
+
 	deadline = jiffies + msecs_to_jiffies(xfer->timeout_ms ?
 					       xfer->timeout_ms : xfer_timeout);
 
-	/* the source, in the space of the processor (word aligned) */
+	/*
+	 * The PCIIS is write-1-to-clear: the driver of TI on the processor
+	 * clears one source by writing its mask, and all of them with 0xfff
+	 * [referencias/dm642-pci/target/iom_driver/c64xx_pci.c:402, 708].
+	 * The bits that the driver looks at after the transfer are cleared
+	 * before it, so that an abort of an older transfer is not taken for
+	 * one of this one.  Only those bits: the others belong to the
+	 * program of the processor.
+	 */
+	ti_dm642_write_reg(ln, TI_DM642_PCIIS, TI_DM642_PCIIS_ABORTS);
+
+	/* the address in the space of the processor (word aligned) */
 	ti_dm642_write_reg(ln, TI_DM642_DSPMA, (u32)(xfer->dsp_addr & ~3ULL));
-	/* the target, in the space of the PCI bus (word aligned) */
+	/* the address in the space of the PCI bus (word aligned) */
 	ti_dm642_write_reg(ln, TI_DM642_PCIMA, (u32)(xfer->pci_addr & ~3ULL));
-	/* the count and the start of the escritura */
+	/* the count and the start, with the direction */
 	ti_dm642_write_reg(ln, TI_DM642_PCIMC,
-			   (xfer->len << TI_DM642_PCIMC_CNT_SHIFT) |
-			   TI_DM642_PCIMC_WRITE);
+			   (xfer->len << TI_DM642_PCIMC_CNT_SHIFT) | start);
 
 	for (;;) {
 		/* the start bits go back to zero when the transfer is done */
@@ -592,8 +674,8 @@ static int ti_dm642_dma(struct ti_dm642_link *ln,
 		usleep_range(50, 100);
 	}
 
-	/* the aborts del master */
-	if (ti_dm642_read_reg(ln, TI_DM642_PCIIS) & 0x3)
+	/* the aborts of the master */
+	if (ti_dm642_read_reg(ln, TI_DM642_PCIIS) & TI_DM642_PCIIS_ABORTS)
 		return -EIO;
 
 	return 0;
@@ -728,7 +810,6 @@ static int ti_dm642_xfer(struct ti_dm642_link *ln, struct hdx_xfer *xfer)
 	struct ti_dm642_link_dma dma;
 	unsigned long flags;
 	u64 dsp_addr, pci_addr;
-	bool to_bus;
 	int ret;
 
 	/* the source has to be the memory of the processor */
@@ -754,18 +835,15 @@ static int ti_dm642_xfer(struct ti_dm642_link *ln, struct hdx_xfer *xfer)
 	pci_addr = xfer->dst.addr + xfer->dst.offset;
 
 	/*
-	 * The master writes to the bus when the origin is the memory of the
-	 * processor and the target is the bus, and it reads from the bus
-	 * when it is the other way round [SPRU581, Table 44].
+	 * The origin is always the memory of the processor and the target
+	 * always the bus (both are checked above), so the master always
+	 * writes to the bus [SPRU581, Table 44].
 	 */
-	to_bus = xfer->dst.type == HDX_EP_FPGA_VIDEO;
-
 	memset(&dma, 0, sizeof(dma));
 	dma.pci_addr = pci_addr;
 	dma.dsp_addr = dsp_addr;
 	dma.len = xfer->length;
-	dma.flags = to_bus ? TI_DM642_LINK_DMA_WRITE :
-			   TI_DM642_LINK_DMA_READ;
+	dma.flags = TI_DM642_LINK_DMA_WRITE;
 	dma.timeout_ms = xfer->timeout_ms;
 
 	mutex_lock(&ln->xfer_lock);
@@ -818,8 +896,14 @@ static long ti_dm642_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		spin_lock_irqsave(&ln->lock, flags);
 		dev_info->xfer_bytes = ln->xfer_bytes;
 		dev_info->xfer_count = ln->xfer_count;
-		dev_info->cpu_bytes = ln->cpu_bytes;
 		spin_unlock_irqrestore(&ln->lock, flags);
+		/*
+		 * cpu_bytes stays 0, and that is not a measure: no path of
+		 * this driver copies data with the CPU (the transfers are the
+		 * master of the processor, and the user space maps the
+		 * windows with mmap() and copies itself), so there is nothing
+		 * to count.
+		 */
 		if (copy_to_user(argp, dev_info, sizeof(*dev_info)))
 			return -EFAULT;
 		return 0;
@@ -899,10 +983,8 @@ static long ti_dm642_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	case TI_DM642_LINK_IOC_SET_PAGE:
 		if (copy_from_user(&page, argp, sizeof(page)))
 			return -EFAULT;
-		if (page.offset >= TI_DM642_LINK_MEM_WINDOW)
-			return -EINVAL;
-		ti_dm642_handshake(ln, page.page, page.offset, page.value);
-		return 0;
+		return ti_dm642_handshake(ln, page.page, page.offset,
+					  page.value);
 
 	case TI_DM642_LINK_IOC_GET_PAGE:
 		if (copy_from_user(&page, argp, sizeof(page)))
@@ -914,16 +996,20 @@ static long ti_dm642_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		return 0;
 
 	case TI_DM642_LINK_IOC_REG:
+		/* a raw write to the registers of a bus master */
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		/* the window of the registers is the space of the processor
-		 * from 0x01800000 [dm642_pci.h: MMR_BASE]
+		/*
+		 * The window of the registers is the space of the processor
+		 * from 0x01800000 [dm642_pci.h: MMR_BASE], but the driver
+		 * only maps four pages of it: the rest is reachable with
+		 * mmap() of the second half of the node.
 		 */
-		if (reg.reg < 0x01800000 ||
-		    reg.reg >= 0x01800000 + TI_DM642_LINK_REG_WINDOW)
+		if (!ti_dm642_reg_mapped(reg.reg))
 			return -EINVAL;
-		if (cmd == TI_DM642_LINK_IOC_REG)
-			ti_dm642_write_reg(ln, reg.reg, reg.val);
+		ti_dm642_write_reg(ln, reg.reg, reg.val);
 		reg.val = ti_dm642_read_reg(ln, reg.reg);
 		if (copy_to_user(argp, &reg, sizeof(reg)))
 			return -EFAULT;
@@ -1339,7 +1425,19 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	ti_dm642_cfg(ln);
 	ln->configured = true;
 
-	ti_dm642_link_run(ln);
+	/*
+	 * The processor stays in reset: there is no program in its memory
+	 * yet, and releasing it now would start it on garbage (and it may
+	 * raise the IRQ 22, shared by the eight devices of the board).  The
+	 * factory releases it (HDCR = DSPINT) only after the vload has loaded
+	 * the program; here that is TI_DM642_LINK_IOC_RUN, or the ioctl of
+	 * the release of the layer of compatibility.
+	 *
+	 * The host can only load it if it boots from the PCI: the reference
+	 * driver of TI refuses to reset it otherwise [dm642.c:25].
+	 */
+	if (!(ti_dm642_read_hdcr(ln) & TI_DM642_HDCR_PCIBOOT))
+		dev_warn(dev, "the processor does not boot from the PCI (HDCR.PCIBOOT = 0): the host cannot load it\n");
 
 	/* the number of the instance: the order of the bus */
 	ln->index = ti_dm642_link_instances_count;

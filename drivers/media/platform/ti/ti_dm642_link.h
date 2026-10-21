@@ -69,10 +69,12 @@ struct ti_dm642_link {
 	u32 events;
 	u32 event_seq;
 
-	/* The counters of the common interface. */
+	/*
+	 * The counters of the common interface (no cpu_bytes: no path of the
+	 * driver copies data with the CPU).
+	 */
 	u64 xfer_bytes;
 	u64 xfer_count;
-	u64 cpu_bytes;
 
 	spinlock_t lock;
 	wait_queue_head_t wait;
