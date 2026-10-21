@@ -95,6 +95,20 @@ MODULE_PARM_DESC(auto_boot, "boot the DM6467s as soon as their firmware is avail
 
 #define RXQ_LEN			64
 
+/*
+ * Cada open() de /dev/dhdN tiene su cola: los mensajes del DM6467 se copian a
+ * todas (cada cliente se queda con los RETN de sus etiquetas y los eventos de
+ * sus módulos, por la cookie).  Con una sola cola dos clientes se robaban
+ * las respuestas.
+ */
+struct dm6467_client {
+	struct list_head node;
+	struct dm6467 *d;
+	char rxq[RXQ_LEN][RB_CTL_SIZE];
+	u16 rxlen[RXQ_LEN];
+	unsigned int head, tail;
+};
+
 struct dhd_input {
 	__u32 phys;		/* physical (CMEM) address in the DM6467 */
 	__u32 len;
@@ -128,9 +142,7 @@ struct dm6467 {
 	bool running;
 	struct delayed_work work;
 
-	char rxq[RXQ_LEN][RB_CTL_SIZE];
-	u16 rxlen[RXQ_LEN];
-	unsigned int rxq_head, rxq_tail;
+	struct list_head clients;
 	spinlock_t rxq_lock;
 	wait_queue_head_t rxq_wait;
 	struct miscdevice misc;
@@ -343,6 +355,7 @@ static void dm6467_find_rings(struct dm6467 *d)
 
 static void dm6467_rx_ctl(struct dm6467 *d)
 {
+	struct dm6467_client *c;
 	int guard = RB_ENTRIES;
 
 	while (guard--) {
@@ -355,13 +368,16 @@ static void dm6467_rx_ctl(struct dm6467 *d)
 		rmb();
 		len = min_t(u32, len, RB_CTL_SIZE - 4);
 		spin_lock_irqsave(&d->rxq_lock, flags);
-		if (d->rxq_head - d->rxq_tail < RXQ_LEN) {
-			unsigned int i = d->rxq_head++ % RXQ_LEN;
+		list_for_each_entry(c, &d->clients, node) {
+			if (c->head - c->tail < RXQ_LEN) {
+				unsigned int i = c->head++ % RXQ_LEN;
 
-			memcpy(d->rxq[i], slot + 4, len);
-			d->rxlen[i] = len;
-		} else {
-			dev_warn_ratelimited(&d->pdev->dev, "receive queue full, dropping a message\n");
+				memcpy(c->rxq[i], slot + 4, len);
+				c->rxlen[i] = len;
+			} else {
+				dev_warn_ratelimited(&d->pdev->dev,
+						     "a client is not reading: dropping a message\n");
+			}
 		}
 		spin_unlock_irqrestore(&d->rxq_lock, flags);
 		WRITE_ONCE(*(__le32 *)slot, 0);
@@ -391,7 +407,36 @@ static void dm6467_doorbell(struct dm6467 *d)
 
 static struct dm6467 *dm_of_file(struct file *f)
 {
-	return container_of(f->private_data, struct dm6467, misc);
+	return ((struct dm6467_client *)f->private_data)->d;
+}
+
+static int dm6467_open(struct inode *inode, struct file *f)
+{
+	struct dm6467 *d = container_of(f->private_data, struct dm6467, misc);
+	struct dm6467_client *c;
+	unsigned long flags;
+
+	c = kvzalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	c->d = d;
+	spin_lock_irqsave(&d->rxq_lock, flags);
+	list_add_tail(&c->node, &d->clients);
+	spin_unlock_irqrestore(&d->rxq_lock, flags);
+	f->private_data = c;
+	return 0;
+}
+
+static int dm6467_release(struct inode *inode, struct file *f)
+{
+	struct dm6467_client *c = f->private_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->d->rxq_lock, flags);
+	list_del(&c->node);
+	spin_unlock_irqrestore(&c->d->rxq_lock, flags);
+	kvfree(c);
+	return 0;
 }
 
 static ssize_t dm6467_write(struct file *f, const char __user *ubuf, size_t n, loff_t *off)
@@ -426,19 +471,20 @@ static ssize_t dm6467_write(struct file *f, const char __user *ubuf, size_t n, l
 
 static ssize_t dm6467_read(struct file *f, char __user *ubuf, size_t n, loff_t *off)
 {
-	struct dm6467 *d = dm_of_file(f);
+	struct dm6467_client *c = f->private_data;
+	struct dm6467 *d = c->d;
 	char msg[RB_CTL_SIZE];
 	unsigned long flags;
 	unsigned int len, i;
 	int ret;
 
-	ret = wait_event_interruptible(d->rxq_wait, d->rxq_head != d->rxq_tail);
+	ret = wait_event_interruptible(d->rxq_wait, READ_ONCE(c->head) != READ_ONCE(c->tail));
 	if (ret)
 		return ret;
 	spin_lock_irqsave(&d->rxq_lock, flags);
-	i = d->rxq_tail++ % RXQ_LEN;
-	len = d->rxlen[i];
-	memcpy(msg, d->rxq[i], len);
+	i = c->tail++ % RXQ_LEN;
+	len = c->rxlen[i];
+	memcpy(msg, c->rxq[i], len);
 	spin_unlock_irqrestore(&d->rxq_lock, flags);
 	len = min_t(size_t, len, n);
 	if (copy_to_user(ubuf, msg, len))
@@ -448,10 +494,11 @@ static ssize_t dm6467_read(struct file *f, char __user *ubuf, size_t n, loff_t *
 
 static __poll_t dm6467_poll_fop(struct file *f, poll_table *wait)
 {
-	struct dm6467 *d = dm_of_file(f);
+	struct dm6467_client *c = f->private_data;
+	struct dm6467 *d = c->d;
 
 	poll_wait(f, &d->rxq_wait, wait);
-	return (d->rxq_head != d->rxq_tail ? EPOLLIN | EPOLLRDNORM : 0) |
+	return (READ_ONCE(c->head) != READ_ONCE(c->tail) ? EPOLLIN | EPOLLRDNORM : 0) |
 	       EPOLLOUT | EPOLLWRNORM;
 }
 
@@ -512,6 +559,8 @@ out:
 
 static const struct file_operations dm6467_fops = {
 	.owner = THIS_MODULE,
+	.open = dm6467_open,
+	.release = dm6467_release,
 	.read = dm6467_read,
 	.write = dm6467_write,
 	.poll = dm6467_poll_fop,
@@ -551,6 +600,7 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->idx = PCI_SLOT(pdev->devfn) - 1;
 	mutex_init(&d->tx_lock);
 	spin_lock_init(&d->rxq_lock);
+	INIT_LIST_HEAD(&d->clients);
 	init_waitqueue_head(&d->rxq_wait);
 	INIT_DELAYED_WORK(&d->work, dm6467_poll);
 
