@@ -107,6 +107,15 @@ config WKUP_M3_RPROC
 	  firmware onto these remote processors.
 	  If unsure say N.
 
+config DM6467_REMOTEPROC
+	tristate "TI DM6467 (DaVinci HD) on PCI remoteproc support"
+	depends on PCI
+	help
+	  Say y or m here to boot the TMS320DM6467 ("DaVinci HD") video
+	  processors of the Polycom HDX systems from the PCI host, with
+	  their own firmware (UBL, U-Boot, kernel and root filesystem), and
+	  to talk to them with Polycom's IPC.
+
 config DA8XX_REMOTEPROC
 	tristate "DA8xx/OMAP-L13x remoteproc support"
 	depends on ARCH_DAVINCI_DA8XX

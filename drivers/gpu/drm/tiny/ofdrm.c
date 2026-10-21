@@ -6,6 +6,8 @@
 #include <linux/string.h>
 #include <linux/dmaengine.h>
 #include <linux/i2c.h>
+#include <linux/miscdevice.h>
+#include <linux/uaccess.h>
 #include <linux/of_address.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
@@ -426,6 +428,10 @@ struct ofdrm_output {
 	u8 gipper_out;		/* puerto del Gipper (GIPPER_OUT_*) */
 	u8 de;			/* Data Enable del cable de esta salida */
 	u8 hw_de;		/* el DE con el que se programo el hardware */
+	/* el ultimo modeset, para re-aplicar la ruta desde /dev/hdxvideo */
+	struct drm_display_mode cur_mode;
+	struct ofdrm_source *cur_src;
+	bool cur_valid;
 
 	/* estado del monitor */
 	bool edid_valid;
@@ -523,6 +529,14 @@ struct ofdrm_device {
 	/* puente de scanout: DMA del fb de firmware (0x0F800000) a la FPGA (BAR2) */
 	void __iomem *fpga_ctrl;	/* regs de control HSI de la FPGA (BAR0+0xa000) */
 	u32 hsi_page_idle[2];		/* el registro de pagina OSD0/OSD1 en reposo */
+
+	/* el canal de control /dev/hdxvideo (ver ofdrm_ctl_write()) */
+	struct miscdevice ctl;
+	enum { OFDRM_ROUTE_AUTO, OFDRM_ROUTE_MANUAL, OFDRM_ROUTE_VIDEO } route;
+	unsigned int video_w, video_h;	/* lo que entra por la HDAM (DaVinci) */
+	bool vwin_manual;
+	unsigned int vwin_w, vwin_h, vwin_x, vwin_y;
+	bool osd_hidden[2];		/* OSD de la fuente transparente (video a la vista) */
 	void __iomem *fpga_osd0;	/* ventana OSD0 de 8 MB (BAR2) */
 	void __iomem *fpga_rw;		/* comm regs del escalador 9450 (BAR1) */
 	unsigned int scaler_w, scaler_h;	/* modo programado en el 9450 (0 = ninguno) */
@@ -1669,7 +1683,7 @@ static u16 ofdrm_9450_mode_code(unsigned int w, unsigned int h)
 	static const struct { u16 w, h, code; } tab[] = {
 		{  640,  480, 0x28 }, {  720,  480, 0x08 }, {  800,  600, 0x2d },
 		{ 1024,  768, 0x31 }, { 1280,  720, 0x0b }, { 1280,  960, 0x38 },
-		{ 1280, 1024, 0x3a }, { 1680, 1050, 0x43 }, { 1600, 1200, 0x46 },
+		{ 1280, 1024, 0x3a }, { 1680, 1050, 0x43 }, { 1600, 1200, 0x47 },
 		{ 1920, 1080, 0x19 },
 	};
 	int i;
@@ -1901,7 +1915,8 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	 * puede copiar solo las filas dañadas: hay que reescribir la imagen
 	 * entera, girada.
 	 */
-	if (scanout_osd && y1 > y0) {
+	/* con la ruta "video" el OSD de esta fuente queda transparente */
+	if (scanout_osd && y1 > y0 && !odev->osd_hidden[src->index]) {
 		unsigned int rot = plane_state->rotation & DRM_MODE_ROTATE_MASK;
 
 		switch (rot) {
@@ -3123,8 +3138,33 @@ static int ofdrm_connector_helper_atomic_check(struct drm_connector *connector,
 	return 0;
 }
 
+/*
+ * Las tomas DVI-I sacan el timing del escalador 9450, que sólo conoce los
+ * modos de su tabla (la vidmodetable de vhad.ko: 640x480 ... 1920x1080, sin
+ * 1440x900 ni 1366x768) y a 60 Hz.  Los demás modos del EDID se descartan
+ * aquí, como hace cualquier driver con su hardware: el helper de sondeo los
+ * poda y fbdev y las apps eligen el mejor modo que sí se puede sacar.
+ */
+static enum drm_mode_status
+ofdrm_connector_helper_mode_valid(struct drm_connector *connector,
+				  struct drm_display_mode *mode)
+{
+	struct ofdrm_output *out = to_ofdrm_output(connector);
+	struct ofdrm_device *odev = out->odev;
+	int hz = drm_mode_vrefresh(mode);
+
+	if (out->kind != OFDRM_OUT_DVI || !odev->fpga_rw)
+		return MODE_OK;
+	if (!ofdrm_9450_mode_code(mode->hdisplay, mode->vdisplay))
+		return MODE_NOMODE;
+	if (hz < 59 || hz > 61)
+		return MODE_VSYNC;
+	return MODE_OK;
+}
+
 static const struct drm_connector_helper_funcs ofdrm_connector_helper_funcs = {
 	.get_modes = ofdrm_connector_helper_get_modes,
+	.mode_valid = ofdrm_connector_helper_mode_valid,
 	.atomic_check = ofdrm_connector_helper_atomic_check,
 };
 
@@ -3149,25 +3189,24 @@ static const struct drm_connector_funcs ofdrm_connector_funcs = {
  * ADV7171 (por I2C) y NO se toca ningun 9450 (son caminos distintos del
  * hardware).
  */
-static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
-						 struct drm_crtc_state *crtc_state,
-						 struct drm_connector_state *conn_state)
+static void ofdrm_video_apply(struct ofdrm_output *out);
+
+/*
+ * Programa el hardware de una salida para su ultimo modeset (cur_mode,
+ * cur_src): crossbars, timing y transmisor.  Con la ruta "video" ademas la
+ * entrada HDAM (el DaVinci) en el plano de video y el OSD transparente.
+ */
+static void ofdrm_output_program(struct ofdrm_output *out)
 {
-	struct ofdrm_output *out = to_ofdrm_output_encoder(encoder);
 	struct ofdrm_device *odev = out->odev;
-	struct drm_device *dev = encoder->dev;
-	struct drm_display_mode *mode = &crtc_state->mode;
-	struct ofdrm_source *src = NULL;
+	struct drm_device *dev = &odev->dev;
+	struct drm_display_mode *mode = &out->cur_mode;
+	struct ofdrm_source *src = out->cur_src;
 	bool digital = out->de == OFDRM_DE_PASS_THRU;
-	bool sec = false;
+	bool sec = src && src->index != 0;
 	int ret;
 
 	out->hw_de = out->de;
-
-	if (conn_state->crtc) {
-		src = to_ofdrm_source(conn_state->crtc);
-		sec = src->index != 0;
-	}
 
 	/*
 	 * Los crossbars son de todas las salidas (el 0x03 del Gipper es un
@@ -3228,7 +3267,263 @@ static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
 	 */
 	if (digital)
 		ofdrm_drake_edid_scan(out);
+
+	if (odev->route == OFDRM_ROUTE_VIDEO && src)
+		ofdrm_video_apply(out);
 }
+
+static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
+						 struct drm_crtc_state *crtc_state,
+						 struct drm_connector_state *conn_state)
+{
+	struct ofdrm_output *out = to_ofdrm_output_encoder(encoder);
+
+	drm_mode_copy(&out->cur_mode, &crtc_state->mode);
+	out->cur_src = conn_state->crtc ? to_ofdrm_source(conn_state->crtc) : NULL;
+	out->cur_valid = true;
+
+	/* con la ruta "manual" la maneja el usuario (hdxreg, i2cset) */
+	if (out->odev->route == OFDRM_ROUTE_MANUAL)
+		return;
+	ofdrm_output_program(out);
+}
+
+/* ---------------------------------------------------------------------- */
+/*
+ * La ruta "video": la entrada HDAM del Gipper (el VPIF del DaVinci que tiene
+ * el display, docs/hdx-fisico/diseno-drivers/26) en el plano de video del
+ * 9450 de la fuente de la salida, con el OSD de esa fuente transparente
+ * (el OSD va ENCIMA del video).  Valores medidos en el HDX real.
+ */
+#define GIPPER_IN_HDAM		4	/* IN-SELECT 0x10 + 4 */
+#define GIPPER_SRC_HDAM		0x15	/* fuente HDAM en el OUT-SELECT */
+#define HSI_9450_WIN_A_SIZE	3	/* 0x11d [3, w, h, x, y] */
+#define HSI_9450_WIN_A_ON	1	/* 0x11d [1, on] */
+#define HSI_9450_WIN_B_ON	0x29	/* 0x11d [0x29, on]: PiP; encendido pinta negro */
+
+/* Pone en cero (transparente) las filas [0, rows) de las dos zonas del OSD. */
+static void ofdrm_osd_clear(struct ofdrm_device *odev, struct ofdrm_source *src,
+			    unsigned int rows)
+{
+	unsigned int os = osd_stride ? osd_stride : odev->pitch;
+	unsigned int zone;
+
+	if (!src->osd || !odev->fpga_ctrl)
+		return;
+	mutex_lock(&odev->hsi_lock);
+	for (zone = 0; zone < 2; zone++) {
+		u32 a = (u32)osd_base + zone * OFDRM_OSD_FLIP_ROWS * os;
+		u32 end = a + rows * os;
+
+		while (a < end) {
+			u32 chunk = min(end, (a & ~0x7fffffu) + 0x800000) - a;
+
+			ofdrm_set_hsi_page(odev, src, a);
+			memset_io(src->osd + (a & 0x7ffffc), 0, chunk);
+			a += chunk;
+		}
+	}
+	ofdrm_restore_hsi_page(odev, src);
+	src->prev_y0 = 0;
+	src->prev_y1 = rows;
+	mutex_unlock(&odev->hsi_lock);
+}
+
+static void ofdrm_video_apply(struct ofdrm_output *out)
+{
+	struct ofdrm_device *odev = out->odev;
+	struct ofdrm_source *src = out->cur_src;
+	unsigned int mw = out->cur_mode.hdisplay, mh = out->cur_mode.vdisplay;
+	unsigned int w, h, x, y;
+	u16 win[5], on[2] = { HSI_9450_WIN_A_ON, 1 }, pip[2] = { HSI_9450_WIN_B_ON, 0 };
+
+	if (out->kind != OFDRM_OUT_DVI || !src || !out->gipper)
+		return;
+
+	/* 1. Gipper: la entrada HDAM, al puerto de esta salida (DE pass-thru) */
+	mutex_lock(&odev->xbar_lock);
+	ofdrm_i2c_write_byte(out->gipper, out->gipper_addr,
+			     GIPPER_REG_IN_SELECT + GIPPER_IN_HDAM, 0x80);
+	ofdrm_i2c_write_byte(out->gipper, out->gipper_addr,
+			     GIPPER_REG_OUT_SELECT + out->gipper_out,
+			     0x80 | (OFDRM_DE_PASS_THRU << 5) | GIPPER_SRC_HDAM);
+	mutex_unlock(&odev->xbar_lock);
+
+	/* 2. 9450: ventana A = el video ajustado al modo sin deformar, B apagada */
+	if (odev->vwin_manual) {
+		w = odev->vwin_w; h = odev->vwin_h; x = odev->vwin_x; y = odev->vwin_y;
+	} else {
+		w = mw;
+		h = mw * odev->video_h / odev->video_w;
+		if (h > mh) {
+			h = mh;
+			w = mh * odev->video_w / odev->video_h;
+		}
+		x = (mw - w) / 2;
+		y = (mh - h) / 2;
+	}
+	win[0] = HSI_9450_WIN_A_SIZE; win[1] = w; win[2] = h; win[3] = x; win[4] = y;
+	if (odev->fpga_rw) {
+		ofdrm_9450_cmd(odev, src->index, 0x11d, pip, 2);
+		ofdrm_9450_cmd(odev, src->index, 0x11d, win, 5);
+		ofdrm_9450_cmd(odev, src->index, 0x11d, on, 2);
+	}
+
+	/* 3. el OSD de la fuente, transparente: se ve el video */
+	odev->osd_hidden[src->index] = true;
+	ofdrm_osd_clear(odev, src, mh);
+	drm_info(&odev->dev, "MON%u: video de la HDAM en %ux%u+%u+%u (modo %ux%u)\n",
+		 out->mon_num, w, h, x, y, mw, mh);
+}
+
+/* Vuelve a programar todas las salidas activas (con los locks de modeset). */
+static void ofdrm_reapply(struct ofdrm_device *odev)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
+		struct ofdrm_output *out = &odev->outputs[i];
+
+		if (!out->cur_valid || !out->cur_src)
+			continue;
+		if (odev->route != OFDRM_ROUTE_MANUAL) {
+			/* el 9450 se reprograma aunque el modo no haya cambiado */
+			out->cur_src->scaler_w = 0;
+			out->cur_src->scaler_h = 0;
+			ofdrm_output_program(out);
+		}
+	}
+}
+
+/* El OSD otra vez a la vista: se repinta entero desde el buffer intermedio. */
+static void ofdrm_osd_show(struct ofdrm_device *odev)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(odev->sources); i++) {
+		struct ofdrm_source *src = &odev->sources[i];
+
+		if (!odev->osd_hidden[i])
+			continue;
+		odev->osd_hidden[i] = false;
+		if (odev->staging_owner != (int)i)
+			continue;
+		mutex_lock(&odev->hsi_lock);
+		src->prev_y0 = 0;
+		src->prev_y1 = odev->mode.vdisplay;
+		ofdrm_scanout_hsi(odev, src, 0, odev->mode.vdisplay);
+		mutex_unlock(&odev->hsi_lock);
+	}
+}
+
+static const char * const ofdrm_route_names[] = { "auto", "manual", "video" };
+
+/*
+ * /dev/hdxvideo: el canal de control de la ruta de video del HDX.
+ *
+ *   route auto|manual|video   quien maneja la ruta (ver el README)
+ *   window auto | window W H X Y   la ventana del video en el 9450
+ *   size W H                  lo que entra por la HDAM (por defecto 1280x720)
+ *   osd show|hide             la consola encima del video, o transparente
+ *   reapply                   reprograma todo con el modo actual
+ *
+ * read() devuelve el estado.  Todo bajo los locks de modeset de DRM.
+ */
+static ssize_t ofdrm_ctl_write(struct file *f, const char __user *ubuf,
+			       size_t n, loff_t *off)
+{
+	struct ofdrm_device *odev = container_of(f->private_data, struct ofdrm_device, ctl);
+	struct drm_device *dev = &odev->dev;
+	char cmd[96], arg[16];
+	unsigned int a, b, c, d, i;
+	int ret = n;
+
+	if (n >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, ubuf, n))
+		return -EFAULT;
+	cmd[n] = '\0';
+	strim(cmd);
+
+	drm_modeset_lock_all(dev);
+	if (sscanf(cmd, "route %15s", arg) == 1) {
+		for (i = 0; i < ARRAY_SIZE(ofdrm_route_names); i++)
+			if (!strcmp(arg, ofdrm_route_names[i]))
+				break;
+		if (i == ARRAY_SIZE(ofdrm_route_names)) {
+			ret = -EINVAL;
+		} else {
+			bool was_video = odev->route == OFDRM_ROUTE_VIDEO;
+
+			odev->route = i;
+			ofdrm_reapply(odev);
+			if (was_video && odev->route != OFDRM_ROUTE_VIDEO)
+				ofdrm_osd_show(odev);
+		}
+	} else if (!strcmp(cmd, "window auto")) {
+		odev->vwin_manual = false;
+		ofdrm_reapply(odev);
+	} else if (sscanf(cmd, "window %u %u %u %u", &a, &b, &c, &d) == 4) {
+		odev->vwin_manual = true;
+		odev->vwin_w = a; odev->vwin_h = b; odev->vwin_x = c; odev->vwin_y = d;
+		ofdrm_reapply(odev);
+	} else if (sscanf(cmd, "size %u %u", &a, &b) == 2 && a && b) {
+		odev->video_w = a;
+		odev->video_h = b;
+		ofdrm_reapply(odev);
+	} else if (!strcmp(cmd, "osd show")) {
+		ofdrm_osd_show(odev);
+	} else if (!strcmp(cmd, "osd hide")) {
+		for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
+			struct ofdrm_output *out = &odev->outputs[i];
+
+			if (out->cur_valid && out->cur_src) {
+				odev->osd_hidden[out->cur_src->index] = true;
+				ofdrm_osd_clear(odev, out->cur_src, out->cur_mode.vdisplay);
+			}
+		}
+	} else if (!strcmp(cmd, "reapply")) {
+		ofdrm_reapply(odev);
+	} else {
+		ret = -EINVAL;
+	}
+	drm_modeset_unlock_all(dev);
+	return ret;
+}
+
+static ssize_t ofdrm_ctl_read(struct file *f, char __user *ubuf, size_t n, loff_t *off)
+{
+	struct ofdrm_device *odev = container_of(f->private_data, struct ofdrm_device, ctl);
+	char buf[512];
+	int len, i;
+
+	len = scnprintf(buf, sizeof(buf), "route %s\nsize %u %u\nwindow %s",
+			ofdrm_route_names[odev->route], odev->video_w, odev->video_h,
+			odev->vwin_manual ? "" : "auto");
+	if (odev->vwin_manual)
+		len += scnprintf(buf + len, sizeof(buf) - len, "%u %u %u %u",
+				 odev->vwin_w, odev->vwin_h, odev->vwin_x, odev->vwin_y);
+	len += scnprintf(buf + len, sizeof(buf) - len, "\nosd %s %s\n",
+			 odev->osd_hidden[0] ? "hide" : "show",
+			 odev->osd_hidden[1] ? "hide" : "show");
+	for (i = 0; i < ARRAY_SIZE(odev->outputs); i++) {
+		struct ofdrm_output *out = &odev->outputs[i];
+
+		if (out->cur_valid)
+			len += scnprintf(buf + len, sizeof(buf) - len,
+					 "MON%u %ux%u fuente %s\n", out->mon_num,
+					 out->cur_mode.hdisplay, out->cur_mode.vdisplay,
+					 !out->cur_src ? "-" : out->cur_src->index ? "SEC" : "MAIN");
+	}
+	return simple_read_from_buffer(ubuf, n, off, buf, len);
+}
+
+static const struct file_operations ofdrm_ctl_fops = {
+	.owner = THIS_MODULE,
+	.write = ofdrm_ctl_write,
+	.read = ofdrm_ctl_read,
+	.llseek = noop_llseek,
+};
 
 static const struct drm_encoder_helper_funcs ofdrm_encoder_helper_funcs = {
 	.atomic_mode_set = ofdrm_encoder_helper_atomic_mode_set,
@@ -4514,6 +4809,17 @@ static int ofdrm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* el canal de control de la ruta de video (/dev/hdxvideo) */
+	if (scanout_osd) {
+		odev->video_w = 1280;
+		odev->video_h = 720;
+		odev->ctl.minor = MISC_DYNAMIC_MINOR;
+		odev->ctl.name = "hdxvideo";
+		odev->ctl.fops = &ofdrm_ctl_fops;
+		if (misc_register(&odev->ctl))
+			odev->ctl.fops = NULL;
+	}
+
 	color_mode = drm_format_info_bpp(odev->format, 0);
 	if (color_mode == 16)
 		color_mode = odev->format->depth; // can be 15 or 16
@@ -4532,7 +4838,10 @@ static int ofdrm_probe(struct platform_device *pdev)
 static void ofdrm_remove(struct platform_device *pdev)
 {
 	struct drm_device *dev = platform_get_drvdata(pdev);
+	struct ofdrm_device *odev = ofdrm_device_of_dev(dev);
 
+	if (odev->ctl.fops)
+		misc_deregister(&odev->ctl);
 	drm_dev_unplug(dev);
 }
 
