@@ -13,9 +13,9 @@
  *
  * The three chips are configured with the same two parameters: the type
  * of the cable of the camera and the channel of the crossbar.  They are
- * exposed as standard controls of V4L2 (in the range of the user), so the
- * capture node can push them to the chips when the user selects a camera
- * or a cable.
+ * exposed as private controls of V4L2 (in the block of the user class
+ * reserved for the HDX, V4L2_CID_USER_HDX_BASE), so the capture node can
+ * push them to the chips when the user selects a camera or a cable.
  *
  * Copyright (C) 2026 Polycom HDX clean-room reimplementation
  */
@@ -25,10 +25,15 @@
 
 #include <linux/videodev2.h>
 
-/* The controls that the drivers of the front end share */
-#define HDX_CID_INPUT_BASE	(V4L2_CID_USER_BASE + 0x10)
-#define HDX_CID_INPUT		(HDX_CID_INPUT_BASE + 0)
-#define HDX_CID_CHANNEL		(HDX_CID_INPUT_BASE + 1)
+/*
+ * The controls of the HDX, in the block of the user class reserved for it
+ * (16 of them): the ones that the drivers of the front end share, and the
+ * ones of the capture node (hdx-vcap).
+ */
+#define HDX_CID_INPUT		(V4L2_CID_USER_HDX_BASE + 0)
+#define HDX_CID_CHANNEL		(V4L2_CID_USER_HDX_BASE + 1)
+#define HDX_CID_CAMERA		(V4L2_CID_USER_HDX_BASE + 2)
+#define HDX_CID_CABLE		(V4L2_CID_USER_HDX_BASE + 3)
 
 /**
  * enum hdx_video_input - the type of the cable of a camera

@@ -388,7 +388,8 @@ out:
 
 /*
  * Send a command that does not expect an answer of a known length and
- * read whatever the camera sends back.
+ * read whatever the camera sends back.  Returns the number of bytes of the
+ * answer (zero when no answer is asked for), or a negative error.
  */
 static int hdx_jccp_command(struct hdx_jccp *jccp, u16 cmd, const u8 *data,
 			    unsigned int len, u8 *rx, unsigned int rxlen)
@@ -397,12 +398,8 @@ static int hdx_jccp_command(struct hdx_jccp *jccp, u16 cmd, const u8 *data,
 	unsigned int framelen = hdx_jccp_build(buf, cmd, data, len);
 	int ret;
 
-	ret = hdx_jccp_xfer(jccp, buf, framelen, rx, rxlen,
-			    HDX_JCCP_CMD_TIMEOUT);
-	if (ret < 0)
-		return ret;
-
-	return 0;
+	return hdx_jccp_xfer(jccp, buf, framelen, rx, rxlen,
+			     HDX_JCCP_CMD_TIMEOUT);
 }
 
 /*
@@ -415,14 +412,16 @@ static int hdx_jccp_get_value(struct hdx_jccp *jccp, u16 cmd, u8 *value,
 	u8 rx[HDX_JCCP_FRAME_MAX];
 	int ret;
 
+	memset(rx, 0, sizeof(rx));
 	ret = hdx_jccp_command(jccp, cmd, NULL, 0, rx, sizeof(rx));
-	if (ret)
+	if (ret < 0)
 		return ret;
 
 	/* The length byte, the status and the command are cuatro bytes:
-	 * the frame has to be long enough to hold the value.
+	 * the frame has to be long enough to hold the value, and so has
+	 * what really arrived.
 	 */
-	if ((rx[0] & 0x7f) + 1 < 4 + len)
+	if ((unsigned int)ret < 4 + len || (rx[0] & 0x7f) + 1 < 4 + len)
 		return -EIO;
 
 	memcpy(value, &rx[4], len);
@@ -1367,9 +1366,13 @@ static int hdx_jccp_probe(struct platform_device *pdev)
 		hdx_jccp_nr_cameras++;
 	}
 
+	/*
+	 * hdx_fpga_uart_get_camera_port() only fails for the camera ports
+	 * when the driver of the UARTs has not probed yet: try again later.
+	 */
 	if (!hdx_jccp_nr_cameras) {
-		pr_err("no PTZ camera port found\n");
-		ret = -ENODEV;
+		ret = dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				    "the PTZ camera ports are not there yet\n");
 		goto err_unregister;
 	}
 

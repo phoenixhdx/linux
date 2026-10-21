@@ -28,25 +28,29 @@ properties:
     maxItems: 1
 
   adi,brightness-reg:
-    maxItems: 1
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
     description:
       Address of the register that holds the brightness (the control
       V4L2_CID_BRIGHTNESS).
 
   adi,contrast-reg:
-    maxItems: 1
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
     description:
       Address of the register that holds the contrast (the control
       V4L2_CID_CONTRAST).
 
   adi,saturation-reg:
-    maxItems: 1
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
     description:
       Address of the register that holds the saturation (the control
       V4L2_CID_SATURATION).
 
   adi,hue-reg:
-    maxItems: 1
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
     description:
       Address of the register that holds the hue (the control
       V4L2_CID_HUE).

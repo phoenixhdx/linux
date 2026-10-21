@@ -519,10 +519,31 @@ static const struct v4l2_subdev_ops adv7401_subdev_ops = {
 /* The module                                                          */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The register properties are written in the device tree as a cell
+ * (<0x0f>), so they are read as u32 and range-checked: reading them with
+ * of_property_read_u8() would return the high byte of the cell.
+ */
+static void adv7401_read_reg_prop(struct device *dev, const char *name,
+				  u8 *reg)
+{
+	u32 val;
+
+	if (of_property_read_u32(dev->of_node, name, &val))
+		return;
+
+	if (val > 0xff) {
+		dev_warn(dev, "%s: 0x%x is out of range, using 0x%02x\n",
+			 name, val, *reg);
+		return;
+	}
+
+	*reg = val;
+}
+
 static int adv7401_probe(struct i2c_client *client)
 {
 	struct adv7401 *adv;
-	struct device_node *node = client->dev.of_node;
 	int ret;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA))
@@ -544,10 +565,13 @@ static int adv7401_probe(struct i2c_client *client)
 	 * tree because the revision of the chip that the HDX carries is not
 	 * documented and the firmware never programs them.
 	 */
-	of_property_read_u8(node, "adi,brightness-reg", &adv->reg_brightness);
-	of_property_read_u8(node, "adi,contrast-reg", &adv->reg_contrast);
-	of_property_read_u8(node, "adi,saturation-reg", &adv->reg_saturation);
-	of_property_read_u8(node, "adi,hue-reg", &adv->reg_hue);
+	adv7401_read_reg_prop(&client->dev, "adi,brightness-reg",
+			      &adv->reg_brightness);
+	adv7401_read_reg_prop(&client->dev, "adi,contrast-reg",
+			      &adv->reg_contrast);
+	adv7401_read_reg_prop(&client->dev, "adi,saturation-reg",
+			      &adv->reg_saturation);
+	adv7401_read_reg_prop(&client->dev, "adi,hue-reg", &adv->reg_hue);
 
 	v4l2_i2c_subdev_init(&adv->sd, client, &adv7401_subdev_ops);
 	/* The decoder of la señal analógica de la cámara */

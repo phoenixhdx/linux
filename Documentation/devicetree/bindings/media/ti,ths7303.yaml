@@ -29,7 +29,8 @@ properties:
     maxItems: 1
 
   ch-1-bias:
-    maxItems: 1
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
     description:
       Bias value of the first channel of the amplifier.  The value is
       the one of the "in bias select / dis / cont" field of the
@@ -37,12 +38,14 @@ properties:
       used.
 
   ch-2-bias:
-    maxItems: 1
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
     description:
       Bias value of the second channel of the amplifier (register 0x02).
 
   ch-3-bias:
-    maxItems: 1
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
     description:
       Bias value of the third channel of the amplifier (register 0x03).
 

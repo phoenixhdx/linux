@@ -1554,6 +1554,7 @@ config VIDEO_ST_MIPID02
 config VIDEO_THS7303
 	tristate "THS7303/53 Video Amplifier"
 	depends on VIDEO_DEV && I2C
+	select MEDIA_CONTROLLER
 	select V4L2_ASYNC
 	help
 	  Support for TI THS7303/53 video amplifier
@@ -1564,6 +1565,7 @@ config VIDEO_THS7303
 config VIDEO_ADV7401
 	tristate "ADV7401 Video Decoder"
 	depends on VIDEO_DEV && I2C
+	select MEDIA_CONTROLLER
 	select V4L2_ASYNC
 	help
 	  Support for the Analog Devices ADV7401 video decoder, the

@@ -463,6 +463,26 @@ static struct v4l2_ctrl_config ths7303_input_cfg = {
 	.ops = &ths7303_ctrl_ops,
 };
 
+/*
+ * The bias properties are written in the device tree as a cell (<0x00>),
+ * so they are read as u32 and range-checked: reading them with
+ * of_property_read_u8() would return the high byte of the cell.
+ */
+static void ths7303_read_bias(struct device *dev, const char *name, u8 *bias)
+{
+	u32 val;
+
+	if (of_property_read_u32(dev->of_node, name, &val))
+		return;
+
+	if (val > 0xff) {
+		dev_warn(dev, "%s: 0x%x is out of range, ignored\n", name, val);
+		return;
+	}
+
+	*bias = val;
+}
+
 static int ths7303_probe(struct i2c_client *client)
 {
 	struct ths7303_platform_data *pdata = client->dev.platform_data;
@@ -491,12 +511,9 @@ static int ths7303_probe(struct i2c_client *client)
 		if (!pdata)
 			return -ENOMEM;
 
-		of_property_read_u8(client->dev.of_node, "ch-1-bias",
-				    &pdata->ch_1);
-		of_property_read_u8(client->dev.of_node, "ch-2-bias",
-				    &pdata->ch_2);
-		of_property_read_u8(client->dev.of_node, "ch-3-bias",
-				    &pdata->ch_3);
+		ths7303_read_bias(&client->dev, "ch-1-bias", &pdata->ch_1);
+		ths7303_read_bias(&client->dev, "ch-2-bias", &pdata->ch_2);
+		ths7303_read_bias(&client->dev, "ch-3-bias", &pdata->ch_3);
 	}
 
 	state->pdata = pdata;

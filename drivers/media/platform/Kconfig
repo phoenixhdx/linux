@@ -26,7 +26,8 @@ config VIDEO_HDX_DEBUG
 
 config VIDEO_HDX_JCCP
 	tristate "Polycom HDX JCCP+ PTZ cameras"
-	depends on V4L_PLATFORM_DRIVERS && SERIAL_CORE
+	depends on V4L_PLATFORM_DRIVERS && SERIAL_HDX_FPGA_UART
+	depends on MEDIA_CONTROLLER
 	help
 	  Support for the pan, tilt and zoom control of the cameras of a
 	  Polycom HDX system, which speak the JCCP+ protocol (the Polycom

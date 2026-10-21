@@ -26,13 +26,8 @@
 #ifndef _UAPI_LINUX_HDX_JCCP_H
 #define _UAPI_LINUX_HDX_JCCP_H
 
-#include <linux/types.h>
-
-#ifdef __KERNEL__
 #include <linux/ioctl.h>
-#else
-#include <sys/ioctl.h>
-#endif
+#include <linux/types.h>
 
 /* The magic of the ioctls of this driver. */
 #define HDX_JCCP_IOCTL_MAGIC	'J'

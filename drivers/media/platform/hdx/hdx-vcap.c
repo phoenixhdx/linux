@@ -76,11 +76,10 @@
 /* The number of buffers que se pueden pedir */
 #define HDX_VCAP_MAX_BUFFERS	8
 
-/* The controls of the driver, in the range of the user */
-#define HDX_CID_CAMERA_BASE	(V4L2_CID_USER_BASE + 1)
-#define HDX_CID_CAMERA		HDX_CID_CAMERA_BASE
-#define HDX_CID_CABLE_BASE	(V4L2_CID_USER_BASE + 2)
-#define HDX_CID_CABLE		HDX_CID_CABLE_BASE
+/*
+ * The controls of the driver (HDX_CID_CAMERA and HDX_CID_CABLE) are in
+ * <media/i2c/hdx-video.h>, with the other private controls of the HDX.
+ */
 
 /**
  * enum hdx_vcap_camera - the cameras that the capture node can capture
@@ -1013,7 +1012,9 @@ static void hdx_vcap_frame_finish(struct hdx_vcap_frame *frame, bool error)
 		hbuf->v4l2_buffer.flags |= V4L2_BUF_FLAG_ERROR;
 		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
 	} else {
-		vb2_set_plane_payload(vb, 0, frame->bytes);
+		vb2_set_plane_payload(vb, 0,
+				      min_t(unsigned long, frame->bytes,
+					    vb2_plane_size(vb, 0)));
 		vb->timestamp = ktime_get_ns();
 		hbuf->v4l2_buffer.sequence = frame->sequence;
 		vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
@@ -1400,16 +1401,31 @@ static int hdx_vcap_add_subdev(struct hdx_vcap *vcap, const char *property,
 static int hdx_vcap_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct hdx_vcap *vcap = q->drv_priv;
+	struct hdx_vcap_buffer *hbuf, *tmp;
 	unsigned long flags;
 	int ret;
 
 	ret = hdx_vcap_configure_chain(vcap);
-	if (ret)
+	if (ret) {
+		/*
+		 * The buffers that the user queued go back to vb2 in the
+		 * state "queued", and they leave the lists of the driver.
+		 */
+		spin_lock_irqsave(&vcap->list_lock, flags);
+		list_for_each_entry_safe(hbuf, tmp, &vcap->free, entry) {
+			hbuf->queued = false;
+			list_del_init(&hbuf->entry);
+			vb2_buffer_done(&hbuf->v4l2_buffer.vb2_buf,
+					VB2_BUF_STATE_QUEUED);
+		}
+		spin_unlock_irqrestore(&vcap->list_lock, flags);
 		return ret;
+	}
 
 	spin_lock_irqsave(&vcap->list_lock, flags);
 	vcap->streaming = true;
 	vcap->frames = 0;
+	vcap->sequence = 0;
 	vcap->test_running = vcap->test_source;
 	if (vcap->test_running)
 		schedule_delayed_work(&vcap->test_work, 0);
