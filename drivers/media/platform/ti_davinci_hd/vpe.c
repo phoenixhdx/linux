@@ -1515,7 +1515,8 @@ static void vpe_codec_layout(struct vpe_ctx *ctx, u32 *width, u32 *height,
 	*width = pix->width;
 	*height = pix->height;
 	*lstride = ALIGN(pix->width, VPDMA_STRIDE_ALIGN);
-	*cstride = ALIGN(pix->width / 2, VPDMA_STRIDE_ALIGN);
+	/* NV12: una linea de croma son W bytes (W/2 pares U,V) */
+	*cstride = ALIGN(pix->width, VPDMA_STRIDE_ALIGN);
 	*size = *lstride * *height + *cstride * (*height / 2);
 }
 
@@ -1526,7 +1527,8 @@ static void vpe_codec_layout(struct vpe_ctx *ctx, u32 *width, u32 *height,
  * formato multiplanar:
  *
  *   plano 0 (Y):  bytesperline = ALIGN(W, 16),  sizeimage = lstride * H
- *   plano 1 (UV): bytesperline = ALIGN(W/2, 16), sizeimage = cstride * H/2
+ *   plano 1 (UV): bytesperline = ALIGN(W, 16),   sizeimage = cstride * H/2
+ *                 (W/2 pares U,V intercalados = W bytes por linea)
  *
  * El por que de dos planos y no de uno: el wrapper del m2m de ffmpeg
  * (third_party/ffmpeg/libavcodec/v4l2_context.c) tiene un caso especial
@@ -1545,7 +1547,7 @@ static void vpe_codec_layout(struct vpe_ctx *ctx, u32 *width, u32 *height,
 static void vpe_codec_nv12_mplane(struct v4l2_pix_format_mplane *pix)
 {
 	u32 lstride = ALIGN(pix->width, VPDMA_STRIDE_ALIGN);
-	u32 cstride = ALIGN(pix->width / 2, VPDMA_STRIDE_ALIGN);
+	u32 cstride = ALIGN(pix->width, VPDMA_STRIDE_ALIGN);
 
 	pix->num_planes = 2;
 	pix->pixelformat = V4L2_PIX_FMT_NV12;
@@ -1680,7 +1682,7 @@ static void vpe_codec_run(struct vpe_ctx *ctx)
 	vpe_codec_add_out_dtd(ctx, 0, HDX_DSP_RAM_OUTPUT_BASE,
 			      width, height, lstride);
 	vpe_codec_add_out_dtd(ctx, 1, HDX_DSP_RAM_OUTPUT_BASE + lstride * height,
-			      width / 2, height / 2, cstride);
+			      width, height / 2, cstride);
 
 	vpdma_add_sync_on_channel_ctd(list, VPE_CHAN_CODEC_IN);
 	vpdma_add_sync_on_channel_ctd(list, VPE_CHAN_LUMA_OUT);
