@@ -2267,6 +2267,15 @@ static int ofdrm_output_read_edid_mux(struct ofdrm_output *out, u8 mux, u8 *buf)
 	usleep_range(15000, 20000);
 	/* 3. leer el EDID de la ROM */
 	ok = (i2c_transfer(a, ed, 2) == 2 && buf[0] == 0x00 && buf[1] == 0xff);
+	/*
+	 * Solo se lee el bloque base: si el monitor anuncia extensiones (un
+	 * televisor con bloque CTA), se borran del contador -ajustando el
+	 * checksum- para que el core de EDID no las busque detras del buffer.
+	 */
+	if (ok && buf[0x7e]) {
+		buf[0x7f] += buf[0x7e];
+		buf[0x7e] = 0;
+	}
 	/* 4. restaurar el DDC_CTRL */
 	w[1] = old & 0xb0;
 	i2c_transfer(a, &wr3, 1);
@@ -3075,13 +3084,25 @@ ofdrm_connector_detect(struct drm_connector *connector, bool force)
 	if (out->kind != OFDRM_OUT_DVI)
 		return connector_status_unknown;
 
-	/* hay monitor si se pudo rutear el DDC y leer un EDID valido */
+	/*
+	 * Hay monitor si se pudo rutear el DDC y leer un EDID valido: las
+	 * tomas DVI-I del HDX no llevan el HPD a ningun registro ni
+	 * interrupcion, el firmware de Polycom tambien detectaba por el EDID
+	 * (docs/hdx-fisico/catalogo/19-deteccion-monitor.md).
+	 *
+	 * El EDID se publica aca y no solo en get_modes(): si cambia (otro
+	 * monitor enchufado entre dos sondeos) sube el epoch del conector y
+	 * el helper de sondeo manda el evento de hotplug aunque el estado
+	 * siga siendo "connected".
+	 */
 	if (ofdrm_output_read_edid(out, buf) == 0) {
 		out->edid_valid = true;
+		drm_connector_update_edid_property(connector, (const struct edid *)buf);
 		ofdrm_output_update_subconnector(out, (const struct edid *)buf);
 		return connector_status_connected;
 	}
 	out->edid_valid = false;
+	drm_connector_update_edid_property(connector, NULL);
 
 	return connector_status_disconnected;
 }
@@ -3746,6 +3767,23 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 	odev->staging_owner = -1;
 
 	/*
+	 * Las ventanas OSD de la FPGA (BAR2/BAR3) salen del device tree
+	 * ("polycom,osd-windows = <osd0 osd1>") salvo que se den con los
+	 * parametros: con ofdrm dentro del kernel (lo que hace falta para el
+	 * logo de fbcon) no hay modprobe que pase opciones.
+	 */
+	if (!scanout_osd) {
+		u32 win[2];
+
+		if (!of_property_read_u32_array(of_node, "polycom,osd-windows",
+						win, 2)) {
+			scanout_osd = win[0];
+			if (!scanout_osd1)
+				scanout_osd1 = win[1];
+		}
+	}
+
+	/*
 	 * Los buses i2c de las salidas, lo primero: si falta alguno (el
 	 * driver del bus o del mux todavia no ha cargado) y el equipo es un
 	 * HDX (scanout_osd), se reintenta el probe mas tarde en vez de dejar
@@ -4110,7 +4148,10 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 			drm_object_attach_property(&connector->base,
 						   dev->mode_config.dvi_i_subconnector_property,
 						   DRM_MODE_SUBCONNECTOR_Unknown);
-		/* Sin IRQ de HPD cableada: que el helper sondee detect() periodicamente. */
+		/*
+		 * Sin IRQ ni bit de HPD (catalogo/19): que el helper sondee
+		 * detect() periodicamente.
+		 */
 		connector->polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
 		drm_connector_set_panel_orientation_with_quirk(connector,
 							       DRM_MODE_PANEL_ORIENTATION_UNKNOWN,
@@ -4133,7 +4174,8 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 		struct ofdrm_output *out = &odev->outputs[i];
 		u8 buf[EDID_LENGTH];
 
-		if (!out->ddc)
+		/* la RCA no tiene DDC: no hay EDID que buscar */
+		if (!out->ddc || out->kind != OFDRM_OUT_DVI)
 			continue;
 		if (ofdrm_output_read_edid(out, buf) != 0) {
 			drm_info(dev, "MON%u: sin EDID (monitor no conectado)\n",
@@ -4153,7 +4195,11 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 
 	drm_mode_config_reset(dev);
 
-	/* Polling periodico del conector (detect()) para hotplug sin IRQ. */
+	/*
+	 * Polling periodico del conector (detect() = leer el EDID) cada 10 s
+	 * (DRM_OUTPUT_POLL_PERIOD): el HDX no tiene IRQ ni bit de HPD que el
+	 * software lea.  Se apaga con drm_kms_helper.poll=0.
+	 */
 	ret = drmm_kms_helper_poll_init(dev);
 	if (ret)
 		return ERR_PTR(ret);
