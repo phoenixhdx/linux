@@ -450,6 +450,13 @@ struct ofdrm_source {
 	unsigned int index;	/* 0 = MAIN, 1 = SEC */
 	void __iomem *osd;	/* ventana OSD de 8 MB de esta fuente */
 	unsigned int scaler_w, scaler_h;	/* modo programado en su 9450 */
+	/*
+	 * Doble buffer en el OSD: dos zonas (filas 0 y OFDRM_OSD_FLIP_ROWS) y
+	 * el 9450 lee la que dice el v_off de su SetFrameBuffer.  Se escribe
+	 * en la oculta y se cambia de zona: sin barrido en pantalla.
+	 */
+	unsigned int osd_front;		/* zona que se ve: 0 o 1 */
+	int prev_y0, prev_y1;		/* filas escritas en el cuadro anterior */
 
 	/*
 	 * El motor peer-to-peer (el puente 104c:9065 de TI) puede escribir
@@ -496,6 +503,8 @@ struct ofdrm_device {
 
 	/* firmware-buffer settings */
 	struct iosys_map screen_base;
+	void *staging;			/* screen_base en RAM con caché (DMA al OSD) */
+	dma_addr_t staging_dma;
 	struct drm_display_mode mode;
 	const struct drm_format_info *format;
 	unsigned int pitch;
@@ -1151,6 +1160,14 @@ static unsigned int scanout_p2p_frames;
 module_param_named(scanout_p2p_frames, scanout_p2p_frames, uint, 0444);
 MODULE_PARM_DESC(scanout_p2p_frames, "frames de video entregados por el motor peer-to-peer");
 
+/* El buffer intermedio (fb de firmware o el de RAM con caché) para leerlo. */
+static const void *ofdrm_staging_ptr(const struct ofdrm_device *odev)
+{
+	return odev->screen_base.is_iomem ?
+	       (const void __force *)odev->screen_base.vaddr_iomem :
+	       odev->screen_base.vaddr;
+}
+
 /* Registros de control HSI dentro de BAR0+0xa000: OSD0 ctrl = +2 words. */
 #define HSI_CTRL_OFF	0xa000
 #define HSI_OSD0_CTRL	0x08		/* gpHSIControlMaster[2] */
@@ -1214,21 +1231,29 @@ static void ofdrm_restore_hsi_page(struct ofdrm_device *odev,
  *   180°: dest(x,y) = src(w-1-x, h-1-y)
  *   270°: dest(x,y) = src(y, h-1-x)      (antihorario)
  */
+/* La segunda zona del OSD empieza en esta fila (la primera ocupa hasta 1080). */
+#define OFDRM_OSD_FLIP_ROWS	1100
+
+static void ofdrm_osd_flip(struct ofdrm_device *odev, struct ofdrm_source *src,
+			   unsigned int buf);
+static void ofdrm_osd_front0(struct ofdrm_device *odev, struct ofdrm_source *src);
+
 static void ofdrm_scanout_hsi_rot(struct ofdrm_device *odev,
-				  const struct ofdrm_source *osrc,
+				  struct ofdrm_source *osrc,
 				  unsigned int rot, unsigned int w,
 				  unsigned int h, unsigned int bpp)
 {
 	unsigned int dw = (rot & 1) ? h : w;	/* ancho del OSD girado */
 	unsigned int dh = (rot & 1) ? w : h;	/* alto del OSD girado */
 	unsigned int stride = osd_stride ? osd_stride : dw * bpp;
-	const void __iomem *src = odev->screen_base.vaddr_iomem;
+	const void __iomem *src = (const void __iomem __force *)ofdrm_staging_ptr(odev);
 	void __iomem *osd = osrc->osd;
 	unsigned int fb_pitch = odev->pitch;
 	u8 *rowbuf;
 	unsigned int dy;
 
 	lockdep_assert_held(&odev->hsi_lock);
+	ofdrm_osd_front0(odev, osrc);
 
 	if (!osd || !odev->fpga_ctrl)
 		return;
@@ -1400,6 +1425,7 @@ static int ofdrm_scanout_dma(struct ofdrm_device *odev,
 	int ret;
 
 	lockdep_assert_held(&odev->hsi_lock);
+	ofdrm_osd_front0(odev, src);
 
 	if (!odev->scanout_chan || !odev->fpga_ctrl)
 		return -ENODEV;
@@ -1477,9 +1503,9 @@ static int ofdrm_scanout_dma(struct ofdrm_device *odev,
  * llama con hsi_lock tomado.
  */
 static void ofdrm_scanout_hsi(struct ofdrm_device *odev,
-			      const struct ofdrm_source *osrc, int y0, int y1)
+			      struct ofdrm_source *osrc, int y0, int y1)
 {
-	const void __iomem *src = odev->screen_base.vaddr_iomem;
+	const void __iomem *src = (const void __iomem __force *)ofdrm_staging_ptr(odev);
 	void __iomem *osd = osrc->osd;
 	unsigned int fb_pitch = odev->pitch;
 	unsigned int os = osd_stride ? osd_stride : fb_pitch;
@@ -1497,20 +1523,61 @@ static void ofdrm_scanout_hsi(struct ofdrm_device *odev,
 		 * en una página), con un set_page y un memcpy_toio por chunk, en
 		 * vez de uno por fila.
 		 */
-		u32 a   = (u32)osd_base + (u32)y0 * os;
-		u32 end = (u32)osd_base + (u32)y1 * os;
-		const void __iomem *s = src + (u32)y0 * fb_pitch;
+		/*
+		 * Doble buffer: se escriben en la zona oculta las filas de este
+		 * cuadro y las del anterior (que la zona oculta todavia no tiene)
+		 * y despues se le dice al 9450 que la muestre.
+		 */
+		bool flip = odev->fpga_rw && osrc->scaler_w;
+		unsigned int back = osrc->osd_front ^ 1;
+		int c0 = y0, c1 = y1;
+		u32 row0 = 0;
+		u32 a, end;
+		const void __iomem *s;
+		bool dma;
+		dma_addr_t sdma;
+
+		if (flip) {
+			c0 = min(y0, osrc->prev_y0);
+			c1 = max(y1, osrc->prev_y1);
+			osrc->prev_y0 = y0;
+			osrc->prev_y1 = y1;
+			row0 = back * OFDRM_OSD_FLIP_ROWS;
+		}
+		a   = (u32)osd_base + (row0 + (u32)c0) * os;
+		end = (u32)osd_base + (row0 + (u32)c1) * os;
+		s = src + (u32)c0 * fb_pitch;
+		/*
+		 * Con el buffer intermedio en RAM, las filas las lleva el eLo
+		 * DMA: la CPU sólo compuso en memoria con caché.
+		 */
+		dma = odev->staging && odev->scanout_chan && odev->osd_bus[osrc->index];
+		sdma = odev->staging_dma + (dma_addr_t)c0 * fb_pitch;
 
 		while (a < end) {
 			u32 page_end = (a & ~0x7fffffu) + 0x800000;
 			u32 chunk = min(end, page_end) - a;
 
 			ofdrm_set_hsi_page(odev, osrc, a);
-			memcpy_toio(osd + (a & 0x7ffffc),
-				    (const void __force *)s, chunk);
+			if (dma && !ofdrm_dma_copy(odev, sdma,
+						   odev->osd_bus[osrc->index] + (a & 0x7ffffc),
+						   chunk)) {
+				scanout_dma_bytes += chunk;
+			} else {
+				dma = false;
+				memcpy_toio(osd + (a & 0x7ffffc),
+					    (const void __force *)s, chunk);
+				scanout_cpu_bytes += chunk;
+				odev->cpu_bytes += chunk;
+			}
 			s += chunk;
+			sdma += chunk;
 			a += chunk;
 		}
+		ofdrm_restore_hsi_page(odev, osrc);
+		if (flip)
+			ofdrm_osd_flip(odev, osrc, back);
+		return;
 	} else {
 		/* stride distinto: copia por fila (lento, caso general) */
 		unsigned int rowlen = min(fb_pitch, os);
@@ -1624,7 +1691,8 @@ static void ofdrm_set_scaler(struct ofdrm_source *src, unsigned int w,
 {
 	struct ofdrm_device *odev = src->odev;
 	u16 code = ofdrm_9450_mode_code(w, h);
-	u16 fb[4]   = { (u16)w, 0x438, 0, 0 };		/* [ancho activo, fb_h=1080, h_off, v_off] */
+	/* [ancho activo, fb_h=1080, h_off, v_off]: v_off = la zona del OSD que se ve */
+	u16 fb[4]   = { (u16)w, 0x438, 0, (u16)(src->osd_front * OFDRM_OSD_FLIP_ROWS) };
 	u16 mode[2] = { 1, code };
 	u16 cfree[8] = { 0, 0, 0, 0, 0, 0, 0xfcc0, 0x19b };
 	int r;
@@ -1648,6 +1716,31 @@ static void ofdrm_set_scaler(struct ofdrm_source *src, unsigned int w,
 fail:
 	drm_warn(&odev->dev, "escalador 9450 #%u: no responde (r=%d); dejo el modo por defecto\n",
 		 src->index, r);
+}
+
+/* Muestra la zona "buf" del OSD de la fuente: SetFrameBuffer con su v_off. */
+static void ofdrm_osd_flip(struct ofdrm_device *odev, struct ofdrm_source *src,
+			   unsigned int buf)
+{
+	u16 fb[4] = { (u16)src->scaler_w, 0x438, 0, (u16)(buf * OFDRM_OSD_FLIP_ROWS) };
+
+	if (!odev->fpga_rw || !src->scaler_w)
+		return;
+	if (ofdrm_9450_cmd(odev, src->index, 0x104, fb, 4) >= 0)
+		src->osd_front = buf;
+}
+
+/*
+ * Los caminos que escriben el OSD sin doble buffer (rotacion, DMA directo
+ * del GEM) escriben en la zona 0: se muestra esa, y el proximo cuadro con
+ * doble buffer reescribe la zona oculta entera.
+ */
+static void ofdrm_osd_front0(struct ofdrm_device *odev, struct ofdrm_source *src)
+{
+	if (src->osd_front)
+		ofdrm_osd_flip(odev, src, 0);
+	src->prev_y0 = 0;
+	src->prev_y1 = odev->mode.vdisplay;
 }
 
 /*
@@ -1851,7 +1944,6 @@ static void ofdrm_primary_plane_helper_atomic_disable(struct drm_plane *plane,
 	struct ofdrm_device *odev = ofdrm_device_of_dev(dev);
 	struct iosys_map dst = odev->screen_base;
 	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
-	void __iomem *dst_vmap = dst.vaddr_iomem; /* TODO: Use mapping abstraction */
 	unsigned int dst_pitch = odev->pitch;
 	const struct drm_format_info *dst_format = odev->format;
 	struct drm_rect dst_clip;
@@ -1870,10 +1962,10 @@ static void ofdrm_primary_plane_helper_atomic_disable(struct drm_plane *plane,
 
 	/* Clear buffer to black if disabled */
 	mutex_lock(&odev->hsi_lock);
-	dst_vmap += drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip);
+	iosys_map_incr(&dst, drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip));
 	for (i = 0; i < lines; ++i) {
-		memset_io(dst_vmap, 0, linepixels * dst_format->cpp[0]);
-		dst_vmap += dst_pitch;
+		iosys_map_memset(&dst, 0, 0, linepixels * dst_format->cpp[0]);
+		iosys_map_incr(&dst, dst_pitch);
 	}
 	/* el fb de firmware ya no tiene el frame de ninguna fuente */
 	odev->staging_owner = -1;
@@ -3585,6 +3677,17 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 			odev->osd_bus[1] = scanout_osd1;
 			drm_info(dev, "scanout: motor eLo DMA (canal %d) para llevar el frame a la FPGA sin CPU\n",
 				 ofdrm_source_channel(odev->scanout_chan));
+			/*
+			 * El fb de firmware esta fuera de la RAM de Linux y se
+			 * mapea sin cache: componer ahi es lento.  Se compone en
+			 * un buffer de RAM coherente (el 83xx hace snooping) y el
+			 * DMA lo lleva al OSD.
+			 */
+			odev->staging = dmam_alloc_coherent(&pdev->dev,
+							    (size_t)odev->pitch * height,
+							    &odev->staging_dma, GFP_KERNEL);
+			if (odev->staging)
+				iosys_map_set_vaddr(&odev->screen_base, odev->staging);
 		}
 	}
 
@@ -3637,6 +3740,9 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 
 		src->odev = odev;
 		src->index = i;
+		/* la zona oculta del OSD arranca sin nada: el primer cuadro va entero */
+		src->prev_y0 = 0;
+		src->prev_y1 = height;
 
 		primary_plane = &src->plane;
 		ret = drm_universal_plane_init(dev, primary_plane, 0, &ofdrm_primary_plane_funcs,
