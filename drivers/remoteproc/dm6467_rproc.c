@@ -27,9 +27,28 @@
  * read()/poll() return the next one from the DaVinci, and DHD_IOC_INPUT
  * places a data buffer in the DaVinci's memory ("mode 2").
  *
- * See docs/hdx-fisico/diseno-drivers/23, 24 and 26 of the HDX project.
+ * A DM6467 can instead run TI's standard stack (the "ti" stack, selected
+ * with stack=<polycom|ti>,... per DM6467 or with a firmware name under
+ * ti-dm6467/): the same UBL, then TI's PCI U-Boot, which runs the script at
+ * 0x82080000 that boots the kernel at 0x82100000 with the ramdisk at
+ * 0x82800000 (TI SPRUGA1, table 1):
+ *
+ *   firmware (/lib/firmware/ti-dm6467/):
+ *     u-boot-1.2.0-dm6467-pci.bin  -> DDR 0x81080000
+ *     bootscript-ti-dm6467.img     -> DDR 0x82080000
+ *     uImage-dm6467-hdx            -> DDR 0x82100000  (ti_kernel=)
+ *     uRamdisk-ti-dm6467           -> DDR 0x82800000
+ *
+ * There is no Polycom IPC then: the DaVinci is up when its init writes
+ * 'HDXT' in a status mailbox at DDR 0x87800000, and the host talks to it
+ * over IP, through the auxiliary device "dm6467_rproc.hdxpci" that the
+ * hdxpci network driver binds to.
+ *
+ * See docs/hdx-fisico/diseno-drivers/23, 24, 26, 30 and 33 of the HDX project.
  */
 
+#include <linux/auxiliary_bus.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
@@ -42,8 +61,11 @@
 #include <linux/pci.h>
 #include <linux/poll.h>
 #include <linux/remoteproc.h>
+#include <linux/remoteproc/dm6467.h>
+#include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -56,10 +78,25 @@ static bool auto_boot = true;
 module_param(auto_boot, bool, 0444);
 MODULE_PARM_DESC(auto_boot, "boot the DM6467s as soon as their firmware is available");
 
+#define DM_MAX			3	/* DM6467s in an HDX */
+
+static char *stack[DM_MAX];
+module_param_array(stack, charp, NULL, 0444);
+MODULE_PARM_DESC(stack, "software stack of each DM6467: polycom (default) or ti");
+
+static char *ti_kernel = "ti-dm6467/uImage-dm6467-hdx";
+module_param(ti_kernel, charp, 0444);
+MODULE_PARM_DESC(ti_kernel, "kernel image of the ti stack");
+
 #define DM_FW_UBL		"polycom/ubl675.bin"
 #define DM_FW_UBOOT		"polycom/dhd_uboot"
 #define DM_FW_KERNEL		"polycom/dhd_uimage675"
 #define DM_FW_ROOTFS		"polycom/dhd_filesys"
+
+#define DM_TI_PREFIX		"ti-dm6467/"
+#define DM_TI_FW_UBOOT		DM_TI_PREFIX "u-boot-1.2.0-dm6467-pci.bin"
+#define DM_TI_FW_SCRIPT		DM_TI_PREFIX "bootscript-ti-dm6467.img"
+#define DM_TI_FW_RAMDISK	DM_TI_PREFIX "uRamdisk-ti-dm6467"
 
 #define DM_ARM_RAM_ENTRY	0x20		/* UBL destination in BAR0 */
 #define DM_BOOT_ADDR_REG	0x7E80		/* BAR0: UBL entry point */
@@ -74,6 +111,17 @@ MODULE_PARM_DESC(auto_boot, "boot the DM6467s as soon as their firmware is avail
 #define DM_ADDR_ROOTFS		0x82000000u
 #define DM_PPC_INFO		0x87FF0000u
 #define DM_PPC_INFO_LEN		0x200
+
+/* the ti stack (SPRUGA1 table 1; doc 30 section 4) */
+#define DM_TI_ADDR_SCRIPT	0x82080000u
+#define DM_TI_ADDR_KERNEL	0x82100000u
+#define DM_TI_ADDR_RAMDISK	0x82800000u
+#define DM_TI_ENTRY_REG		0x7FFC		/* BAR0: where TI's UBL jumps to */
+#define DM_TI_MBOX		0x87800000u	/* written by the DaVinci's init */
+#define DM_TI_MBOX_LEN		0x10000
+#define DM_TI_MBOX_LOG		0x1000
+#define DM_TI_MAGIC		0x54584448	/* "HDXT" */
+#define DM_PCI_REGS		0x1A000		/* BAR2: 0x01C1A000 */
 
 #define PRINTF_BYTES		0x8000
 #define PRINTF_WORDS		((0x7fbc - 0x14) / 4)
@@ -122,8 +170,15 @@ struct dm6467 {
 	int idx;
 	void __iomem *bar0;
 	void __iomem *bootcmplt;
+	void __iomem *pci_regs;
 	void __iomem *pcistatset;
 	void __iomem *ppc_info;
+
+	bool ti;			/* running the ti stack */
+	bool ddr_up;			/* the UBL has brought up the DDR */
+	void __iomem *mbox;		/* ti: the status mailbox */
+	void __iomem *link;		/* ti: the area of the hdxpci link */
+	struct dm6467_link *aux;
 
 	__le32 *pbuf;			/* printf ring (host RAM) */
 	dma_addr_t pbuf_dma;
@@ -174,7 +229,7 @@ static int dm_copy_to_ddr(struct dm6467 *d, u32 dst, const void *src, size_t len
 	return 0;
 }
 
-static int dm_load_image(struct dm6467 *d, const char *name, u32 dst)
+static int dm_load_image_max(struct dm6467 *d, const char *name, u32 dst, size_t max)
 {
 	const struct firmware *fw;
 	int ret;
@@ -182,23 +237,43 @@ static int dm_load_image(struct dm6467 *d, const char *name, u32 dst)
 	ret = request_firmware(&fw, name, &d->pdev->dev);
 	if (ret)
 		return ret;
-	ret = dm_copy_to_ddr(d, dst, fw->data, fw->size);
+	if (fw->size > max) {
+		dev_err(&d->pdev->dev, "%s: %zu bytes do not fit at 0x%08x\n", name, fw->size, dst);
+		ret = -EFBIG;
+	} else {
+		ret = dm_copy_to_ddr(d, dst, fw->data, fw->size);
+	}
 	release_firmware(fw);
 	return ret;
 }
 
-/*
- * rproc->firmware is the UBL: into the ARM RAM and first release.  Then the
- * other three images into the DDR (the UBL has brought it up by then) and
- * the ppc_info block that armipc.ko reads.
- */
-static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
+static int dm_load_image(struct dm6467 *d, const char *name, u32 dst)
 {
-	struct dm6467 *d = rproc->priv;
-	void __iomem *p;
-	u32 magic;
-	int ret;
+	return dm_load_image_max(d, name, dst, SIZE_MAX);
+}
 
+static u32 dm_read_ddr32be(struct dm6467 *d, u32 addr)
+{
+	void __iomem *p = pci_iomap_range(d->pdev, 4, addr - DM_DDR_BASE, 4);
+	u32 v;
+
+	if (!p)
+		return 0;
+	v = ioread32be(p);
+	pci_iounmap(d->pdev, p);
+	return v;
+}
+
+static bool dm6467_wants_ti(struct dm6467 *d)
+{
+	if (d->idx >= 0 && d->idx < DM_MAX && stack[d->idx] && !strcmp(stack[d->idx], "ti"))
+		return true;
+	return strstarts(d->rproc->firmware, DM_TI_PREFIX);
+}
+
+/* The UBL into the ARM RAM and the first release: the UBL brings up the DDR. */
+static int dm6467_release_ubl(struct dm6467 *d, const struct firmware *fw)
+{
 	if (d->started) {
 		dev_err(&d->pdev->dev, "the DM6467 cannot be reset from the host: power-cycle the HDX\n");
 		return -EBUSY;
@@ -207,11 +282,67 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 		return -EINVAL;
 
 	memcpy_toio(d->bar0 + DM_ARM_RAM_ENTRY, fw->data, fw->size);
-	wmb();
+	wmb();			/* the UBL before its entry point */
 	iowrite32(DM_ARM_RAM_ENTRY, d->bar0 + DM_BOOT_ADDR_REG);
 	iowrite32(1, d->bootcmplt + DM_BOOTCMPLT_REG);
 	d->started = true;
 	msleep(200);			/* the factory waits 10 ms for the DDR */
+	d->ddr_up = true;
+	return 0;
+}
+
+/*
+ * The ti stack: TI's PCI U-Boot, its boot script, the kernel and the
+ * ramdisk, where TI's PCI boot puts them.  No ppc_info: 0x87FF0000 is CMEM
+ * there.  The status mailbox and the control page of the link are cleared,
+ * so that nothing stale is taken for the DaVinci's answer.
+ */
+static int dm6467_load_ti(struct dm6467 *d)
+{
+	u32 magic;
+	int ret;
+
+	memset_io(d->mbox, 0, DM_TI_MBOX_LOG);
+	memset_io(d->link, 0, SZ_4K);
+	ret = dm_load_image_max(d, DM_TI_FW_UBOOT, DM_ADDR_UBOOT, SZ_512K);
+	if (!ret)
+		ret = dm_load_image_max(d, DM_TI_FW_SCRIPT, DM_TI_ADDR_SCRIPT,
+					DM_TI_ADDR_KERNEL - DM_TI_ADDR_SCRIPT);
+	if (!ret)
+		ret = dm_load_image_max(d, ti_kernel, DM_TI_ADDR_KERNEL,
+					DM_TI_ADDR_RAMDISK - DM_TI_ADDR_KERNEL);
+	if (!ret)
+		ret = dm_load_image_max(d, DM_TI_FW_RAMDISK, DM_TI_ADDR_RAMDISK,
+					DM_TI_MBOX - DM_TI_ADDR_RAMDISK);
+	if (ret)
+		return ret;
+
+	magic = dm_read_ddr32be(d, DM_TI_ADDR_KERNEL);
+	if (magic != 0x27051956) {
+		dev_err(&d->pdev->dev, "the DDR does not read back (0x%08x): the UBL did not run\n",
+			magic);
+		return -EIO;
+	}
+	return 0;
+}
+
+/*
+ * rproc->firmware is the UBL: into the ARM RAM and first release.  Then the
+ * other images into the DDR (the UBL has brought it up by then) and, for
+ * Polycom's stack, the ppc_info block that armipc.ko reads.
+ */
+static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
+{
+	struct dm6467 *d = rproc->priv;
+	u32 magic;
+	int ret;
+
+	d->ti = dm6467_wants_ti(d);
+	ret = dm6467_release_ubl(d, fw);
+	if (ret)
+		return ret;
+	if (d->ti)
+		return dm6467_load_ti(d);
 
 	ret = dm_load_image(d, DM_FW_UBOOT, DM_ADDR_UBOOT);
 	if (!ret)
@@ -221,11 +352,7 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	if (ret)
 		return ret;
 
-	p = pci_iomap_range(d->pdev, 4, DM_ADDR_KERNEL - DM_DDR_BASE, 4);
-	if (!p)
-		return -ENOMEM;
-	magic = ioread32be(p);
-	pci_iounmap(d->pdev, p);
+	magic = dm_read_ddr32be(d, DM_ADDR_KERNEL);
 	if (magic != 0x27051956) {
 		dev_err(&d->pdev->dev, "the DDR does not read back (0x%08x): the UBL did not run\n",
 			magic);
@@ -291,12 +418,81 @@ static void dm6467_drain_printf(struct dm6467 *d)
 	}
 }
 
+static void dm6467_aux_release(struct device *dev)
+{
+	kfree(to_dm6467_link(to_auxiliary_dev(dev)));
+}
+
+/* The hdxpci network link of the ti stack, as an auxiliary device */
+static void dm6467_add_link(struct dm6467 *d)
+{
+	struct dm6467_link *l;
+
+	l = kzalloc(sizeof(*l), GFP_KERNEL);
+	if (!l)
+		return;
+	l->adev.name = "hdxpci";
+	l->adev.id = pci_dev_id(d->pdev);
+	l->adev.dev.parent = &d->pdev->dev;
+	l->adev.dev.release = dm6467_aux_release;
+	l->pdev = d->pdev;
+	l->idx = d->idx;
+	l->irq = d->pdev->irq > 0 ? d->pdev->irq : 0;
+	l->pci_regs = d->pci_regs;
+	l->link = d->link;
+	if (auxiliary_device_init(&l->adev)) {
+		kfree(l);
+		return;
+	}
+	if (auxiliary_device_add(&l->adev)) {
+		auxiliary_device_uninit(&l->adev);
+		return;
+	}
+	d->aux = l;
+}
+
+static void dm6467_del_link(struct dm6467 *d)
+{
+	if (!d->aux)
+		return;
+	auxiliary_device_delete(&d->aux->adev);
+	auxiliary_device_uninit(&d->aux->adev);
+	d->aux = NULL;
+}
+
+/* ti: second release and the 'HDXT' of the DaVinci's init (up to 60 s) */
+static int dm6467_start_ti(struct dm6467 *d)
+{
+	int i;
+
+	/* TI's own UBL jumps to the address at the end of the ARM RAM */
+	if (strstr(d->rproc->firmware, "ubl_dm646x"))
+		iowrite32(DM_ADDR_UBOOT, d->bar0 + DM_TI_ENTRY_REG);
+	iowrite32(1, d->bootcmplt + DM_BOOTCMPLT_REG);
+	for (i = 0; i < 600; i++) {
+		if (ioread32(d->mbox) == DM_TI_MAGIC)
+			break;
+		msleep(100);
+	}
+	if (i == 600) {
+		dev_err(&d->pdev->dev, "no 'HDXT' from the ti stack in 60 s\n");
+		return -ETIMEDOUT;
+	}
+	d->running = true;
+	dev_info(&d->pdev->dev, "ti stack up after %d.%d s (stage %u)\n", i / 10, i % 10,
+		 ioread32(d->mbox + 4));
+	dm6467_add_link(d);
+	return 0;
+}
+
 /* Second release and the handshake: printf[1] = 0x01020201 (up to 60 s). */
 static int dm6467_start(struct rproc *rproc)
 {
 	struct dm6467 *d = rproc->priv;
 	int i;
 
+	if (d->ti)
+		return dm6467_start_ti(d);
 	iowrite32(1, d->bootcmplt + DM_BOOTCMPLT_REG);
 	for (i = 0; i < 600; i++) {
 		dm6467_drain_printf(d);
@@ -321,6 +517,7 @@ static int dm6467_stop(struct rproc *rproc)
 	struct dm6467 *d = rproc->priv;
 
 	/* no host-controlled reset: just stop talking to it */
+	dm6467_del_link(d);
 	d->running = false;
 	cancel_delayed_work_sync(&d->work);
 	dev_warn(&d->pdev->dev, "the DM6467 keeps running until the HDX is power-cycled\n");
@@ -569,6 +766,59 @@ static const struct file_operations dm6467_fops = {
 };
 
 /* -------------------------------------------------------------------- */
+/* state of the ti stack                                                 */
+
+static ssize_t stack_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dm6467 *d = dev_get_drvdata(dev);
+	bool ti = d->started ? d->ti : dm6467_wants_ti(d);
+
+	return sysfs_emit(buf, "%s\n", ti ? "ti" : "polycom");
+}
+static DEVICE_ATTR_RO(stack);
+
+/* The mailbox of the DaVinci's init (tools/davinci/src/hdxmbox.c) */
+static ssize_t ti_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dm6467 *d = dev_get_drvdata(dev);
+
+	if (!d->ti || !d->ddr_up)
+		return sysfs_emit(buf, "off\n");
+	if (ioread32(d->mbox) != DM_TI_MAGIC)
+		return sysfs_emit(buf, "booting\n");
+	return sysfs_emit(buf, "up stage=%u rc=%d log=%u seq=%u\n", ioread32(d->mbox + 4),
+			  (int)ioread32(d->mbox + 8), ioread32(d->mbox + 0xc),
+			  ioread32(d->mbox + 0x10));
+}
+static DEVICE_ATTR_RO(ti_status);
+
+static struct attribute *dm6467_attrs[] = {
+	&dev_attr_stack.attr,
+	&dev_attr_ti_status.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(dm6467);
+
+static int dm6467_ti_log_show(struct seq_file *m, void *unused)
+{
+	struct dm6467 *d = m->private;
+	u32 len;
+	char *buf;
+
+	if (!d->ti || !d->ddr_up || ioread32(d->mbox) != DM_TI_MAGIC)
+		return 0;
+	len = min_t(u32, ioread32(d->mbox + 0xc), DM_TI_MBOX_LEN - DM_TI_MBOX_LOG);
+	buf = kvmalloc(len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	memcpy_fromio(buf, d->mbox + DM_TI_MBOX_LOG, len);
+	seq_write(m, buf, strnlen(buf, len));
+	kvfree(buf);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(dm6467_ti_log);
+
+/* -------------------------------------------------------------------- */
 
 static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -606,12 +856,14 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	d->bar0 = pcim_iomap_range(pdev, 0, 0, 0x8000);
 	d->bootcmplt = pcim_iomap_range(pdev, 2, DM_BOOTCMPLT_OFF, 0x1000);
-	d->pcistatset = pcim_iomap_range(pdev, 2, DM_PCISTATSET & ~0xfff, 0x1000);
+	d->pci_regs = pcim_iomap_range(pdev, 2, DM_PCI_REGS, 0x1000);
 	d->ppc_info = pcim_iomap_range(pdev, 4, DM_PPC_INFO - DM_DDR_BASE, DM_PPC_INFO_LEN);
-	if (IS_ERR(d->bar0) || IS_ERR(d->bootcmplt) || IS_ERR(d->pcistatset) ||
-	    IS_ERR(d->ppc_info))
+	d->mbox = pcim_iomap_range(pdev, 4, DM_TI_MBOX - DM_DDR_BASE, DM_TI_MBOX_LEN);
+	d->link = pcim_iomap_range(pdev, 4, DM6467_LINK_BASE - DM_DDR_BASE, DM6467_LINK_SIZE);
+	if (IS_ERR(d->bar0) || IS_ERR(d->bootcmplt) || IS_ERR(d->pci_regs) ||
+	    IS_ERR(d->ppc_info) || IS_ERR(d->mbox) || IS_ERR(d->link))
 		return -ENOMEM;
-	d->pcistatset += DM_PCISTATSET & 0xfff;
+	d->pcistatset = d->pci_regs + (DM_PCISTATSET & 0xfff);
 
 	/* the DM6467 sees host RAM 1:1 through its PCI windows */
 	d->pbuf = dmam_alloc_coherent(dev, PRINTF_BYTES, &d->pbuf_dma, GFP_KERNEL);
@@ -638,6 +890,8 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		misc_deregister(&d->misc);
 		return ret;
 	}
+	if (rproc->dbg_dir)
+		debugfs_create_file("ti_log", 0400, rproc->dbg_dir, d, &dm6467_ti_log_fops);
 	return 0;
 }
 
@@ -645,6 +899,7 @@ static void dm6467_remove(struct pci_dev *pdev)
 {
 	struct dm6467 *d = pci_get_drvdata(pdev);
 
+	dm6467_del_link(d);
 	misc_deregister(&d->misc);
 	d->running = false;
 	cancel_delayed_work_sync(&d->work);
@@ -666,6 +921,7 @@ static struct pci_driver dm6467_driver = {
 	.id_table = dm6467_ids,
 	.probe = dm6467_probe,
 	.remove = dm6467_remove,
+	.dev_groups = dm6467_groups,
 };
 module_pci_driver(dm6467_driver);
 
@@ -673,5 +929,8 @@ MODULE_FIRMWARE(DM_FW_UBL);
 MODULE_FIRMWARE(DM_FW_UBOOT);
 MODULE_FIRMWARE(DM_FW_KERNEL);
 MODULE_FIRMWARE(DM_FW_ROOTFS);
+MODULE_FIRMWARE(DM_TI_FW_UBOOT);
+MODULE_FIRMWARE(DM_TI_FW_SCRIPT);
+MODULE_FIRMWARE(DM_TI_FW_RAMDISK);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("TI DM6467 (DaVinci HD) remote processor driver for the Polycom HDX");

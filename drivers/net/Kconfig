@@ -377,6 +377,19 @@ config NTB_NETDEV
 	tristate "Virtual Ethernet over NTB Transport"
 	depends on NTB_TRANSPORT
 
+config HDXPCI
+	tristate "Ethernet over PCI to the DM6467s of the Polycom HDX"
+	depends on DM6467_REMOTEPROC
+	help
+	  Say y or m here for a point-to-point Ethernet link over PCI between
+	  the host of a Polycom HDX and each of its TI DM6467 ("DaVinci HD")
+	  video processors that runs TI's software stack, with rings in
+	  shared memory and the PCI module's doorbells.  The DM6467 side is
+	  the matching hdxpci module for its Linux 2.6.18.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called hdxpci.
+
 config RIONET
 	tristate "RapidIO Ethernet over messaging driver support"
 	depends on RAPIDIO
