@@ -118,6 +118,15 @@ config DM6467_REMOTEPROC
 	  to talk to them with Polycom's IPC, or with TI's software stack
 	  and the IP link of the hdxpci driver.
 
+config DM642_REMOTEPROC
+	tristate "TI DM642 video DSP of the Polycom HDX remoteproc support"
+	depends on VIDEO_TI_DM642_LINK
+	help
+	  Say y or m here to boot the TMS320DM642 video DSPs of the Polycom
+	  HDX systems (PCI 104c:9065) with Polycom's video firmware
+	  (v0.image) and to talk to them with Polycom's IPC through
+	  /dev/dm642ipcN.  The PCI link itself is the ti_dm642_link driver.
+
 config TM1700_REMOTEPROC
 	tristate "TriMedia TM1700 audio DSP on PCI remoteproc support"
 	depends on PCI

@@ -561,6 +561,33 @@ static int ti_dm642_set_page(struct ti_dm642_link *ln, u32 page)
  *
  * The answer is the page, or zero if the register is not there.
  */
+/**
+ * ti_dm642_link_configure - warm reset and the configuration of the factory
+ * @ln: the link
+ *
+ * The processor stays in reset with its EMIF programmed: the memory can be
+ * loaded through BAR0 and then ti_dm642_link_run() starts it.
+ */
+void ti_dm642_link_configure(struct ti_dm642_link *ln)
+{
+	ti_dm642_cfg(ln);
+	ln->configured = true;
+}
+EXPORT_SYMBOL_GPL(ti_dm642_link_configure);
+
+/**
+ * ti_dm642_link_set_page - the 4 MiB window of the processor seen in BAR0
+ * @ln: the link
+ * @page: the page (the address of the processor >> 22)
+ *
+ * The caller serializes the users of the window.
+ */
+int ti_dm642_link_set_page(struct ti_dm642_link *ln, u32 page)
+{
+	return ti_dm642_set_page(ln, page);
+}
+EXPORT_SYMBOL_GPL(ti_dm642_link_set_page);
+
 static u32 ti_dm642_get_page(struct ti_dm642_link *ln)
 {
 	if (ln->io_ok)

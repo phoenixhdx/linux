@@ -117,6 +117,19 @@ void ti_dm642_link_run(struct ti_dm642_link *ln);
 void ti_dm642_link_reset(struct ti_dm642_link *ln);
 
 /**
+ * ti_dm642_link_configure - warm reset and the configuration of the factory
+ * @ln: the link
+ */
+void ti_dm642_link_configure(struct ti_dm642_link *ln);
+
+/**
+ * ti_dm642_link_set_page - point the window of BAR0 at a page of 4 MiB
+ * @ln: the link
+ * @page: the address of the processor >> 22
+ */
+int ti_dm642_link_set_page(struct ti_dm642_link *ln, u32 page);
+
+/**
  * ti_dm642_link_notify_register - be told of the links
  * @nb: the notifier
  *
