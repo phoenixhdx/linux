@@ -17,6 +17,7 @@
 #include <linux/pci.h>
 #include <linux/types.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 /* The number of instances of the processor in the HDX 7000. */
 #define TI_DM642_LINK_MAX_INSTANCES	4
@@ -34,8 +35,8 @@
  * @dev: the device of the kernel
  * @index: the instance (0 to 3), the order of the bus
  * @regs: BAR1, the window of the registers (8 MiB)
- * @io_base: the address of BAR2 in the space of the I/O ports
- * @io_ok: there is a usable mapping of the space of I/O ports
+ * @has_irq: the PCI core gave the link an interrupt and it is requested
+ * @poll_work: without an interrupt, the work that looks at the HSR
  * @mailbox: the RAM that the processor sees, with the handshake register
  * @mailbox_dma: the address of the mailbox, for the DMA
  * @handshake: the register of the handshake (in the mailbox)
@@ -59,8 +60,8 @@ struct ti_dm642_link {
 	void __iomem *regs_pci;		/* BAR1 + 0x00400000: the PCI module */
 	void __iomem *regs_io;		/* BAR1 + 0x0041F000: the HSR/HDCR/DSPP */
 	void __iomem *dspmem;		/* BAR0: the memory of the processor */
-	unsigned long io_base;		/* BAR2: the space of the I/O ports */
-	bool io_ok;
+	bool has_irq;
+	struct delayed_work poll_work;
 
 	void *mailbox;
 	dma_addr_t mailbox_dma;

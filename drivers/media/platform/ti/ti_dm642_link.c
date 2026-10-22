@@ -23,6 +23,10 @@
  *   BAR1   8 MiB                0x7F800000  the window of the registers
  *   BAR2  16 B    I/O           0xFFFFF0    the space of the I/O ports
  *
+ * BAR2 is never touched: the HDX has no local access window for the I/O
+ * space of the PCI, and an access there is a machine check (see
+ * ti_dm642_write_hdcr()).
+ *
  * The names are the ones of the factory: the ipc.ko of the HDX opens
  * /dev/dsp/sdramN (the memory, BAR0) and /dev/dsp/mmioN (the registers,
  * BAR1), and the TI document of the PCI link driver says the same: "In
@@ -190,14 +194,6 @@
 #define TI_DM642_HDCR		0x01c1fff4	/* the host-to-DSP control */
 #define TI_DM642_DSPP		0x01c1fff8	/* the DSP page (the trap word) */
 #define TI_DM642_TRCTL		0x01c30000	/* the control of the transfer */
-
-/*
- * Los tres registros de la space de los puertos de E/S (BAR2), que son
- * una copia de los del módulo del PCI [dm642_pci.h: enum PCI_IORegisters].
- */
-#define TI_DM642_IO_HSR		0x00	/* the host status */
-#define TI_DM642_IO_HDCR		0x04	/* the host-to-DSP control */
-#define TI_DM642_IO_DSPP		0x08	/* the DSP page */
 
 /* The bits of la HDCR [SPRU581, Table 35]. */
 #define TI_DM642_HDCR_PCIBOOT	BIT(2)	/* the processor boots from the PCI */
@@ -387,88 +383,40 @@ static inline u32 ti_dm642_read_legacy(struct ti_dm642_link *ln, u32 reg)
 }
 
 /*
- * The space of the I/O ports of BAR2.  The port number of a BAR is the
- * address that the device has in the bus; on the 32 bit powerpc the ports
- * of the PCI are offsets from isa_io_base, which is the mapping of the
- * window of the I/O space of the SoC.
- */
-#if defined(CONFIG_PPC32)
-extern unsigned long isa_io_base;
-#define TI_DM642_IO_ADDR(ln, off)	(isa_io_base + (ln)->io_base + (off))
-#else
-#define TI_DM642_IO_ADDR(ln, off)	((ln)->io_base + (off))
-#endif
-
-/**
- * ti_dm642_io_usable - is the space of the I/O ports mapped?
- * @ln: the link
+ * The HSR, the HDCR and the DSPP are in the window of the registers (BAR1)
+ * and, as a copy, in the space of the I/O ports (BAR2).  The driver uses
+ * BAR1 only, like the ipc.ko of the factory, which writes the release
+ * from reset and the trap word at BAR1 + 0x41FFF4 / 0x41FFF8
+ * [re/out/ipc.c:624, 766].
  *
- * On the 32 bit powerpc the ports of the PCI son offsets desde
- * isa_io_base, que es el mapeo de la ventana de E/S del SoC.  Si esa
- * ventana no está, no hay puertos que leer.
- */
-static inline bool ti_dm642_io_usable(struct ti_dm642_link *ln)
-{
-	if (!ln->io_ok)
-		return false;
-#if defined(CONFIG_PPC32)
-	return isa_io_base != 0;
-#else
-	return true;
-#endif
-}
-
-static inline void ti_dm642_io_write(struct ti_dm642_link *ln, u32 off, u32 val)
-{
-	if (!ti_dm642_io_usable(ln))
-		return;
-	writel(val, (void __iomem *)TI_DM642_IO_ADDR(ln, off));
-}
-
-static inline u32 ti_dm642_io_read(struct ti_dm642_link *ln, u32 off)
-{
-	if (!ti_dm642_io_usable(ln))
-		return 0;
-	return readl((void __iomem *)TI_DM642_IO_ADDR(ln, off));
-}
-
-/*
- * The HSR, the HDCR and the DSPP are in the space of the I/O ports (BAR2)
- * as well as in the window of the registers (BAR1).  The space of the I/O
- * ports is the one that the reference driver of Texas Instruments uses for
- * the reset and for the interrupts [dm642.c: dm642_reset_dsp(),
- * host_enable_int()], so it is the one that the driver uses here.
+ * The I/O ports of the HDX cannot be reached at all: its U-Boot leaves no
+ * local access window for the I/O space of the PCI (PCILAWBAR0/1 = the
+ * memory at 0x80000000 and 0x70000000 only) and the outbound window of
+ * the I/O (POTAR1/POBAR1/POCMR1 = 0 / 0xE2000000 / 0xC00FF000) is 1 MiB,
+ * while the BAR2 of the processors is at 0xFFxxxx.  An access to that
+ * space ends with a Transfer Error Acknowledge, which is a machine check
+ * of the core in the middle of the module load [measured on the HDX,
+ * 2026-10-22: IMMR+0x60..0x6c, +0x8418..0x8428; the netconsole of the
+ * hang: "Caused by (from SRR1=49030): Transfer error ack signal"].
  */
 static inline void ti_dm642_write_hdcr(struct ti_dm642_link *ln, u32 val)
 {
-	if (ln->io_ok)
-		ti_dm642_io_write(ln, TI_DM642_IO_HDCR, val);
-	else
-		ti_dm642_write_reg(ln, TI_DM642_HDCR, val);
+	ti_dm642_write_reg(ln, TI_DM642_HDCR, val);
 }
 
 static inline u32 ti_dm642_read_hdcr(struct ti_dm642_link *ln)
 {
-	if (ln->io_ok)
-		return ti_dm642_io_read(ln, TI_DM642_IO_HDCR);
-
 	return ti_dm642_read_reg(ln, TI_DM642_HDCR);
 }
 
 static inline u32 ti_dm642_read_hsr(struct ti_dm642_link *ln)
 {
-	if (ln->io_ok)
-		return ti_dm642_io_read(ln, TI_DM642_IO_HSR);
-
 	return ti_dm642_read_reg(ln, TI_DM642_HSR);
 }
 
 static inline void ti_dm642_write_hsr(struct ti_dm642_link *ln, u32 val)
 {
-	if (ln->io_ok)
-		ti_dm642_io_write(ln, TI_DM642_IO_HSR, val);
-	else
-		ti_dm642_write_reg(ln, TI_DM642_HSR, val);
+	ti_dm642_write_reg(ln, TI_DM642_HSR, val);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -547,10 +495,7 @@ static int ti_dm642_set_page(struct ti_dm642_link *ln, u32 page)
 	if (page > 0x3ff)
 		return -EINVAL;
 
-	if (ln->io_ok)
-		ti_dm642_io_write(ln, TI_DM642_IO_DSPP, page);
-	else
-		ti_dm642_write_reg(ln, TI_DM642_DSPP, page);
+	ti_dm642_write_reg(ln, TI_DM642_DSPP, page);
 
 	return 0;
 }
@@ -590,9 +535,6 @@ EXPORT_SYMBOL_GPL(ti_dm642_link_set_page);
 
 static u32 ti_dm642_get_page(struct ti_dm642_link *ln)
 {
-	if (ln->io_ok)
-		return ti_dm642_io_read(ln, TI_DM642_IO_DSPP) & 0x3ff;
-
 	return ti_dm642_read_reg(ln, TI_DM642_DSPP) & 0x3ff;
 }
 
@@ -712,21 +654,25 @@ static int ti_dm642_dma(struct ti_dm642_link *ln,
 /* La interrupción                                                          */
 /* ---------------------------------------------------------------------- */
 
-static irqreturn_t ti_dm642_irq(int irq, void *data)
+/**
+ * ti_dm642_service - take the request of the processor, if there is one
+ * @ln: the link
+ *
+ * The answer is true if the processor was asking for the host.
+ */
+static bool ti_dm642_service(struct ti_dm642_link *ln)
 {
-	struct ti_dm642_link *ln = data;
 	unsigned long flags;
 	u32 status;
 
 	/*
-	 * The interrupt of the PCI is shared by the eight devices of the
-	 * board (they all go to the vector 22 of the IPIC), so the handler
-	 * has to say whether the interrupt was for it: the status of the
-	 * processor is in its own register.
+	 * The interrupt of the PCI may be shared with other devices of the
+	 * board, so the handler has to say whether the interrupt was for it:
+	 * the status of the processor is in its own register.
 	 */
 	status = ti_dm642_read_reg(ln, TI_DM642_HSR);
 	if (!(status & TI_DM642_HSR_INTSRC))
-		return IRQ_NONE;
+		return false;
 
 	/*
 	 * The interrupt has to be acknowledged: writing a 1 in the INTSRC
@@ -745,7 +691,48 @@ static irqreturn_t ti_dm642_irq(int irq, void *data)
 
 	wake_up(&ln->wait);
 
-	return IRQ_HANDLED;
+	return true;
+}
+
+static irqreturn_t ti_dm642_irq(int irq, void *data)
+{
+	return ti_dm642_service(data) ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/*
+ * The INTA of the processors is not in the interrupt-map of the board:
+ * the tree that the HDX ships maps only the slot of the TriMedia
+ * (interrupt-map = <0x8000 0 0 1 &ipic 0x16 8>, dtb/g3.dtb), and the
+ * ipc.ko of the factory does not take an interrupt of these devices (its
+ * doorbell is the message unit of the 83xx, IMMR + 0x8068
+ * [re/out/ipc.c:54]).  Without an interrupt the driver looks at the HSR
+ * with a work.
+ */
+static unsigned int poll_ms = 10;
+module_param(poll_ms, uint, 0444);
+MODULE_PARM_DESC(poll_ms,
+		 "Without an interrupt, how often the driver looks at the HSR of the processor, in milliseconds.");
+
+static void ti_dm642_poll_hsr(struct work_struct *work)
+{
+	struct ti_dm642_link *ln = container_of(to_delayed_work(work),
+						struct ti_dm642_link, poll_work);
+
+	ti_dm642_service(ln);
+	schedule_delayed_work(&ln->poll_work,
+			      msecs_to_jiffies(max(poll_ms, 1U)));
+}
+
+static void ti_dm642_stop_poll(void *data)
+{
+	struct ti_dm642_link *ln = data;
+
+	cancel_delayed_work_sync(&ln->poll_work);
+}
+
+static void ti_dm642_disable_device(void *data)
+{
+	pci_disable_device(data);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1318,8 +1305,6 @@ static void ti_dm642_remove(struct pci_dev *pdev)
 	device_destroy(ti_dm642_link_class, ln->devt);
 	cdev_del(&ln->cdev);
 
-	free_irq(pdev->irq, ln);
-
 	pci_set_drvdata(pdev, NULL);
 }
 
@@ -1340,11 +1325,19 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	init_waitqueue_head(&ln->wait);
 	mutex_init(&ln->xfer_lock);
 
-	err = pcim_enable_device(pdev);
+	/*
+	 * Only the decoding of the memory: the I/O ports of BAR2 cannot be
+	 * reached on the HDX (see ti_dm642_write_hdcr()), and the device tree
+	 * of the board may not even give the bus an I/O window.
+	 */
+	err = pci_enable_device_mem(pdev);
 	if (err) {
 		dev_err(dev, "can't enable the device\n");
 		return err;
 	}
+	err = devm_add_action_or_reset(dev, ti_dm642_disable_device, pdev);
+	if (err)
+		return err;
 
 	/*
 	 * The bus mastering: the processor has to be the master of the bus
@@ -1370,9 +1363,9 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	 * pcim_iomap_regions(), que está deprecado.
 	 */
 	ln->dspmem = pcim_iomap_region(pdev, 0, KBUILD_MODNAME);
-	if (!ln->dspmem) {
+	if (IS_ERR(ln->dspmem)) {
 		dev_err(dev, "can't map the memory of the processor\n");
-		return -ENOMEM;
+		return PTR_ERR(ln->dspmem);
 	}
 
 	/*
@@ -1396,17 +1389,6 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	}
 
 	/*
-	 * The third window is the space of the I/O ports, which pcim_iomap()
-	 * does not map (it only maps memory).  The port number of the BAR is
-	 * the address that the device has in the bus, and on the 32 bit
-	 * powerpc the ports of the PCI are offsets from isa_io_base.
-	 */
-	if (pci_resource_flags(pdev, 2) & IORESOURCE_IO) {
-		ln->io_base = pci_resource_start(pdev, 2);
-		ln->io_ok = ln->io_base != 0;
-	}
-
-	/*
 	 * The RAM that the processor sees at "phys + 0x40000000": the
 	 * register of the handshake and the buffer that the processor reads
 	 * [re/out/ipc.c:47-51, 171-175].
@@ -1424,38 +1406,43 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	ln->handshake = (u32 *)ln->mailbox;
 
 	/*
-	 * The interrupt of the PCI is shared by the eight devices of the
-	 * board (they all go to the vector 22 of the IPIC).  The core of the
-	 * PCI has already assigned pdev->irq with the interrupt-map of the
-	 * Device Tree.
-	 *
-	 * The handler has to be installed BEFORE the processor is released
-	 * from reset: the release is what makes it ask for the first
-	 * interruption, and the line is de nivel.
-	 */
-	if (pdev->irq <= 0) {
-		dev_err(dev, "no interrupt assigned\n");
-		return -ENXIO;
-	}
-
-	err = request_irq(pdev->irq, ti_dm642_irq, IRQF_SHARED, KBUILD_MODNAME,
-			  ln);
-	if (err) {
-		dev_err(dev, "can't request the IRQ %d\n", pdev->irq);
-		return err;
-	}
-
-	/*
 	 * The configuration of the processor, the same one that the avc of
-	 * the factory programs.
+	 * the factory programs: a warm reset first, so a processor that is
+	 * left running by an earlier load stops asking for the host before
+	 * the handler is there.
 	 */
 	ti_dm642_cfg(ln);
 	ln->configured = true;
 
 	/*
+	 * The interrupt of the processor, if the device tree of the board
+	 * routes it (the core of the PCI has assigned pdev->irq with the
+	 * interrupt-map); if it does not, the work looks at the HSR.  Either
+	 * of them is there BEFORE the processor is released from reset: the
+	 * release is what makes it ask for the host, and the line is a
+	 * level.
+	 */
+	INIT_DELAYED_WORK(&ln->poll_work, ti_dm642_poll_hsr);
+	if (pdev->irq > 0) {
+		err = devm_request_irq(dev, pdev->irq, ti_dm642_irq,
+				       IRQF_SHARED, KBUILD_MODNAME, ln);
+		if (err) {
+			dev_err(dev, "can't request the IRQ %d\n", pdev->irq);
+			return err;
+		}
+		ln->has_irq = true;
+	} else {
+		err = devm_add_action(dev, ti_dm642_stop_poll, ln);
+		if (err)
+			return err;
+		schedule_delayed_work(&ln->poll_work,
+				      msecs_to_jiffies(max(poll_ms, 1U)));
+	}
+
+	/*
 	 * The processor stays in reset: there is no program in its memory
 	 * yet, and releasing it now would start it on garbage (and it may
-	 * raise the IRQ 22, shared by the eight devices of the board).  The
+	 * ask for the host with its INTA).  The
 	 * factory releases it (HDCR = DSPINT) only after the vload has loaded
 	 * the program; here that is TI_DM642_LINK_IOC_RUN, or the ioctl of
 	 * the release of the layer of compatibility.
@@ -1470,7 +1457,6 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	ln->index = ti_dm642_link_instances_count;
 	if (ln->index >= TI_DM642_LINK_MAX_INSTANCES) {
 		dev_err(dev, "there are too many processors\n");
-		free_irq(pdev->irq, ln);
 		return -ENODEV;
 	}
 	ti_dm642_link_instances[ln->index] = ln;
@@ -1481,7 +1467,6 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	err = cdev_add(&ln->cdev, ln->devt, 1);
 	if (err) {
 		dev_err(dev, "can't add the character device\n");
-		free_irq(pdev->irq, ln);
 		ti_dm642_link_instances[ln->index] = NULL;
 		return err;
 	}
@@ -1498,7 +1483,6 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 		err = PTR_ERR(ln->node);
 		dev_err(dev, "can't create the node of the device\n");
 		cdev_del(&ln->cdev);
-		free_irq(pdev->irq, ln);
 		ti_dm642_link_instances[ln->index] = NULL;
 		return err;
 	}
@@ -1514,11 +1498,20 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 
 	ti_dm642_link_instances_count++;
 
-	dev_info(dev,
-		 "the PCI link of the processor %d is ready (BAR0 0x%llx, BAR1 0x%llx, IRQ %d)\n",
-		 ln->index,
-		 (unsigned long long)pci_resource_start(pdev, 0),
-		 (unsigned long long)pci_resource_start(pdev, 1), pdev->irq);
+	if (ln->has_irq)
+		dev_info(dev,
+			 "the PCI link of the processor %d is ready (BAR0 0x%llx, BAR1 0x%llx, IRQ %d)\n",
+			 ln->index,
+			 (unsigned long long)pci_resource_start(pdev, 0),
+			 (unsigned long long)pci_resource_start(pdev, 1),
+			 pdev->irq);
+	else
+		dev_info(dev,
+			 "the PCI link of the processor %d is ready (BAR0 0x%llx, BAR1 0x%llx, no IRQ: HSR polled every %u ms)\n",
+			 ln->index,
+			 (unsigned long long)pci_resource_start(pdev, 0),
+			 (unsigned long long)pci_resource_start(pdev, 1),
+			 max(poll_ms, 1U));
 
 	return 0;
 }
