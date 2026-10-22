@@ -2471,6 +2471,43 @@ static void ofdrm_gipper_set_de(struct ofdrm_output *out, u8 de)
 	i2c_transfer(a, &wr, 1);
 }
 
+static int ofdrm_gipper_read(struct ofdrm_output *out, u8 reg, u8 *val)
+{
+	struct i2c_msg rd[2] = {
+		{ .addr = out->gipper_addr, .flags = 0,        .len = 1, .buf = &reg },
+		{ .addr = out->gipper_addr, .flags = I2C_M_RD, .len = 1, .buf = val },
+	};
+
+	return i2c_transfer(out->gipper, rd, 2) == 2 ? 0 : -EIO;
+}
+
+/*
+ * Antes de habilitar una entrada del Gipper, la secuencia de doSetInput()
+ * del avc: si el GSTAT no dice "ya inicializado" (bit 7), el bit 7 del
+ * GCTRL se baja y se vuelve a subir [re/out/avc-video/XBAR_extra.c:275-298].
+ * Sin esto los puertos DSPn del Gipper no dan el reloj a los DM642: el
+ * reset del video port de display (VPCTL.VPRST) no termina nunca y
+ * vidout_customize() del v0.image falla (medido en el HDX real,
+ * 2026-10-22: GSTAT = 0x1f, VP1 VPCTL = 0x8000; tras la secuencia
+ * GSTAT = 0x9f, VPCTL = 0x82 y las barras del DM642 en el DVI 2).  La
+ * entrada HDAM funciona sin ella, por eso no se notaba.
+ */
+static void ofdrm_gipper_init_inputs(struct ofdrm_output *out)
+{
+	u8 w[2], stat = 0, ctrl = 0;
+	struct i2c_msg wr = { .addr = out->gipper_addr, .flags = 0, .len = 2, .buf = w };
+
+	if (!out->gipper || ofdrm_gipper_read(out, GIPPER_REG_DLL_STAT, &stat) ||
+	    (stat & 0x80) || ofdrm_gipper_read(out, GIPPER_REG_DLL_CTRL, &ctrl))
+		return;
+	w[0] = GIPPER_REG_DLL_CTRL;
+	w[1] = ctrl & 0x7f;
+	i2c_transfer(out->gipper, &wr, 1);
+	w[1] = ctrl | 0x80;
+	i2c_transfer(out->gipper, &wr, 1);
+	drm_info(&out->odev->dev, "Gipper: entradas inicializadas (GSTAT 0x%02x)\n", stat);
+}
+
 /*
  * OUT-SELECT: byte compuesto  enable<<7 | de<<5 | fuente.
  * La fuente es el DSP que entra al Gipper: MAIN = DSP0 (OSD0 + 9450 #0),
@@ -2488,6 +2525,7 @@ static void ofdrm_gipper_set_route(struct ofdrm_output *out,
 	in = src->index;			/* MAIN = 0 (DSP0), SEC = 1 (DSP1) */
 
 	/* IN-SELECT: habilitar la entrada del DSP de esta fuente */
+	ofdrm_gipper_init_inputs(out);
 	ofdrm_i2c_write_byte(a, out->gipper_addr, GIPPER_REG_IN_SELECT + in, 0x80);
 	/* OUT-SELECT: enable + DE + fuente */
 	sel = (u8)(((de & 0x07) << 5) | 0x80 | (in & 0x1f));
@@ -3421,6 +3459,7 @@ static void ofdrm_video_apply(struct ofdrm_output *out)
 	      (vin == OFDRM_VIN_HDAM ? GIPPER_SRC_HDAM : vin);
 	if (out->sel_cur != sel) {
 		mutex_lock(&odev->xbar_lock);
+		ofdrm_gipper_init_inputs(out);
 		ofdrm_i2c_write_byte(out->gipper, out->gipper_addr,
 				     GIPPER_REG_IN_SELECT + in, 0x80);
 		ofdrm_i2c_write_byte(out->gipper, out->gipper_addr,
