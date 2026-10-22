@@ -1,0 +1,1332 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Remote processor driver for the Philips/NXP TriMedia TM1700 (PCI
+ * 1131:5406), the audio DSP of the Polycom HDX video systems.
+ *
+ * The TriMedia owns all the audio of the HDX: it runs Polycom's firmware
+ * (a0.image, a raw image of the VLIW code), which mixes the microphones,
+ * cancels the echo, runs the audio codecs and drives the analog outputs.
+ * The host has no audio hardware of its own; it talks to that firmware with
+ * Polycom's IPC, the same one the DaVinci HD processors use:
+ *
+ *  - the host stops the DSP (control register 0x40), tells it where its
+ *    SDRAM is, copies the image verbatim to the start of the SDRAM (BAR0),
+ *    clears the rest, writes a "ppc_info" block at SDRAM + 0x3FF0000 and
+ *    starts it (0x80);
+ *  - the DSP answers on a printf ring in host RAM (handshake 0x01020201),
+ *    the host sets startup_flag = 2 and the DSP publishes its receive rings
+ *    in the host's mproc_info block;
+ *  - control messages (<= 0x200 bytes) and data messages (<= 0x1400 bytes,
+ *    "mode 1": the data travel inside the ring slot) go into the ring of the
+ *    receiver, each followed by the doorbell (BAR1 + 0x100820 <- 2);
+ *  - the messages are Polycom's "Proxy" RPC, in ASCII.
+ *
+ * This driver boots the DSP (remoteproc), runs the transport and the RPC
+ * core, answers the configuration queries of the firmware ("config <name>
+ * <instance>" through the "remmsg" module, which is how the slave
+ * processors read the host's configuration) and exposes the DSP to its
+ * function drivers through an auxiliary device ("tm1700_rproc.audio").
+ * The DSP -> host doorbell (the message unit, IRQ 69) is not wired up: the
+ * rings are polled.
+ *
+ * See docs/hdx-fisico/diseno-drivers/23 and 32 of the HDX project.
+ */
+
+#include <linux/auxiliary_bus.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/io.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+#include <linux/remoteproc.h>
+#include <linux/remoteproc/tm1700.h>
+#include <linux/seq_file.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
+
+static int hwtype = 21;		/* kChurchill (HDX 7000) */
+module_param(hwtype, int, 0444);
+MODULE_PARM_DESC(hwtype, "hardware type written in ppc_info (21 = HDX 7000)");
+
+static bool auto_boot = true;
+module_param(auto_boot, bool, 0444);
+MODULE_PARM_DESC(auto_boot, "boot the TriMedia as soon as its firmware is available");
+
+static unsigned int poll_ms = 4;
+module_param(poll_ms, uint, 0644);
+MODULE_PARM_DESC(poll_ms, "period of the polling of the IPC rings, in ms");
+
+static unsigned int rpc_timeout_ms = 2000;
+module_param(rpc_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(rpc_timeout_ms, "how long to wait for the answer of an RPC");
+
+static bool dsp_printk;
+module_param(dsp_printk, bool, 0644);
+MODULE_PARM_DESC(dsp_printk, "copy the printf of the DSP to the kernel log");
+
+#define TM_FW			"polycom/a0.image"
+#define TM_FW_CONFIG		"polycom/tm1700-config.txt"
+
+/* BAR1: the MMIO window [re/out/avc-dsp/dsp_ipc.c:85, 304, 1232-1257] */
+#define TM_MMIO_REGS		0x100000
+#define TM_CTRL			0x30		/* 0x40 stop, 0x80 run */
+#define TM_DRAM_BASE		0x34
+#define TM_DRAM_LIMIT		0x38
+#define TM_DRAM_GUARD		0x3c
+#define TM_DRAM_BASE2		0x48
+#define TM_DOORBELL		0x820		/* host -> DSP [re/ipc.dis 0x1130] */
+#define TM_CTRL_STOP		0x40
+#define TM_CTRL_RUN		0x80
+#define TM_RING_DOORBELL	2
+
+#define TM_SDRAM_SIZE		SZ_64M
+#define TM_PPC_INFO		0x3FF0000	/* [dsp_ipc.c:178-186, 216] */
+#define TM_PPC_INFO_LEN		0x2000
+#define TM_TRACE		0x3FF1010	/* TMTraceDump */
+#define TM_TRACE_LEN		0x400
+#define TM_PROC			1		/* the TriMedia is proc 1 */
+
+#define PRINTF_BYTES		0x8000
+#define PRINTF_WORDS		((0x7fbc - 0x14) / 4)
+#define HS_READY		0x01020201
+#define HOST_MMIO_BASE		0x30000000
+
+#define MPROC_BYTES		0x1310
+#define SEM_BYTES		0x65E0
+#define MPROC_CTL(p, q)		(0x50 + (p) * 0xF0 + (q) * 4)
+#define MPROC_DATA(p, q)	(0xA0 + (p) * 0xF0 + (q) * 4)
+
+#define RB_HDR			0x180
+#define RB_ENTRIES		64
+#define RB_CTL_SIZE		0x200
+#define RB_DATA_SIZE		0x1400
+#define RB_BYTES(sz)		(RB_HDR + RB_ENTRIES * (sz))
+
+#define LOG_LINES		256
+#define LOG_LEN			120
+
+struct tm_pending {
+	struct list_head node;
+	u32 tag;
+	struct completion done;
+	char res[TM1700_CTL_MAX];
+	bool answered;
+};
+
+struct tm_cookie {
+	struct list_head node;
+	u32 cookie;
+	tm1700_input_fn input;
+	tm1700_event_fn event;
+	void *priv;
+};
+
+struct tm_cfg {
+	struct list_head node;
+	int inst;
+	char name[32];
+	char value[64];
+};
+
+struct tm_log {
+	u64 ns;
+	char dir;
+	char text[LOG_LEN];
+};
+
+struct tm1700 {
+	struct pci_dev *pdev;
+	struct rproc *rproc;
+	void __iomem *regs;		/* BAR1 + 0x100000 */
+	void __iomem *ppc_info;		/* BAR0 + 0x3FF0000 */
+	dma_addr_t sdram_bus;		/* BAR0 as the TriMedia sees it */
+
+	__le32 *pbuf;
+	dma_addr_t pbuf_dma;
+	u32 prd;
+	char pline[512];
+	void *mproc, *sem;
+	dma_addr_t mproc_dma, sem_dma;
+	u8 *hctl, *hdata;		/* the host's receive rings */
+	dma_addr_t hctl_dma, hdata_dma;
+	unsigned int hctl_rd, hdata_rd;
+
+	void __iomem *tctl, *tdata;	/* the DSP's receive rings (BAR0) */
+	unsigned int tctl_wr, tdata_wr;
+	struct mutex tx_lock;
+
+	bool running;
+	struct workqueue_struct *wq;
+	struct delayed_work poll;
+	struct work_struct bringup;
+	wait_queue_head_t rings_wait;
+
+	spinlock_t lock;		/* pending, cookies, tags, log */
+	struct list_head pending;
+	struct list_head cookies;
+	u32 next_tag, next_cookie;
+
+	struct mutex cfg_lock;
+	struct list_head cfg;
+	u32 remmsg_handle, remmsg_cookie;
+
+	struct auxiliary_device *adev;
+	struct dentry *dbg;
+	struct tm_log log[LOG_LINES];
+	unsigned int log_head;
+	u64 msgs_tx, msgs_rx, data_tx, data_rx;
+};
+
+/* -------------------------------------------------------------------- */
+/* the log of the IPC (debugfs "ipc"): what goes through the rings       */
+
+static void tm_log(struct tm1700 *tm, char dir, const char *msg, size_t len)
+{
+	struct tm_log *l;
+	unsigned long flags;
+	size_t i;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	l = &tm->log[tm->log_head++ % LOG_LINES];
+	l->ns = ktime_get_ns();
+	l->dir = dir;
+	len = min(len, sizeof(l->text) - 1);
+	for (i = 0; i < len && msg[i]; i++)
+		l->text[i] = (msg[i] >= 0x20 && msg[i] < 0x7f) ? msg[i] : '.';
+	l->text[i] = '\0';
+	spin_unlock_irqrestore(&tm->lock, flags);
+}
+
+/* -------------------------------------------------------------------- */
+/* boot                                                                  */
+
+static void tm_set_ctrl(struct tm1700 *tm, u32 val)
+{
+	/* the factory stores it unswapped: the DSP reads 0x40000000/0x80000000 */
+	iowrite32be(val, tm->regs + TM_CTRL);
+}
+
+static int tm_copy_to_sdram(struct tm1700 *tm, u32 off, const void *src, size_t len)
+{
+	while (len) {
+		size_t win = min_t(size_t, len, SZ_1M - (off & (SZ_1M - 1)));
+		void __iomem *p = pci_iomap_range(tm->pdev, 0, off, win);
+
+		if (!p)
+			return -ENOMEM;
+		if (src) {
+			memcpy_toio(p, src, win);
+			src += win;
+		} else {
+			memset_io(p, 0, win);
+		}
+		pci_iounmap(tm->pdev, p);
+		off += win;
+		len -= win;
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * The defaults the host answers when the DSP asks for its configuration:
+ * "name instance value" lines, made from the factory's choice files
+ * (tools/tm1700-config).  Without it every item reads as not set.
+ */
+static void tm_config_load(struct tm1700 *tm)
+{
+	const struct firmware *fw;
+	const char *p, *end;
+	int n = 0;
+
+	if (firmware_request_nowarn(&fw, TM_FW_CONFIG, &tm->pdev->dev)) {
+		dev_warn(&tm->pdev->dev, "no %s: the DSP will read its configuration as not set\n",
+			 TM_FW_CONFIG);
+		return;
+	}
+	mutex_lock(&tm->cfg_lock);
+	for (p = fw->data, end = p + fw->size; p < end; ) {
+		const char *eol = memchr(p, '\n', end - p);
+		char line[128];
+		struct tm_cfg *c;
+		size_t len;
+		int pos;
+
+		if (!eol)
+			eol = end;
+		len = min_t(size_t, eol - p, sizeof(line) - 1);
+		memcpy(line, p, len);
+		line[len] = '\0';
+		p = eol + 1;
+		if (line[0] == '#' || !line[0])
+			continue;
+		c = kzalloc(sizeof(*c), GFP_KERNEL);
+		if (!c)
+			break;
+		pos = 0;
+		if (sscanf(line, "%31s %d %n", c->name, &c->inst, &pos) != 2 ||
+		    !pos || !line[pos]) {
+			kfree(c);
+			continue;
+		}
+		/* the value is the rest of the line: it may have blanks */
+		strscpy(c->value, strim(line + pos), sizeof(c->value));
+		list_add_tail(&c->node, &tm->cfg);
+		n++;
+	}
+	mutex_unlock(&tm->cfg_lock);
+	release_firmware(fw);
+	dev_info(&tm->pdev->dev, "%d configuration items for the DSP\n", n);
+}
+
+static struct tm_cfg *tm_cfg_find(struct tm1700 *tm, const char *name, int inst)
+{
+	struct tm_cfg *c;
+
+	list_for_each_entry(c, &tm->cfg, node)
+		if (c->inst == inst && !strcmp(c->name, name))
+			return c;
+	return NULL;
+}
+
+static int tm1700_load(struct rproc *rproc, const struct firmware *fw)
+{
+	struct tm1700 *tm = rproc->priv;
+	struct pci_dev *pdev = tm->pdev;
+	int ret;
+
+	if (fw->size > TM_PPC_INFO)
+		return -EINVAL;
+
+	/* avload: stop the DSP, tell it where its SDRAM is, copy, clear */
+	tm_set_ctrl(tm, TM_CTRL_STOP);
+	iowrite32(tm->sdram_bus, tm->regs + TM_DRAM_BASE);
+	iowrite32(tm->sdram_bus + TM_SDRAM_SIZE, tm->regs + TM_DRAM_LIMIT);
+	iowrite32(tm->sdram_bus + TM_SDRAM_SIZE - SZ_64K, tm->regs + TM_DRAM_GUARD);
+	iowrite32(tm->sdram_bus, tm->regs + TM_DRAM_BASE2);
+
+	ret = tm_copy_to_sdram(tm, 0, fw->data, fw->size);
+	if (!ret)
+		ret = tm_copy_to_sdram(tm, fw->size, NULL, TM_SDRAM_SIZE - fw->size);
+	if (ret)
+		return ret;
+
+	if (list_empty(&tm->cfg))
+		tm_config_load(tm);
+
+	/* printf ring, mproc_info, Semaphore_struct and the host's rings */
+	memset(tm->pbuf, 0, PRINTF_BYTES);
+	tm->prd = 0;
+	memset(tm->mproc, 0, MPROC_BYTES);
+	memset(tm->sem, 0, SEM_BYTES);
+	memset(tm->hctl, 0, RB_BYTES(RB_CTL_SIZE));
+	memset(tm->hdata, 0, RB_BYTES(RB_DATA_SIZE));
+	*(__le32 *)(tm->hctl + 0x100) = cpu_to_le32(RB_ENTRIES);
+	*(__le32 *)(tm->hctl + 0x104) = cpu_to_le32(RB_CTL_SIZE);
+	*(__le32 *)(tm->hctl + 0x10c) = cpu_to_le32(RB_ENTRIES - 1);
+	*(__le32 *)(tm->hdata + 0x100) = cpu_to_le32(RB_ENTRIES);
+	*(__le32 *)(tm->hdata + 0x104) = cpu_to_le32(RB_DATA_SIZE);
+	*(__le32 *)(tm->hdata + 0x10c) = cpu_to_le32(RB_ENTRIES - 1);
+	tm->hctl_rd = tm->hdata_rd = 0;
+	tm->tctl_wr = tm->tdata_wr = 0;
+	*(__le32 *)(tm->mproc + MPROC_CTL(0, TM_PROC)) = cpu_to_le32((u32)tm->hctl_dma);
+	*(__le32 *)(tm->mproc + MPROC_DATA(0, TM_PROC)) = cpu_to_le32((u32)tm->hdata_dma);
+
+	/* ppc_info [re/out/avc-dsp/dsp_ipc.c:211-292, dsp_ipc2.c:34-79] */
+	memset_io(tm->ppc_info, 0, TM_PPC_INFO_LEN);
+	iowrite32(1, tm->ppc_info + 0x00);			/* IPCVersion */
+	iowrite32(hwtype, tm->ppc_info + 0x04);
+	iowrite32(TM_PROC, tm->ppc_info + 0x10);		/* ProcessorNum */
+	iowrite32(2, tm->ppc_info + 0x18);			/* host + the DSP */
+	iowrite32(1, tm->ppc_info + 0x1c);			/* TriMedia count */
+	iowrite32((u32)tm->pbuf_dma, tm->ppc_info + 0x28);
+	iowrite32(PRINTF_WORDS, tm->ppc_info + 0x2c);
+	iowrite32(1, tm->ppc_info + 0x30);			/* startup_flag */
+	iowrite32((u32)tm->mproc_dma, tm->ppc_info + 0x34);
+	iowrite32((u32)tm->sem_dma, tm->ppc_info + 0x38);
+	/* only for the TriMedia, stored unswapped like the factory does */
+	iowrite32be(0x2000, tm->ppc_info + 0x3c);
+	iowrite32be(0xc0, tm->ppc_info + 0x40);
+	iowrite32(0, tm->ppc_info + 0x44);			/* proc 0: host */
+	iowrite32(1, tm->ppc_info + 0x48);			/* proc 1: TriMedia */
+	iowrite32((u32)tm->sdram_bus, tm->ppc_info + 0x98);
+	iowrite32(HOST_MMIO_BASE, tm->ppc_info + 0xe4);
+	iowrite32((u32)pci_bus_address(pdev, 1), tm->ppc_info + 0xe8);
+	wmb();	/* the data before the length / the doorbell */
+	return 0;
+}
+
+static void tm_drain_printf(struct tm1700 *tm)
+{
+	u32 wr = le32_to_cpu(READ_ONCE(tm->pbuf[2]));
+	int guard = 64;
+
+	while (tm->prd != wr && guard--) {
+		u32 n;
+		size_t len;
+
+		if (tm->prd + 4 >= PRINTF_BYTES / 4)
+			break;
+		n = le32_to_cpu(READ_ONCE(tm->pbuf[tm->prd + 4]));
+		if (n == 0) {
+			tm->prd = 0;
+			tm->pbuf[0] = 0;
+			if (wr == 0)
+				break;
+			continue;
+		}
+		if (n > 128 || tm->prd + 4 + n > PRINTF_BYTES / 4) {
+			tm->prd = wr;
+			break;
+		}
+		len = strnlen((const char *)&tm->pbuf[tm->prd + 5], (n - 1) * 4);
+		len = min(len, sizeof(tm->pline) - 1);
+		memcpy(tm->pline, &tm->pbuf[tm->prd + 5], len);
+		while (len && (tm->pline[len - 1] == '\n' || tm->pline[len - 1] == '\r'))
+			len--;
+		tm->pline[len] = '\0';
+		if (dsp_printk)
+			dev_info(&tm->pdev->dev, "dsp: %s\n", tm->pline);
+		else
+			dev_dbg(&tm->pdev->dev, "dsp: %s\n", tm->pline);
+		tm_log(tm, 'P', tm->pline, len);
+		tm->prd += n;
+		tm->pbuf[0] = cpu_to_le32(tm->prd);
+	}
+}
+
+static int tm1700_start(struct rproc *rproc)
+{
+	struct tm1700 *tm = rproc->priv;
+	int i;
+
+	tm_set_ctrl(tm, TM_CTRL_RUN);
+	/* start_printf: up to 30 s for the handshake [dsp_ipc2.c:83-137] */
+	for (i = 0; i < 300; i++) {
+		tm_drain_printf(tm);
+		if (le32_to_cpu(READ_ONCE(tm->pbuf[1])) == HS_READY)
+			break;
+		msleep(100);
+	}
+	if (i == 300) {
+		dev_err(&tm->pdev->dev, "no handshake from the TriMedia in 30 s\n");
+		tm_set_ctrl(tm, TM_CTRL_STOP);
+		return -ETIMEDOUT;
+	}
+	iowrite32(2, tm->ppc_info + 0x30);		/* host ready */
+	tm->pbuf[1] = 0;
+	tm->running = true;
+	dev_info(&tm->pdev->dev, "TriMedia running (handshake after %d.%d s)\n", i / 10, i % 10);
+	queue_delayed_work(tm->wq, &tm->poll, 0);
+	schedule_work(&tm->bringup);
+	return 0;
+}
+
+static void tm_fail_pending(struct tm1700 *tm)
+{
+	struct tm_pending *p;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	list_for_each_entry(p, &tm->pending, node)
+		complete(&p->done);
+	spin_unlock_irqrestore(&tm->lock, flags);
+}
+
+static int tm1700_stop(struct rproc *rproc)
+{
+	struct tm1700 *tm = rproc->priv;
+
+	cancel_work_sync(&tm->bringup);
+	if (tm->adev) {
+		auxiliary_device_delete(tm->adev);
+		auxiliary_device_uninit(tm->adev);
+		tm->adev = NULL;
+	}
+	tm->running = false;
+	tm_fail_pending(tm);
+	cancel_delayed_work_sync(&tm->poll);
+	tm_set_ctrl(tm, TM_CTRL_STOP);
+	mutex_lock(&tm->tx_lock);
+	if (tm->tctl)
+		pci_iounmap(tm->pdev, tm->tctl);
+	if (tm->tdata)
+		pci_iounmap(tm->pdev, tm->tdata);
+	tm->tctl = tm->tdata = NULL;
+	mutex_unlock(&tm->tx_lock);
+	tm->remmsg_handle = 0;
+	return 0;
+}
+
+static const struct rproc_ops tm1700_rproc_ops = {
+	.load = tm1700_load,
+	.start = tm1700_start,
+	.stop = tm1700_stop,
+};
+
+/* -------------------------------------------------------------------- */
+/* transport                                                             */
+
+/* The DSP publishes PCI addresses of its own SDRAM [re/out/ipc.c:1796-1805] */
+static void __iomem *tm_map_ring(struct tm1700 *tm, u32 bus, size_t len)
+{
+	u32 off = bus - (u32)tm->sdram_bus;
+
+	if (bus < (u32)tm->sdram_bus || off > TM_SDRAM_SIZE - len)
+		return NULL;
+	return pci_iomap_range(tm->pdev, 0, off, len);
+}
+
+static void tm_find_rings(struct tm1700 *tm)
+{
+	u32 c, d;
+
+	if (tm->tctl)
+		return;
+	c = le32_to_cpu(READ_ONCE(*(__le32 *)(tm->mproc + MPROC_CTL(TM_PROC, 0))));
+	d = le32_to_cpu(READ_ONCE(*(__le32 *)(tm->mproc + MPROC_DATA(TM_PROC, 0))));
+	if (!c || !d)
+		return;
+	mutex_lock(&tm->tx_lock);
+	tm->tdata = tm_map_ring(tm, d, RB_BYTES(RB_DATA_SIZE));
+	tm->tctl = tm_map_ring(tm, c, RB_BYTES(RB_CTL_SIZE));
+	if (!tm->tctl || !tm->tdata) {
+		dev_err(&tm->pdev->dev, "bad rings from the DSP (control 0x%08x, data 0x%08x)\n",
+			c, d);
+		if (tm->tctl)
+			pci_iounmap(tm->pdev, tm->tctl);
+		if (tm->tdata)
+			pci_iounmap(tm->pdev, tm->tdata);
+		tm->tctl = tm->tdata = NULL;
+		/* do not look again: it would flood the log */
+		*(__le32 *)(tm->mproc + MPROC_CTL(TM_PROC, 0)) = 0;
+	} else {
+		dev_info(&tm->pdev->dev, "IPC rings up (control 0x%08x, data 0x%08x)\n", c, d);
+	}
+	mutex_unlock(&tm->tx_lock);
+	wake_up_all(&tm->rings_wait);
+}
+
+static void tm_doorbell(struct tm1700 *tm)
+{
+	wmb();	/* the data before the length / the doorbell */
+	iowrite32(TM_RING_DOORBELL, tm->regs + TM_DOORBELL);
+}
+
+/*
+ * Write one message in a ring of the DSP: the data first, the length last
+ * [re/out/ipc.c:1749-1889].  The factory does not look whether the slot is
+ * free; here a slot the DSP has not read yet is waited for (a bit).
+ */
+static int tm_ring_write(struct tm1700 *tm, void __iomem *ring, unsigned int *wr,
+			 size_t entsize, const void *const *parts,
+			 const size_t *lens, int nparts)
+{
+	void __iomem *slot;
+	size_t off = 4;
+	int i, tries;
+
+	lockdep_assert_held(&tm->tx_lock);
+	slot = ring + RB_HDR + *wr * entsize;
+	for (tries = 0; ioread32(slot); tries++) {
+		if (tries == 20 || !tm->running)
+			return -EBUSY;
+		usleep_range(500, 1000);
+	}
+	for (i = 0; i < nparts; i++) {
+		memcpy_toio(slot + off, parts[i], lens[i]);
+		off += lens[i];
+	}
+	wmb();	/* the data before the length / the doorbell */
+	iowrite32(off - 4, slot);
+	*wr = (*wr + 1) % RB_ENTRIES;
+	tm_doorbell(tm);
+	return 0;
+}
+
+static int tm_send_ctl(struct tm1700 *tm, const char *msg)
+{
+	size_t len = strlen(msg) + 1;
+	const void *parts[1] = { msg };
+	int ret;
+
+	if (len > TM1700_CTL_MAX)
+		return -EMSGSIZE;
+	mutex_lock(&tm->tx_lock);
+	ret = tm->tctl ? tm_ring_write(tm, tm->tctl, &tm->tctl_wr, RB_CTL_SIZE,
+				       parts, &len, 1) : -ENOTCONN;
+	mutex_unlock(&tm->tx_lock);
+	if (!ret) {
+		tm->msgs_tx++;
+		tm_log(tm, '>', msg, len);
+	}
+	return ret;
+}
+
+/* -------------------------------------------------------------------- */
+/* the RPC                                                               */
+
+static u32 tm_tag(struct tm1700 *tm)
+{
+	unsigned long flags;
+	u32 tag;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	tm->next_tag += 0xc0;		/* the factory uses the address of an IORB */
+	if (!tm->next_tag)
+		tm->next_tag = 0xc0;
+	tag = tm->next_tag;
+	spin_unlock_irqrestore(&tm->lock, flags);
+	return tag;
+}
+
+/*
+ * ProxyCall: send "<tag> <prio> CALL <func> <handle> <args>" and, if @wait,
+ * wait for the RETN with the same tag.  The answer is what the server
+ * wrote over the arguments; ProxyCall returns strtoul(answer, 0, 0)
+ * [re/out/avc-dhd/framework.c:900-931]: an eErrorT, or a pointer
+ * (ProxyAllocMod answers "0x%x").  @val gets that number and @res the text
+ * that follows it.  Returns 0 or a negative errno of the transport.
+ */
+static int tm_vcall(struct tm1700 *tm, int prio, u32 handle, const char *func,
+		    u32 *val, char *res, size_t res_len, bool wait,
+		    const char *fmt, va_list ap)
+{
+	struct tm_pending *p = NULL;
+	unsigned long flags;
+	char *msg, *end;
+	u32 tag = tm_tag(tm);
+	int n, ret;
+	long left;
+
+	msg = kmalloc(TM1700_CTL_MAX, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	n = scnprintf(msg, TM1700_CTL_MAX, "%8.8x %1.1d CALL %s %x ", tag, prio, func, handle);
+	n += vscnprintf(msg + n, TM1700_CTL_MAX - n, fmt, ap);
+	if (n >= TM1700_CTL_MAX - 1) {
+		ret = -EMSGSIZE;
+		goto out;
+	}
+
+	if (wait) {
+		p = kzalloc(sizeof(*p), GFP_KERNEL);
+		if (!p) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		init_completion(&p->done);
+		p->tag = tag;
+		spin_lock_irqsave(&tm->lock, flags);
+		list_add_tail(&p->node, &tm->pending);
+		spin_unlock_irqrestore(&tm->lock, flags);
+	}
+
+	ret = tm_send_ctl(tm, msg);
+	if (ret || !wait)
+		goto unlink;
+
+	left = wait_for_completion_timeout(&p->done, msecs_to_jiffies(rpc_timeout_ms));
+	if (!p->answered) {
+		dev_warn_ratelimited(&tm->pdev->dev, "%s %x: no answer from the DSP%s\n",
+				     func, handle, left ? " (stopped)" : "");
+		ret = -ETIMEDOUT;
+		goto unlink;
+	}
+	end = p->res;
+	/* strtoul(answer, &end, 0) of ProxyCall: the end is needed, no kstrto*() */
+	if (*end == '-')
+		*val = -(u32)simple_strtoul(end + 1, &end, 0);
+	else
+		*val = simple_strtoul(end, &end, 0);
+	if (end == p->res)
+		*val = (u32)TM1700_EBADPARAM;
+	if (res && res_len)
+		strscpy(res, skip_spaces(end), res_len);
+
+unlink:
+	if (p) {
+		spin_lock_irqsave(&tm->lock, flags);
+		list_del(&p->node);
+		spin_unlock_irqrestore(&tm->lock, flags);
+	}
+out:
+	kfree(p);
+	kfree(msg);
+	return ret;
+}
+
+/**
+ * tm1700_call - call a function of a module of the DSP and wait for RETN
+ * @tm: the DSP
+ * @prio: 0 = run by the task of the module, > 0 = by the data task
+ * @handle: the module (the handle the DSP gave in ProxyAllocMod)
+ * @func: the name of the function in the proxy table of the module
+ * @res: where to leave what follows the error code in the answer, or NULL
+ * @res_len: its size
+ * @fmt: the arguments, as text
+ *
+ * Returns the eErrorT of the DSP (0 = kNoError, < 0 an error of Polycom's
+ * framework) or a negative errno if the message could not be exchanged.
+ * Must not be called from the handlers of the DSP's messages.
+ */
+int tm1700_call(struct tm1700 *tm, int prio, u32 handle, const char *func,
+		char *res, size_t res_len, const char *fmt, ...)
+{
+	va_list ap;
+	u32 val = 0;
+	int ret;
+
+	va_start(ap, fmt);
+	ret = tm_vcall(tm, prio, handle, func, &val, res, res_len, true, fmt, ap);
+	va_end(ap);
+	return ret ? ret : (int)val;
+}
+EXPORT_SYMBOL_GPL(tm1700_call);
+
+/**
+ * tm1700_post - call a function of the DSP without waiting for the answer
+ *
+ * For the handlers of the messages of the DSP, which run in the context
+ * that receives the answers and so cannot wait for one.
+ */
+int tm1700_post(struct tm1700 *tm, int prio, u32 handle, const char *func,
+		const char *fmt, ...)
+{
+	va_list ap;
+	u32 val;
+	int ret;
+
+	va_start(ap, fmt);
+	ret = tm_vcall(tm, prio, handle, func, &val, NULL, 0, false, fmt, ap);
+	va_end(ap);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tm1700_post);
+
+static __printf(5, 6)
+int tm_call_val(struct tm1700 *tm, u32 handle, const char *func, u32 *val,
+		const char *fmt, ...)
+{
+	va_list ap;
+	int ret;
+
+	va_start(ap, fmt);
+	ret = tm_vcall(tm, 0, handle, func, val, NULL, 0, true, fmt, ap);
+	va_end(ap);
+	return ret;
+}
+
+static u32 tm_cookie_alloc(struct tm1700 *tm)
+{
+	unsigned long flags;
+	u32 c;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	tm->next_cookie += 0x400;	/* like the address of a ModT of avc */
+	c = tm->next_cookie;
+	spin_unlock_irqrestore(&tm->lock, flags);
+	return c;
+}
+
+/**
+ * tm1700_new_cookie - a handle of the host for the DSP to call back
+ *
+ * The DSP addresses the modules of the host by the handle the host gave
+ * (ProxyAllocMod, AddOutput): buffers sent to it ("Input") go to @fn.
+ */
+u32 tm1700_new_cookie(struct tm1700 *tm, tm1700_input_fn fn, void *priv)
+{
+	struct tm_cookie *c = kzalloc(sizeof(*c), GFP_KERNEL);
+	unsigned long flags;
+
+	if (!c)
+		return 0;
+	c->cookie = tm_cookie_alloc(tm);
+	c->input = fn;
+	c->priv = priv;
+	spin_lock_irqsave(&tm->lock, flags);
+	list_add_tail(&c->node, &tm->cookies);
+	spin_unlock_irqrestore(&tm->lock, flags);
+	return c->cookie;
+}
+EXPORT_SYMBOL_GPL(tm1700_new_cookie);
+
+void tm1700_del_cookie(struct tm1700 *tm, u32 cookie)
+{
+	struct tm_cookie *c, *found = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	list_for_each_entry(c, &tm->cookies, node) {
+		if (c->cookie == cookie) {
+			list_del(&c->node);
+			found = c;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&tm->lock, flags);
+	kfree(found);
+}
+EXPORT_SYMBOL_GPL(tm1700_del_cookie);
+
+void tm1700_set_event_handler(struct tm1700 *tm, u32 cookie,
+			      tm1700_event_fn fn, void *priv)
+{
+	struct tm_cookie *c;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	list_for_each_entry(c, &tm->cookies, node) {
+		if (c->cookie == cookie) {
+			c->event = fn;
+			c->priv = priv;
+		}
+	}
+	spin_unlock_irqrestore(&tm->lock, flags);
+}
+EXPORT_SYMBOL_GPL(tm1700_set_event_handler);
+
+/**
+ * tm1700_mod_create - ModClone() of a module on the DSP
+ *
+ * "ProxyAllocMod <cookie> <name> <inst>" and "Init <name> <inst> 0"
+ * [re/out/avc-dhd/framework.c:1312-1337, 1796-1870].  @cookie, if not 0,
+ * is a cookie of tm1700_new_cookie(); otherwise one is made.
+ */
+int tm1700_mod_create(struct tm1700 *tm, const char *name, int inst,
+		      u32 *handle, u32 *cookie)
+{
+	u32 h = 0;
+	int ret;
+
+	if (!*cookie)
+		*cookie = tm_cookie_alloc(tm);
+	/* ProxyAllocModServer answers "0x%x", the ModT of the DSP or 0 */
+	ret = tm_call_val(tm, 0, "ProxyAllocMod", &h, "%x %s %d", *cookie, name, inst);
+	if (ret)
+		return ret;
+	if (!h || h >= 0xffffffcf) {	/* the test of ProxyAllocMod() */
+		dev_err(&tm->pdev->dev, "the DSP cannot clone %s[%d] (%d)\n", name, inst, (int)h);
+		return -ENODEV;
+	}
+	*handle = h;
+	ret = tm1700_call(tm, 0, h, "Init", NULL, 0, "%s %d %x", name, inst, 0);
+	if (ret) {
+		dev_err(&tm->pdev->dev, "Init of %s[%d] failed: %d\n", name, inst, ret);
+		tm1700_call(tm, 0, h, "ProxyFreeMod", NULL, 0, "%s", "");
+		return ret < 0 ? ret : -EIO;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(tm1700_mod_create);
+
+/**
+ * tm1700_send_input - a buffer for a channel of the DSP ("Input", mode 1)
+ *
+ * ProxySendBuf: a 0x40 byte ASCII header "<tag> 1 CALL Input <handle>"
+ * padded with blanks, the descriptor (BufT/PacketDescT, big-endian: the
+ * DSP swaps it because it comes from the host) and the data from pData
+ * on, all inside one slot of the data ring of the DSP
+ * [re/out/avc-dhd/framework.c:935-1015, 3100-3160; re/out/ipc.c:1153].
+ */
+int tm1700_send_input(struct tm1700 *tm, u32 handle, const void *desc,
+		      size_t desc_len, const void *data, size_t len)
+{
+	char hdr[TM1700_INPUT_HDR];
+	const void *parts[3] = { hdr, desc, data };
+	size_t lens[3] = { sizeof(hdr), desc_len, len };
+	int n, ret;
+
+	if (sizeof(hdr) + desc_len + len > TM1700_DATA_MAX)
+		return -EMSGSIZE;
+	n = scnprintf(hdr, sizeof(hdr), "%8.8x 1 CALL Input %x", tm_tag(tm), handle);
+	memset(hdr + n, ' ', sizeof(hdr) - n);
+	hdr[sizeof(hdr) - 1] = '\0';
+
+	mutex_lock(&tm->tx_lock);
+	ret = tm->tdata ? tm_ring_write(tm, tm->tdata, &tm->tdata_wr, RB_DATA_SIZE,
+					parts, lens, 3) : -ENOTCONN;
+	mutex_unlock(&tm->tx_lock);
+	if (!ret)
+		tm->data_tx++;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tm1700_send_input);
+
+/* -------------------------------------------------------------------- */
+/* the configuration the DSP reads from the host                         */
+
+int tm1700_config_get(struct tm1700 *tm, const char *name, int inst,
+		      char *value, size_t len)
+{
+	struct tm_cfg *c;
+	int ret = -ENOENT;
+
+	mutex_lock(&tm->cfg_lock);
+	c = tm_cfg_find(tm, name, inst);
+	if (c) {
+		strscpy(value, c->value, len);
+		ret = 0;
+	}
+	mutex_unlock(&tm->cfg_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tm1700_config_get);
+
+/**
+ * tm1700_config_set - change a configuration item and tell the DSP
+ *
+ * What avc does when a setting changes: the "config <name> <inst> <value>"
+ * command runs on the slave processors through remmsg's SendCmd
+ * [re/out/avc-audio/config-cmd.c, MsgSendCmd/ConfigCmd], where it updates
+ * their copy and fires the callbacks registered on it.
+ */
+int tm1700_config_set(struct tm1700 *tm, const char *name, int inst,
+		      const char *value)
+{
+	struct tm_cfg *c;
+	int ret = 0;
+
+	if (strlen(name) >= sizeof(c->name) || strlen(value) >= sizeof(c->value) ||
+	    strpbrk(value, " \t\n"))
+		return -EINVAL;
+	mutex_lock(&tm->cfg_lock);
+	c = tm_cfg_find(tm, name, inst);
+	if (!c) {
+		c = kzalloc(sizeof(*c), GFP_KERNEL);
+		if (!c) {
+			mutex_unlock(&tm->cfg_lock);
+			return -ENOMEM;
+		}
+		strscpy(c->name, name, sizeof(c->name));
+		c->inst = inst;
+		list_add_tail(&c->node, &tm->cfg);
+	}
+	strscpy(c->value, value, sizeof(c->value));
+	mutex_unlock(&tm->cfg_lock);
+
+	if (tm->running && tm->remmsg_handle)
+		ret = tm1700_call(tm, 0, tm->remmsg_handle, "SendCmd", NULL, 0,
+				  "%x %x config %s %d %s ", 0, 0, name, inst, value);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(tm1700_config_set);
+
+/*
+ * SendCmd from the DSP: RemMsgSendCmdProxyServer + MsgSendCmd of avc.  The
+ * slave asks "config <name> <inst>" and waits (3 s) for SendRsp with
+ * "config <name> <inst> <value>" [re/out/avc-audio/remmsg-config.c:208-320,
+ * 347-400].
+ */
+static int tm_serve_sendcmd(struct tm1700 *tm, const char *args, char *res, size_t len)
+{
+	char cmd[16] = "", name[40] = "", rsp[160] = "";
+	u32 notify = 0, ud = 0;
+	int inst = 0, n = 0, err = TM1700_ENOTFOUND, nargs;
+	struct tm_cfg *c;
+
+	if (sscanf(args, "%x %x %n", &notify, &ud, &n) < 2)
+		return scnprintf(res, len, "%d", TM1700_EBADPARAM);
+	nargs = sscanf(args + n, "%15s %39s %d", cmd, name, &inst);
+	if (!strcmp(cmd, "config") && nargs >= 2) {
+		mutex_lock(&tm->cfg_lock);
+		c = tm_cfg_find(tm, name, nargs == 3 ? inst : 0);
+		if (c) {
+			scnprintf(rsp, sizeof(rsp), "config %s %d %s", name, c->inst, c->value);
+			err = TM1700_OK;
+		}
+		mutex_unlock(&tm->cfg_lock);
+		dev_dbg(&tm->pdev->dev, "the DSP reads config %s[%d]: %s\n", name, inst,
+			err ? "(not set)" : rsp);
+	}
+	/* the command itself is found: MsgSendCmd answers kNoError */
+	if (notify && tm->remmsg_handle)
+		tm1700_post(tm, 0, tm->remmsg_handle, "SendRsp", "%d %x %x %s ", err, notify, ud, rsp);
+	return scnprintf(res, len, "%d", !strcmp(cmd, "config") ? TM1700_OK : TM1700_ENOTFOUND);
+}
+
+/* -------------------------------------------------------------------- */
+/* what comes from the DSP                                               */
+
+static struct tm_cookie *tm_cookie_find(struct tm1700 *tm, u32 cookie)
+{
+	struct tm_cookie *c;
+
+	list_for_each_entry(c, &tm->cookies, node)
+		if (c->cookie == cookie)
+			return c;
+	return NULL;
+}
+
+static void tm_rx_ctl_msg(struct tm1700 *tm, char *msg)
+{
+	char kind[8], func[64], res[160];
+	u32 tag, handle;
+	int prio, pos = 0;
+	struct tm_pending *p;
+	struct tm_cookie *c;
+	unsigned long flags;
+	char *reply;
+
+	if (sscanf(msg, "%x %d %7s %63s %x%n", &tag, &prio, kind, func, &handle, &pos) != 5)
+		return;
+	if (msg[pos] == ' ')
+		pos++;
+
+	if (!strcmp(kind, "RETN")) {
+		spin_lock_irqsave(&tm->lock, flags);
+		list_for_each_entry(p, &tm->pending, node) {
+			if (p->tag == tag) {
+				strscpy(p->res, msg + pos, sizeof(p->res));
+				p->answered = true;
+				complete(&p->done);
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&tm->lock, flags);
+		return;
+	}
+	if (strcmp(kind, "CALL"))
+		return;
+
+	if (!strcmp(func, "CallCallbacks")) {
+		/* events: fire and forget [framework.c:795-805] */
+		int a[7] = { 0 };
+		tm1700_event_fn fn = NULL;
+		void *priv = NULL;
+
+		if (sscanf(msg + pos, "%d %d %d %d %d %d %d", &a[0], &a[1], &a[2], &a[3],
+			   &a[4], &a[5], &a[6]) < 2)
+			return;
+		spin_lock_irqsave(&tm->lock, flags);
+		c = tm_cookie_find(tm, handle);
+		if (c) {
+			fn = c->event;
+			priv = c->priv;
+		}
+		spin_unlock_irqrestore(&tm->lock, flags);
+		if (fn)
+			fn(priv, a[0], &a[1]);
+		return;
+	}
+	if (!strcmp(func, "ProxyReturnBuf"))
+		return;			/* mode 2 only; nothing to free in mode 1 */
+
+	if (!strcmp(func, "SendCmd") && handle == tm->remmsg_cookie)
+		tm_serve_sendcmd(tm, msg + pos, res, sizeof(res));
+	else if (!strcmp(func, "SendRsp") && handle == tm->remmsg_cookie)
+		scnprintf(res, sizeof(res), "%d", TM1700_OK);
+	else
+		scnprintf(res, sizeof(res), "%d", TM1700_ENOTFOUND);
+
+	/* ProxySendReply: RETN, the same tag, the result over the arguments */
+	reply = kasprintf(GFP_KERNEL, "%.*s%s", pos, msg, res);
+	if (!reply)
+		return;
+	if (strlen(reply) >= 15)
+		memcpy(reply + 11, "RETN", 4);
+	tm_send_ctl(tm, reply);
+	kfree(reply);
+}
+
+static void tm_rx_ctl(struct tm1700 *tm)
+{
+	char msg[RB_CTL_SIZE];
+	int guard = RB_ENTRIES;
+
+	while (guard--) {
+		u8 *slot = tm->hctl + RB_HDR + tm->hctl_rd * RB_CTL_SIZE;
+		u32 len = le32_to_cpu(READ_ONCE(*(__le32 *)slot));
+
+		if (!len)
+			break;
+		rmb();	/* the length before the data it guards */
+		len = min_t(u32, len, RB_CTL_SIZE - 4);
+		memcpy(msg, slot + 4, len);
+		msg[len] = '\0';
+		WRITE_ONCE(*(__le32 *)slot, 0);
+		tm->hctl_rd = (tm->hctl_rd + 1) % RB_ENTRIES;
+		*(__le32 *)(tm->hctl + 0x80) = cpu_to_le32(tm->hctl_rd);
+		tm->msgs_rx++;
+		tm_log(tm, '<', msg, len);
+		tm_rx_ctl_msg(tm, msg);
+	}
+}
+
+/*
+ * A buffer from a channel of the DSP to one of the host: the same layout
+ * as tm1700_send_input(), with the BufT in the order of the DSP (LE).
+ */
+static void tm_rx_data_msg(struct tm1700 *tm, u8 *m, u32 len)
+{
+	char func[16];
+	u32 tag, handle, pdata, ptr, blen;
+	u16 desc_len;
+	int prio;
+	struct tm_cookie *c;
+	tm1700_input_fn fn = NULL;
+	void *priv = NULL;
+	unsigned long flags;
+
+	if (len < TM1700_INPUT_HDR + 0x40)
+		return;
+	m[TM1700_INPUT_HDR - 1] = '\0';
+	tm_log(tm, '{', m, strlen(m));
+	if (sscanf(m, "%x %d CALL %15s %x", &tag, &prio, func, &handle) != 4 ||
+	    strcmp(func, "Input"))
+		return;
+	desc_len = get_unaligned_le16(m + TM1700_INPUT_HDR + 0x08);
+	pdata = get_unaligned_le32(m + TM1700_INPUT_HDR + 0x10);
+	ptr = get_unaligned_le32(m + TM1700_INPUT_HDR + 0x18);
+	blen = get_unaligned_le32(m + TM1700_INPUT_HDR + 0x1c);
+	if (desc_len < 0x40 || TM1700_INPUT_HDR + desc_len > len || ptr < pdata ||
+	    TM1700_INPUT_HDR + desc_len + (ptr - pdata) + blen > len)
+		return;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	c = tm_cookie_find(tm, handle);
+	if (c) {
+		fn = c->input;
+		priv = c->priv;
+	}
+	spin_unlock_irqrestore(&tm->lock, flags);
+	if (fn)
+		fn(priv, m + TM1700_INPUT_HDR, desc_len,
+		   m + TM1700_INPUT_HDR + desc_len + (ptr - pdata), blen);
+}
+
+static void tm_rx_data(struct tm1700 *tm)
+{
+	int guard = RB_ENTRIES;
+
+	while (guard--) {
+		u8 *slot = tm->hdata + RB_HDR + tm->hdata_rd * RB_DATA_SIZE;
+		u32 len = le32_to_cpu(READ_ONCE(*(__le32 *)slot));
+
+		if (!len)
+			break;
+		rmb();	/* the length before the data it guards */
+		len = min_t(u32, len, RB_DATA_SIZE - 4);
+		tm_rx_data_msg(tm, slot + 4, len);
+		WRITE_ONCE(*(__le32 *)slot, 0);
+		tm->hdata_rd = (tm->hdata_rd + 1) % RB_ENTRIES;
+		*(__le32 *)(tm->hdata + 0x80) = cpu_to_le32(tm->hdata_rd);
+		tm->data_rx++;
+	}
+}
+
+/* The DSP -> host doorbell (message unit) is not wired up: poll. */
+static void tm_poll(struct work_struct *w)
+{
+	struct tm1700 *tm = container_of(to_delayed_work(w), struct tm1700, poll);
+
+	if (!tm->running)
+		return;
+	tm_drain_printf(tm);
+	tm_find_rings(tm);
+	tm_rx_ctl(tm);
+	tm_rx_data(tm);
+	queue_delayed_work(tm->wq, &tm->poll, max(1UL, msecs_to_jiffies(poll_ms)));
+}
+
+/* -------------------------------------------------------------------- */
+/* bring-up: remmsg, then the function drivers                           */
+
+static void tm_adev_release(struct device *dev)
+{
+	kfree(to_auxiliary_dev(dev));
+}
+
+static void tm_bringup(struct work_struct *w)
+{
+	struct tm1700 *tm = container_of(w, struct tm1700, bringup);
+	struct auxiliary_device *adev;
+	u32 h;
+	int ret;
+
+	if (!wait_event_timeout(tm->rings_wait, tm->tctl || !tm->running, 10 * HZ) ||
+	    !tm->running) {
+		dev_err(&tm->pdev->dev, "the TriMedia did not publish its IPC rings\n");
+		return;
+	}
+	/* RemMsgInit: the host clones "remmsg" on every slave processor */
+	tm->remmsg_cookie = tm_cookie_alloc(tm);
+	ret = tm1700_mod_create(tm, "remmsg", TM_PROC, &h, &tm->remmsg_cookie);
+	if (ret) {
+		dev_err(&tm->pdev->dev, "cannot create remmsg on the DSP: %d\n", ret);
+		return;
+	}
+	tm->remmsg_handle = h;
+
+	adev = kzalloc(sizeof(*adev), GFP_KERNEL);
+	if (!adev)
+		return;
+	adev->name = "audio";
+	adev->id = pci_dev_id(tm->pdev);
+	adev->dev.parent = &tm->pdev->dev;
+	adev->dev.release = tm_adev_release;
+	if (auxiliary_device_init(adev)) {
+		kfree(adev);
+		return;
+	}
+	if (auxiliary_device_add(adev)) {
+		auxiliary_device_uninit(adev);
+		return;
+	}
+	tm->adev = adev;
+}
+
+struct tm1700 *tm1700_get(struct device *aux_dev)
+{
+	return dev_get_drvdata(aux_dev->parent);
+}
+EXPORT_SYMBOL_GPL(tm1700_get);
+
+/* -------------------------------------------------------------------- */
+/* debugfs: the IPC log (ring sniffer from the host side) and the trace  */
+
+static int tm_ipc_show(struct seq_file *s, void *unused)
+{
+	struct tm1700 *tm = s->private;
+	unsigned int i, head;
+
+	seq_printf(s, "# running=%d rings=%d ctl tx=%llu rx=%llu data tx=%llu rx=%llu\n",
+		   tm->running, !!tm->tctl, tm->msgs_tx, tm->msgs_rx, tm->data_tx, tm->data_rx);
+	head = READ_ONCE(tm->log_head);
+	for (i = head > LOG_LINES ? head - LOG_LINES : 0; i < head; i++) {
+		struct tm_log *l = &tm->log[i % LOG_LINES];
+		u64 sec = l->ns;
+		u32 ns = do_div(sec, NSEC_PER_SEC);
+
+		seq_printf(s, "%llu.%06u %c %s\n", sec, ns / NSEC_PER_USEC, l->dir, l->text);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tm_ipc);
+
+/* TMTraceDump of avc: the trace ring of the DSP [re/out/avc-audio/wavplayer.c:537] */
+static int tm_trace_show(struct seq_file *s, void *unused)
+{
+	struct tm1700 *tm = s->private;
+	u32 wr = ioread32(tm->ppc_info + 0x1410);
+	int i;
+
+	seq_printf(s, "# write pointer %u\n", wr);
+	for (i = 0; i < TM_TRACE_LEN / 4; i++)
+		seq_printf(s, "%08x%c", ioread32(tm->ppc_info + (TM_TRACE - TM_PPC_INFO) + i * 4),
+			   (i % 8 == 7) ? '\n' : ' ');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tm_trace);
+
+/* -------------------------------------------------------------------- */
+
+static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct device *dev = &pdev->dev;
+	struct rproc *rproc;
+	struct tm1700 *tm;
+	int ret;
+
+	if (pci_resource_len(pdev, 0) < TM_SDRAM_SIZE ||
+	    pci_resource_len(pdev, 1) < TM_MMIO_REGS + SZ_4K)
+		return -ENODEV;
+
+	ret = pcim_enable_device(pdev);
+	if (ret)
+		return ret;
+	pci_set_master(pdev);
+
+	rproc = devm_rproc_alloc(dev, "tm1700", &tm1700_rproc_ops, TM_FW, sizeof(*tm));
+	if (!rproc)
+		return -ENOMEM;
+	rproc->auto_boot = auto_boot;
+
+	tm = rproc->priv;
+	tm->pdev = pdev;
+	tm->rproc = rproc;
+	tm->sdram_bus = pci_bus_address(pdev, 0);
+	tm->next_cookie = 0x10b00000;
+	mutex_init(&tm->tx_lock);
+	mutex_init(&tm->cfg_lock);
+	spin_lock_init(&tm->lock);
+	INIT_LIST_HEAD(&tm->pending);
+	INIT_LIST_HEAD(&tm->cookies);
+	INIT_LIST_HEAD(&tm->cfg);
+	init_waitqueue_head(&tm->rings_wait);
+	INIT_DELAYED_WORK(&tm->poll, tm_poll);
+	INIT_WORK(&tm->bringup, tm_bringup);
+
+	tm->regs = pcim_iomap_range(pdev, 1, TM_MMIO_REGS, SZ_4K);
+	tm->ppc_info = pcim_iomap_range(pdev, 0, TM_PPC_INFO, TM_PPC_INFO_LEN);
+	if (IS_ERR(tm->regs) || IS_ERR(tm->ppc_info))
+		return -ENOMEM;
+
+	/* the TriMedia reaches host RAM 1:1 through the PCI */
+	tm->pbuf = dmam_alloc_coherent(dev, PRINTF_BYTES, &tm->pbuf_dma, GFP_KERNEL);
+	tm->mproc = dmam_alloc_coherent(dev, MPROC_BYTES, &tm->mproc_dma, GFP_KERNEL);
+	tm->sem = dmam_alloc_coherent(dev, SEM_BYTES, &tm->sem_dma, GFP_KERNEL);
+	tm->hctl = dmam_alloc_coherent(dev, RB_BYTES(RB_CTL_SIZE), &tm->hctl_dma, GFP_KERNEL);
+	tm->hdata = dmam_alloc_coherent(dev, RB_BYTES(RB_DATA_SIZE), &tm->hdata_dma, GFP_KERNEL);
+	if (!tm->pbuf || !tm->mproc || !tm->sem || !tm->hctl || !tm->hdata)
+		return -ENOMEM;
+
+	tm->wq = alloc_ordered_workqueue("tm1700", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	if (!tm->wq)
+		return -ENOMEM;
+
+	pci_set_drvdata(pdev, tm);
+	tm->dbg = debugfs_create_dir(dev_name(dev), NULL);
+	debugfs_create_file("ipc", 0400, tm->dbg, tm, &tm_ipc_fops);
+	debugfs_create_file("trace", 0400, tm->dbg, tm, &tm_trace_fops);
+
+	ret = devm_rproc_add(dev, rproc);
+	if (ret) {
+		debugfs_remove_recursive(tm->dbg);
+		destroy_workqueue(tm->wq);
+	}
+	return ret;
+}
+
+static void tm1700_remove(struct pci_dev *pdev)
+{
+	struct tm1700 *tm = pci_get_drvdata(pdev);
+	struct tm_cookie *c, *ct;
+	struct tm_cfg *f, *ft;
+
+	/* devm_rproc_add() undoes itself after this: stop the DSP now */
+	if (tm->rproc->state == RPROC_RUNNING)
+		rproc_shutdown(tm->rproc);
+	debugfs_remove_recursive(tm->dbg);
+	destroy_workqueue(tm->wq);
+	list_for_each_entry_safe(c, ct, &tm->cookies, node)
+		kfree(c);
+	list_for_each_entry_safe(f, ft, &tm->cfg, node)
+		kfree(f);
+}
+
+static const struct pci_device_id tm1700_ids[] = {
+	{ PCI_DEVICE(PCI_VENDOR_ID_PHILIPS, 0x5406) },	/* TriMedia TM1700 */
+	{ }
+};
+MODULE_DEVICE_TABLE(pci, tm1700_ids);
+
+static struct pci_driver tm1700_driver = {
+	.name = "tm1700_rproc",
+	.id_table = tm1700_ids,
+	.probe = tm1700_probe,
+	.remove = tm1700_remove,
+};
+module_pci_driver(tm1700_driver);
+
+MODULE_FIRMWARE(TM_FW);
+MODULE_FIRMWARE(TM_FW_CONFIG);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("TriMedia TM1700 audio DSP remote processor driver for the Polycom HDX");

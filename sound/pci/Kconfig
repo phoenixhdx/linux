@@ -606,16 +606,15 @@ config SND_FM801_TEA575X_BOOL
 	  SF64-PCR) into the snd-fm801 driver.
 
 config SND_HDX_TRIMEDIA
-	tristate "Philips/NXP TriMedia audio accelerator (Polycom HDX)"
+	tristate "Polycom HDX audio (TriMedia TM1700 DSP)"
+	depends on TM1700_REMOTEPROC
 	select SND_PCM
 	help
-	  Say Y here to include support for the TriMedia audio accelerator
-	  of the Polycom HDX 7000 (PCI ID 1131:5406).
-
-	  The TriMedia is the DSP that owns the audio of the HDX: it mixes
-	  the microphones of the bus CLink2 and encodes the audio that the
-	  host exchanges with it.  The host has no audio controller of its
-	  own, so this is a plain PCM card.
+	  Say Y here to include support for the audio of the Polycom HDX
+	  7000: the analog outputs, the mixer and the microphones belong to
+	  the TriMedia DSP, which runs Polycom's audio firmware.  This driver
+	  plays PCM through the firmware's WavPlayer channels and maps the
+	  volumes to the firmware's configuration items.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called snd-hdx-trimedia.

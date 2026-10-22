@@ -116,6 +116,17 @@ config DM6467_REMOTEPROC
 	  their own firmware (UBL, U-Boot, kernel and root filesystem), and
 	  to talk to them with Polycom's IPC.
 
+config TM1700_REMOTEPROC
+	tristate "TriMedia TM1700 audio DSP on PCI remoteproc support"
+	depends on PCI
+	select AUXILIARY_BUS
+	help
+	  Say y or m here to boot the TriMedia TM1700 audio DSP of the
+	  Polycom HDX systems (PCI 1131:5406) with Polycom's audio firmware
+	  (a0.image) and to talk to it with Polycom's IPC.  The audio itself
+	  is the snd-hdx-trimedia driver, which binds to the auxiliary
+	  device this driver creates.
+
 config DA8XX_REMOTEPROC
 	tristate "DA8xx/OMAP-L13x remoteproc support"
 	depends on ARCH_DAVINCI_DA8XX
