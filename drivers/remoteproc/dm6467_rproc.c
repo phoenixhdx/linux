@@ -88,6 +88,10 @@ static char *ti_kernel = "ti-dm6467/uImage-dm6467-hdx";
 module_param(ti_kernel, charp, 0444);
 MODULE_PARM_DESC(ti_kernel, "kernel image of the ti stack");
 
+static bool ti_console = true;
+module_param(ti_console, bool, 0644);
+MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the host's log");
+
 #define DM_FW_UBL		"polycom/ubl675.bin"
 #define DM_FW_UBOOT		"polycom/dhd_uboot"
 #define DM_FW_KERNEL		"polycom/dhd_uimage675"
@@ -122,6 +126,18 @@ MODULE_PARM_DESC(ti_kernel, "kernel image of the ti stack");
 #define DM_TI_MBOX_LOG		0x1000
 #define DM_TI_MAGIC		0x54584448	/* "HDXT" */
 #define DM_PCI_REGS		0x1A000		/* BAR2: 0x01C1A000 */
+
+/*
+ * ti: the DaVinci kernel's console over PCI (hdx_pcicon, doc 33): the host
+ * tells where its ring is in CONINFO, the DaVinci writes the ring.
+ */
+#define DM_TI_CONINFO		0x878F0000u
+#define DM_CONINFO_MAGIC	0x4E4F4348	/* "HCON" */
+#define DM_CON_MAGIC		0x444E4348	/* "HCND" */
+#define DM_CON_WIN		26		/* outbound PCI windows 26 and 27 */
+#define DM_CON_DATA		0x1000
+#define DM_CON_SIZE		0x8000
+#define DM_CON_LEN		(DM_CON_DATA + DM_CON_SIZE)
 
 #define PRINTF_BYTES		0x8000
 #define PRINTF_WORDS		((0x7fbc - 0x14) / 4)
@@ -179,6 +195,11 @@ struct dm6467 {
 	void __iomem *mbox;		/* ti: the status mailbox */
 	void __iomem *link;		/* ti: the area of the hdxpci link */
 	struct dm6467_link *aux;
+	u8 *con;			/* ti: the console ring (host RAM) */
+	dma_addr_t con_dma;
+	u32 con_rd;
+	unsigned int con_len;
+	char con_line[256];
 
 	__le32 *pbuf;			/* printf ring (host RAM) */
 	dma_addr_t pbuf_dma;
@@ -304,6 +325,21 @@ static int dm6467_load_ti(struct dm6467 *d)
 
 	memset_io(d->mbox, 0, DM_TI_MBOX_LOG);
 	memset_io(d->link, 0, SZ_4K);
+
+	/* where the DaVinci kernel's console goes (written before it boots) */
+	memset(d->con, 0, DM_CON_LEN);
+	d->con_rd = 0;
+	d->con_len = 0;
+	if (ti_console) {
+		void __iomem *ci = d->link + (DM_TI_CONINFO - DM6467_LINK_BASE);
+
+		iowrite32(1, ci + 4);
+		iowrite32(lower_32_bits(d->con_dma), ci + 8);
+		iowrite32(DM_CON_LEN, ci + 12);
+		iowrite32(DM_CON_WIN, ci + 16);
+		wmb();		/* everything before the magic */
+		iowrite32(DM_CONINFO_MAGIC, ci);
+	}
 	ret = dm_load_image_max(d, DM_TI_FW_UBOOT, DM_ADDR_UBOOT, SZ_512K);
 	if (!ret)
 		ret = dm_load_image_max(d, DM_TI_FW_SCRIPT, DM_TI_ADDR_SCRIPT,
@@ -460,6 +496,39 @@ static void dm6467_del_link(struct dm6467 *d)
 	d->aux = NULL;
 }
 
+/* ti: the DaVinci kernel's console, line by line into the host's log */
+static void dm6467_ti_console(struct dm6467 *d)
+{
+	__le32 *hdr = (__le32 *)d->con;
+	u32 wr, size;
+
+	if (le32_to_cpu(READ_ONCE(hdr[1])) != DM_CON_MAGIC)
+		return;
+	size = le32_to_cpu(READ_ONCE(hdr[3]));
+	if (!size || size > DM_CON_SIZE || (size & (size - 1)))
+		return;
+	wr = le32_to_cpu(READ_ONCE(hdr[0]));
+	dma_rmb();		/* the index before the data */
+	if (wr - d->con_rd > size) {
+		dev_warn(&d->pdev->dev, "console: %u bytes lost\n", wr - d->con_rd - size);
+		d->con_rd = wr - size;
+		d->con_len = 0;
+	}
+	for (; d->con_rd != wr; d->con_rd++) {
+		char c = d->con[DM_CON_DATA + (d->con_rd & (size - 1))];
+
+		if (c != '\n' && d->con_len < sizeof(d->con_line) - 1) {
+			d->con_line[d->con_len++] = c;
+			continue;
+		}
+		d->con_line[d->con_len] = '\0';
+		dev_info(&d->pdev->dev, "dm6467.%d: %s\n", d->idx, d->con_line);
+		d->con_len = 0;
+		if (c != '\n')
+			d->con_line[d->con_len++] = c;
+	}
+}
+
 /* ti: second release and the 'HDXT' of the DaVinci's init (up to 60 s) */
 static int dm6467_start_ti(struct dm6467 *d)
 {
@@ -470,6 +539,7 @@ static int dm6467_start_ti(struct dm6467 *d)
 		iowrite32(DM_ADDR_UBOOT, d->bar0 + DM_TI_ENTRY_REG);
 	iowrite32(1, d->bootcmplt + DM_BOOTCMPLT_REG);
 	for (i = 0; i < 600; i++) {
+		dm6467_ti_console(d);
 		if (ioread32(d->mbox) == DM_TI_MAGIC)
 			break;
 		msleep(100);
@@ -479,6 +549,7 @@ static int dm6467_start_ti(struct dm6467 *d)
 		return -ETIMEDOUT;
 	}
 	d->running = true;
+	schedule_delayed_work(&d->work, 0);
 	dev_info(&d->pdev->dev, "ti stack up after %d.%d s (stage %u)\n", i / 10, i % 10,
 		 ioread32(d->mbox + 4));
 	dm6467_add_link(d);
@@ -590,6 +661,11 @@ static void dm6467_poll(struct work_struct *w)
 
 	if (!d->running)
 		return;
+	if (d->ti) {
+		dm6467_ti_console(d);
+		schedule_delayed_work(&d->work, msecs_to_jiffies(100));
+		return;
+	}
 	dm6467_drain_printf(d);
 	dm6467_find_rings(d);
 	dm6467_rx_ctl(d);
@@ -871,7 +947,8 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->sem = dmam_alloc_coherent(dev, SEM_BYTES, &d->sem_dma, GFP_KERNEL);
 	d->hctl = dmam_alloc_coherent(dev, RB_BYTES(RB_CTL_SIZE), &d->hctl_dma, GFP_KERNEL);
 	d->hdata = dmam_alloc_coherent(dev, RB_BYTES(RB_DATA_SIZE), &d->hdata_dma, GFP_KERNEL);
-	if (!d->pbuf || !d->mproc || !d->sem || !d->hctl || !d->hdata)
+	d->con = dmam_alloc_coherent(dev, DM_CON_LEN, &d->con_dma, GFP_KERNEL);
+	if (!d->pbuf || !d->mproc || !d->sem || !d->hctl || !d->hdata || !d->con)
 		return -ENOMEM;
 
 	pci_set_drvdata(pdev, d);
