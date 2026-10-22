@@ -65,6 +65,10 @@ static bool auto_boot;
 module_param(auto_boot, bool, 0444);
 MODULE_PARM_DESC(auto_boot, "boot the DM642s as soon as their firmware is available");
 
+static bool dsp_log;
+module_param(dsp_log, bool, 0644);
+MODULE_PARM_DESC(dsp_log, "print the printf of the DSP in the kernel log (default: dev_dbg)");
+
 #define DSP_FW			"polycom/v0.image"
 
 #define DSP_PAGE_SHIFT		22		/* the BAR0 window: 4 MiB */
@@ -343,8 +347,12 @@ static void dm642_drain_printf(struct dm642 *d)
 			d->prd = wr;
 			break;
 		}
-		dev_dbg(&d->ln->pdev->dev, "dm642.%d: %.*s\n", d->idx, (int)((n - 1) * 4),
-			(const char *)&d->pbuf[d->prd + 5]);
+		if (dsp_log)
+			dev_info(&d->ln->pdev->dev, "dm642.%d: %.*s\n", d->idx,
+				 (int)((n - 1) * 4), (const char *)&d->pbuf[d->prd + 5]);
+		else
+			dev_dbg(&d->ln->pdev->dev, "dm642.%d: %.*s\n", d->idx,
+				(int)((n - 1) * 4), (const char *)&d->pbuf[d->prd + 5]);
 		d->prd += n;
 		d->pbuf[0] = cpu_to_le32(d->prd);
 	}
