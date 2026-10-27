@@ -38,6 +38,7 @@
 #include <sound/core.h>
 #include <sound/initval.h>
 #include <sound/pcm.h>
+#include <sound/tlv.h>
 #include <sound/pcm_params.h>
 
 #include "snd-hdx-trimedia.h"
@@ -426,65 +427,123 @@ static const struct snd_pcm_ops hdx_tm_playback_ops = {
 /* -------------------------------------------------------------------- */
 /* the mixer: configuration items of the firmware                         */
 
-struct hdx_tm_cfg_ctl {
-	const char *name;		/* ALSA */
-	const char *cfg[2];		/* configuration items */
-	int max;			/* 0 = True/False switch */
+enum hdx_tm_cfg_kind {
+	HDX_TM_CFG_BOOL,	/* True/False */
+	HDX_TM_CFG_INT,		/* an integer, min..max */
+	HDX_TM_CFG_ENUM,	/* one of options[] (labels[] in ALSA) */
+	HDX_TM_CFG_ENUMINT,	/* options[] are numbers ("+6".."-6"): an INTEGER */
 };
 
-/* defaults: the factory's choice files (speakervolume 25, levels 5 of 10) */
-static const struct hdx_tm_cfg_ctl hdx_tm_cfg_ctls[] = {
-	{ "Master Playback Volume", { "speakervolumeraw0", "speakervolumeraw1" }, 50 },
-	{ "PCM Playback Volume", { "soundeffectsvolume" }, 10 },
-	{ "Line Out Playback Volume", { "lineoutlevel" }, 10 },
-	{ "VCR Out Playback Volume", { "vcrdvdoutlevel" }, 10 },
-	{ "VCR Out Playback Switch", { "vcrdvdouton" }, 0 },
+struct hdx_tm_cfg_ctl {
+	const char *name;		/* ALSA */
+	unsigned int index;		/* ALSA (per-microphone items) */
+	enum hdx_tm_cfg_kind kind;
+	const char *cfg[2];		/* configuration items (written alike) */
+	int min, max, step;
+	const char *const *options;	/* the values of the .choice */
+	const char *const *labels;	/* their ALSA names */
+	const unsigned int *tlv;	/* dB scale, if known */
+	const char *def;		/* the factory default */
 };
+
+#include "snd-hdx-trimedia-cfgtab.h"
+
+static int hdx_tm_cfg_nopts(const struct hdx_tm_cfg_ctl *c)
+{
+	int n = 0;
+
+	while (c->options[n])
+		n++;
+	return n;
+}
 
 static int hdx_tm_cfg_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 {
 	const struct hdx_tm_cfg_ctl *c = &hdx_tm_cfg_ctls[kc->private_value];
 
-	if (!c->max)
+	switch (c->kind) {
+	case HDX_TM_CFG_BOOL:
 		return snd_ctl_boolean_mono_info(kc, ui);
-	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
-	ui->count = 1;
-	ui->value.integer.min = 0;
-	ui->value.integer.max = c->max;
-	return 0;
+	case HDX_TM_CFG_ENUM:
+		return snd_ctl_enum_info(ui, 1, hdx_tm_cfg_nopts(c), c->labels);
+	default:
+		ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+		ui->count = 1;
+		ui->value.integer.min = c->min;
+		ui->value.integer.max = c->max;
+		ui->value.integer.step = c->step;
+		return 0;
+	}
+}
+
+/* the value of the control from the string of the configuration item */
+static int hdx_tm_cfg_parse(const struct hdx_tm_cfg_ctl *c, const char *v)
+{
+	int i, x = 0;
+
+	switch (c->kind) {
+	case HDX_TM_CFG_BOOL:
+		return !strcasecmp(v, "True");
+	case HDX_TM_CFG_ENUM:
+		for (i = 0; c->options[i]; i++)
+			if (!strcmp(v, c->options[i]))
+				return i;
+		return 0;
+	default:
+		if (kstrtoint(v, 10, &x))
+			x = 0;
+		return clamp(x, c->min, c->max);
+	}
 }
 
 static int hdx_tm_cfg_value(struct hdx_tm *chip, const struct hdx_tm_cfg_ctl *c)
 {
 	char v[64];
-	int x = 0;
 
 	if (tm1700_config_get(chip->tm, c->cfg[0], 0, v, sizeof(v)))
-		return c->max ? c->max / 2 : 1;
-	if (!c->max)
-		return !strcasecmp(v, "True");
-	if (kstrtoint(v, 10, &x))
-		return 0;
-	return clamp(x, 0, c->max);
+		return hdx_tm_cfg_parse(c, c->def ? c->def : "");
+	return hdx_tm_cfg_parse(c, v);
 }
 
 static int hdx_tm_cfg_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct hdx_tm *chip = snd_kcontrol_chip(kc);
+	const struct hdx_tm_cfg_ctl *c = &hdx_tm_cfg_ctls[kc->private_value];
+	int val = hdx_tm_cfg_value(chip, c);
 
-	uv->value.integer.value[0] = hdx_tm_cfg_value(chip, &hdx_tm_cfg_ctls[kc->private_value]);
+	if (c->kind == HDX_TM_CFG_ENUM)
+		uv->value.enumerated.item[0] = val;
+	else
+		uv->value.integer.value[0] = val;
 	return 0;
 }
 
 static int hdx_tm_cfg_write(struct hdx_tm *chip, const struct hdx_tm_cfg_ctl *c, int val)
 {
-	char v[16];
+	char v[32];
 	int i, ret = 0;
 
-	if (c->max)
-		snprintf(v, sizeof(v), "%d", clamp(val, 0, c->max));
-	else
+	switch (c->kind) {
+	case HDX_TM_CFG_BOOL:
 		strscpy(v, val ? "True" : "False", sizeof(v));
+		break;
+	case HDX_TM_CFG_ENUM:
+		strscpy(v, c->options[val], sizeof(v));
+		break;
+	case HDX_TM_CFG_ENUMINT:
+		for (i = 0; c->options[i]; i++) {
+			int x;
+
+			if (!kstrtoint(c->options[i], 10, &x) && x == val)
+				break;
+		}
+		if (!c->options[i])
+			return -EINVAL;
+		strscpy(v, c->options[i], sizeof(v));
+		break;
+	default:
+		snprintf(v, sizeof(v), "%d", clamp(val, c->min, c->max));
+	}
 	for (i = 0; i < ARRAY_SIZE(c->cfg) && c->cfg[i] && !ret; i++)
 		ret = tm1700_config_set(chip->tm, c->cfg[i], 0, v);
 	return ret;
@@ -494,15 +553,38 @@ static int hdx_tm_cfg_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv
 {
 	struct hdx_tm *chip = snd_kcontrol_chip(kc);
 	const struct hdx_tm_cfg_ctl *c = &hdx_tm_cfg_ctls[kc->private_value];
-	int val = uv->value.integer.value[0];
-	int ret;
+	int val, ret;
 
-	if (val < 0 || val > (c->max ? c->max : 1))
-		return -EINVAL;
+	switch (c->kind) {
+	case HDX_TM_CFG_BOOL:
+		val = uv->value.integer.value[0];
+		if (val < 0 || val > 1)
+			return -EINVAL;
+		break;
+	case HDX_TM_CFG_ENUM:
+		val = uv->value.enumerated.item[0];
+		if (val >= hdx_tm_cfg_nopts(c))
+			return -EINVAL;
+		break;
+	default:
+		val = uv->value.integer.value[0];
+		if (val < c->min || val > c->max)
+			return -EINVAL;
+	}
 	if (val == hdx_tm_cfg_value(chip, c))
 		return 0;
 	ret = hdx_tm_cfg_write(chip, c, val);
 	return ret ? ret : 1;
+}
+
+static const struct hdx_tm_cfg_ctl *hdx_tm_cfg_find(const char *name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(hdx_tm_cfg_ctls); i++)
+		if (!strcmp(hdx_tm_cfg_ctls[i].name, name))
+			return &hdx_tm_cfg_ctls[i];
+	return NULL;
 }
 
 /* -------------------------------------------------------------------- */
@@ -554,18 +636,25 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 		struct snd_kcontrol_new kn = {
 			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 			.name = hdx_tm_cfg_ctls[i].name,
+			.index = hdx_tm_cfg_ctls[i].index,
 			.info = hdx_tm_cfg_info,
 			.get = hdx_tm_cfg_get,
 			.put = hdx_tm_cfg_put,
 			.private_value = i,
 		};
 
+		if (hdx_tm_cfg_ctls[i].tlv) {
+			kn.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
+				    SNDRV_CTL_ELEM_ACCESS_TLV_READ;
+			kn.tlv.p = hdx_tm_cfg_ctls[i].tlv;
+		}
 		ret = snd_ctl_add(card, snd_ctl_new1(&kn, chip));
 		if (ret)
 			goto err;
 	}
 	/* the PCM stream is the media, not a ring tone: full level by default */
-	hdx_tm_cfg_write(chip, &hdx_tm_cfg_ctls[1], pcm_volume);
+	if (hdx_tm_cfg_find("PCM Playback Volume"))
+		hdx_tm_cfg_write(chip, hdx_tm_cfg_find("PCM Playback Volume"), pcm_volume);
 
 	ret = snd_card_register(card);
 	if (ret)
