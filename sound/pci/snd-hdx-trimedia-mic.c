@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The mic path of the HDX TriMedia audio: a character device
+ * (/dev/hdx_tm_micN, class "hdx_tm") with two facilities [doc 32 §8]:
+ *
+ *  1. MicQuery: an ioctl that asks the AudioSubsys of the DSP the state of
+ *     a mic ("MicQuery <micNum>").  The answer is not the RPC response but
+ *     an asynchronous CallCallbacks event (eMicStateChangeNotify = 10000),
+ *     which the main file already emits as a MIC_STATE uevent — so the
+ *     ioctl only triggers the query and returns the eErrorT of the RPC;
+ *  2. the IPS tap: an ioctl that arms or disarms the debug tap of the DSP
+ *     (ApiReceive(eSetIPSFlag, 1|0)) and a read()/poll() that delivers the
+ *     raw PCM buffers the DSP sends to the AMIPS channel of the host.
+ *
+ * The RPC sequence follows the factory software (avc) [re/out/avc-audio/
+ * audio1.c, dwarf1.txt, proxytables-audio.txt; doc 32 §8]:
+ *
+ *  - the query:  "MicQuery <micNum>" on the AudioSubsys handle
+ *    [audio1.c:3504 (AudSysMicQueryProxyClient); proxytables-audio.txt:9];
+ *  - the tap:    ApiReceive(eSetIPSFlag, 1, 0, 0, 0, 0) arms it
+ *    [audio1.c:3238-3239] and ApiReceive(eSetIPSFlag, 0, 0, 0, 0, 0)
+ *    disarms it [audio1.c:4955-4957]; eSetIPSFlag = 5 [dwarf1.txt:1];
+ *  - the data:   the DSP sends "CALL Input <cookie>" buffers of
+ *    "[u16 BE flow#][samples]" (<= 0x1400 B) to the AMIPS channel of the
+ *    host [audio1.c:1327-1380 (AudioIPSInput); doc 32 §8.2].
+ *
+ * The probe does what AudioManModInit does: it clones AudioIPSOut on the
+ * DSP, AddOutput() to the host channel (gAudio.AudManIPSChan, created in
+ * AudioManVarInit [audio1.c:2854-2856], here the AMIPS cookie) and opens
+ * it [audio1.c:2586-2592].
+ *
+ * HIPÓTESIS (the tap): doc 32 §8 says the signaling and the frequency of
+ * the tap are not yet validated on hardware — which of the 16 flows carry
+ * what, at which sample rate, is unknown.  The driver delivers the buffers
+ * as they arrive; the measurement is left to the userspace consumer.
+ */
+
+#include <linux/cdev.h>
+#include <linux/fs.h>
+#include <linux/ioctl.h>
+#include <linux/module.h>
+#include <linux/poll.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#include <uapi/linux/hdx_tm.h>
+
+#include "snd-hdx-trimedia.h"
+
+#define HDX_TM_TAP_QUEUE_MAX	(16 * 1024)	/* the high-water mark of read() */
+
+/*
+ * The private state of the mic path of one chip: the character device
+ * (the cdev is added before the node, so there is never a node without a
+ * cdev behind it, the ti_davinci_hd pattern) and the queue of the tap
+ * buffers, shared by every open of the device.
+ */
+struct hdx_tm_mic {
+	struct hdx_tm *chip;
+	struct cdev cdev;
+	struct device *node;	/* the /dev/hdx_tm_micN node (device_create) */
+	dev_t devt;
+
+	/* the AMIPS channel: the DSP sends the tap buffers to this cookie */
+	u32 amips_handle;
+	u32 amips_cookie;
+
+	/* the tap buffers queued for read() */
+	struct list_head tap_head;
+	spinlock_t tap_lock;
+	wait_queue_head_t tap_wait;
+	unsigned int tap_bytes;		/* the bytes queued */
+	bool tap_on;			/* the eSetIPSFlag state */
+};
+
+/*
+ * One tap buffer queued for read(): the raw bytes of the AMIPS Input
+ * message, "[u16 BE flow#][samples]" [re/out/avc-audio/audio1.c:1327-1380].
+ * The queue is a plain linked list guarded by the tap_lock of the mic
+ * state; the total bytes are bounded by HDX_TM_TAP_QUEUE_MAX so a slow
+ * reader cannot exhaust memory.
+ */
+struct hdx_tm_mic_buf {
+	struct list_head node;
+	size_t len;
+	u8 buf[0];
+};
+
+/*
+ * hdx_tm_mic_ips_input - the input callback of the AMIPS channel
+ *
+ * The DSP sends the tap buffers to this callback ("CALL Input <cookie>")
+ * [doc 32 §8.2; tm1700_rproc.c tm_rx_data_msg].  The buffer is
+ * "[u16 BE flow#][samples]" (<= 0x1400 B) [re/out/avc-audio/audio1.c:1327-
+ * 1380 (AudioIPSInput), which byte-swaps the u16 flow number and stores the
+ * rest per flow]; the factory uses the flows for its TCP data streaming
+ * (DataStreamingCmd).  The driver queues the whole buffer as it arrives —
+ * the flow number is part of the wire format and the reader needs it to
+ * demultiplex the up to 16 flows — and wakes a blocked read().  Runs in
+ * the context of the tm1700 poll workqueue (process context).
+ *
+ * HIPÓTESIS: doc 32 §8 says the signaling and the frequency of the tap
+ * are not yet validated on hardware.
+ *
+ * :param priv: the mic state (struct hdx_tm_mic)
+ * :type priv: void *
+ * :param desc: the BufT/PacketDescT the DSP sent (little-endian)
+ * :type desc: const void *
+ * :param desc_len: the length of @desc
+ * :type desc_len: size_t
+ * :param data: the tap buffer "[u16 BE flow#][samples]", from pData on
+ * :type data: const void *
+ * :param len: the length of @data
+ * :type len: size_t
+ */
+static void hdx_tm_mic_ips_input(void *priv, const void *desc, size_t desc_len,
+				 const void *data, size_t len)
+{
+	struct hdx_tm_mic *m = priv;
+	unsigned long flags;
+	struct hdx_tm_mic_buf *b;
+
+	if (!len || len > TM1700_DATA_MAX)
+		return;
+	b = kmalloc(sizeof(*b) + len, GFP_KERNEL);
+	if (!b)
+		return;
+	b->len = len;
+	memcpy(b->buf, data, len);
+	spin_lock_irqsave(&m->tap_lock, flags);
+	if (m->tap_bytes + len > HDX_TM_TAP_QUEUE_MAX) {
+		spin_unlock_irqrestore(&m->tap_lock, flags);
+		kfree(b);
+		return;
+	}
+	list_add_tail(&b->node, &m->tap_head);
+	m->tap_bytes += len;
+	spin_unlock_irqrestore(&m->tap_lock, flags);
+	wake_up_interruptible(&m->tap_wait);
+}
+
+/*
+ * hdx_tm_mic_api - an ApiReceive of the AudioSubsys with six arguments
+ *
+ * The proxy format of AudioSubsys.ApiReceive is "%d %d %d %d %d %d" =
+ * <index> <arg0> <arg1> <arg2> <arg3> <arg4> [re/out/avc-audio/audio1.c
+ * (AudSysApiReceiveProxyClient); proxytables-audio.txt:8].  The answer is
+ * "<eErrorT> <resto>".
+ *
+ * :param chip: the chip
+ * :type chip: struct hdx_tm
+ * :param idx: the AudProxyAPIIndexT (the e* of the API)
+ * :type idx: int
+ * :param a0..a4: the five arguments of the API
+ * :type a0..a4: int
+ * :returns: 0 on eErrorT == 0, the eErrorT (negative) otherwise
+ * :rtype: int
+ */
+static int hdx_tm_mic_api(struct hdx_tm *chip, int idx,
+			  int a0, int a1, int a2, int a3, int a4)
+{
+	/* tm1700_call() already parses the eErrorT (res gets only the rest) */
+	int err = tm1700_call(chip->tm, 0, chip->as_handle, "ApiReceive", NULL, 0,
+			      "%d %d %d %d %d %d", idx, a0, a1, a2, a3, a4);
+
+	return err > 0 ? -EIO : err;
+}
+
+/*
+ * hdx_tm_mic_query - the MicQuery RPC of the AudioSubsys
+ *
+ * "MicQuery <micNum>" on the AudioSubsys handle [re/out/avc-audio/audio1.c:
+ * 3504 (AudSysMicQueryProxyClient: ProxyCall(pMod, buf, "MicQuery", "%d",
+ * micNum)); proxytables-audio.txt:9 (MicQuery, off=0xe8)].  The factory
+ * triggers it from the eMicStateChangeNotify event (index 10000) with the
+ * mic number of the event plus 10000 [audio1.c:5110-5112; remmsg-config.c:
+ * 719] and shows the response text — the state answer itself arrives
+ * asynchronously as the eMicStateChangeNotify CallCallbacks event (AS_EV_
+ * MIC_STATE in the header), which the main file emits as a MIC_STATE
+ * uevent.  So this only triggers the query: the response text is not
+ * returned and the eErrorT of the RPC is the transport result.
+ *
+ * :param chip: the chip, with the AudioSubsys handle ready
+ * :type chip: struct hdx_tm
+ * :param mic: the mic number to query (the factory passes event mic + 10000)
+ * :type mic: int
+ * :returns: 0 on RETN, a negative errno otherwise
+ * :rtype: int
+ */
+static int hdx_tm_mic_query(struct hdx_tm *chip, int mic)
+{
+	char res[128];
+
+	return tm1700_call(chip->tm, 0, chip->as_handle, "MicQuery", res,
+			   sizeof(res), "%d", mic);
+}
+
+/*
+ * hdx_tm_mic_set_tap - arm or disarm the IPS tap
+ *
+ * "ApiReceive(eSetIPSFlag, flag, 0, 0, 0, 0)" [re/out/avc-audio/dwarf1.txt:
+ * 1 (eSetIPSFlag = 5); audio1.c:3238-3239 (arm, flag 1, when a data
+ * streaming client connects) and audio1.c:4955-4957 (disarm, flag 0, when
+ * the streaming task is destroyed)].  While armed, the DSP sends the raw
+ * PCM of its debug tap to the AMIPS channel of the host [doc 32 §8.2].
+ *
+ * HIPÓTESIS: doc 32 §8 says the signaling and the frequency of the tap
+ * are not yet validated on hardware.
+ *
+ * :param m: the mic state
+ * :type m: struct hdx_tm_mic
+ * :param on: 1 to arm the tap, 0 to disarm it
+ * :type on: bool
+ * :returns: 0 on eErrorT == 0, a negative errno otherwise
+ * :rtype: int
+ */
+static int hdx_tm_mic_set_tap(struct hdx_tm_mic *m, bool on)
+{
+	int ret;
+
+	if (m->tap_on == on)
+		return 0;
+	/* eSetIPSFlag = 5 [re/out/avc-audio/dwarf1.txt:1] */
+	ret = hdx_tm_mic_api(m->chip, 5, on ? 1 : 0, 0, 0, 0, 0);
+	if (!ret)
+		m->tap_on = on;
+	return ret;
+}
+
+/*
+ * hdx_tm_mic_read - read() of /dev/hdx_tm_micN: the buffers of the IPS tap
+ *
+ * Blocks until the tap queues buffers (or the file is closed), and copies
+ * the queued buffers to userspace.  Each buffer is the raw AMIPS Input
+ * message "[u16 BE flow#][samples]" [re/out/avc-audio/audio1.c:1327-1380].
+ * The buffer has no length field, so each read() returns exactly one, like
+ * a datagram (-EMSGSIZE if it does not fit, up to 0x1400 bytes); the reader
+ * demultiplexes the up to 16 flows by the 2-byte big-endian flow number.  Returns -ENXIO while the tap is disarmed (no data will come).
+ *
+ * HIPÓTESIS: doc 32 §8 says the signaling and the frequency of the tap
+ * are not yet validated on hardware.
+ *
+ * :param filp: the open file
+ * :type filp: struct file *
+ * :param kbuf: the userspace buffer
+ * :type kbuf: char __user *
+ * :param count: the number of bytes wanted
+ * :type count: size_t
+ * :param ppos: ignored (the stream has no position)
+ * :type ppos: loff_t *
+ * :returns: the number of bytes read, or a negative errno
+ * :rtype: ssize_t
+ */
+static ssize_t hdx_tm_mic_read(struct file *filp, char __user *kbuf,
+			       size_t count, loff_t *ppos)
+{
+	struct hdx_tm_mic *m = filp->private_data;
+	struct hdx_tm_mic_buf *b;
+	unsigned long flags;
+	size_t len;
+	int ret;
+
+	if (!m->tap_on)
+		return -ENXIO;
+	if (!count)
+		return 0;
+	if (filp->f_flags & O_NONBLOCK) {
+		if (!READ_ONCE(m->tap_bytes))
+			return -EAGAIN;
+	} else {
+		ret = wait_event_interruptible(m->tap_wait,
+					       m->tap_bytes > 0 || !m->tap_on);
+		if (ret)
+			return ret;
+	}
+	if (!m->tap_on)
+		return 0;
+
+	/* one tap buffer per read(), like a datagram: it has no length field */
+	spin_lock_irqsave(&m->tap_lock, flags);
+	if (list_empty(&m->tap_head)) {
+		spin_unlock_irqrestore(&m->tap_lock, flags);
+		return -EAGAIN;
+	}
+	b = list_first_entry(&m->tap_head, struct hdx_tm_mic_buf, node);
+	len = b->len;
+	if (len > count) {
+		spin_unlock_irqrestore(&m->tap_lock, flags);
+		return -EMSGSIZE;
+	}
+	list_del_init(&b->node);
+	m->tap_bytes -= len;
+	spin_unlock_irqrestore(&m->tap_lock, flags);
+
+	if (copy_to_user(kbuf, b->buf, len)) {
+		/* put the buffer back at the head */
+		spin_lock_irqsave(&m->tap_lock, flags);
+		list_add(&b->node, &m->tap_head);
+		m->tap_bytes += len;
+		spin_unlock_irqrestore(&m->tap_lock, flags);
+		return -EFAULT;
+	}
+	kfree(b);
+	return len;
+}
+
+/*
+ * hdx_tm_mic_open - open() of /dev/hdx_tm_micN
+ *
+ * The mic path has no per-open resource: the MicQuery is a stateless RPC
+ * and the tap is a single AMIPS channel of the DSP shared by every open
+ * (the factory has one AudManIPSChan [re/out/avc-audio/audio1.c:2854-2856]).
+ * So open() only points the file at the mic state; the tap is armed with
+ * the HDX_TM_IOC_IPS_TAP ioctl, not with the open.
+ *
+ * :param inode: the inode of the device
+ * :type inode: struct inode *
+ * :param filp: the file
+ * :type filp: struct file *
+ * :returns: 0
+ * :rtype: int
+ */
+static int hdx_tm_mic_open(struct inode *inode, struct file *filp)
+{
+	struct hdx_tm_mic *m = container_of(inode->i_cdev, struct hdx_tm_mic, cdev);
+
+	filp->private_data = m;
+	return 0;
+}
+
+/*
+ * hdx_tm_mic_release - release() of /dev/hdx_tm_micN
+ *
+ * Nothing to free: the mic state is per-chip (allocated in the probe) and
+ * the tap keeps running while it is armed (a blocked read() of another
+ * open keeps working).
+ *
+ * :param inode: the inode of the device
+ * :type inode: struct inode *
+ * :param filp: the file
+ * :type filp: struct file *
+ * :returns: 0
+ * :rtype: int
+ */
+static int hdx_tm_mic_release(struct inode *inode, struct file *filp)
+{
+	return 0;
+}
+
+/*
+ * hdx_tm_mic_poll - poll() of /dev/hdx_tm_micN
+ *
+ * POLLIN when the tap has queued buffers (read() would not block), POLLHUP
+ * when the tap is disarmed (no data will come until it is armed).
+ *
+ * :param filp: the open file
+ * :type filp: struct file *
+ * :param wait: the poll table
+ * :type wait: poll_table *
+ * :returns: the mask
+ * :rtype: __poll_t
+ */
+static __poll_t hdx_tm_mic_poll(struct file *filp, poll_table *wait)
+{
+	struct hdx_tm_mic *m = filp->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(filp, &m->tap_wait, wait);
+	if (m->tap_bytes)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (!m->tap_on)
+		mask |= EPOLLHUP;
+	return mask;
+}
+
+/*
+ * hdx_tm_mic_ioctl - ioctl() of /dev/hdx_tm_micN
+ *
+ *  - HDX_TM_IOC_MIC_QUERY (int mic): triggers the MicQuery RPC of the
+ *    AudioSubsys (hdx_tm_mic_query); the state answer arrives
+ *    asynchronously as the eMicStateChangeNotify event (the MIC_STATE
+ *    uevent of the main file).  Returns the eErrorT of the RPC.
+ *  - HDX_TM_IOC_IPS_TAP (int on): arms (1) or disarms (0) the IPS tap
+ *    (hdx_tm_mic_set_tap) so the read() starts or stops delivering the
+ *    tap buffers.
+ *
+ * :param filp: the open file
+ * :type filp: struct file *
+ * :param cmd: the ioctl
+ * :type cmd: unsigned int
+ * :param arg: the pointer to the int in userspace
+ * :type arg: unsigned long
+ * :returns: 0 on success, a negative errno otherwise (-ENOTTY for the rest)
+ * :rtype: long
+ */
+static long hdx_tm_mic_ioctl(struct file *filp, unsigned int cmd,
+			     unsigned long arg)
+{
+	struct hdx_tm_mic *m = filp->private_data;
+	int val;
+
+	switch (cmd) {
+	case HDX_TM_IOC_MIC_QUERY:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		if (val < 0)
+			return -EINVAL;
+		mutex_lock(&m->chip->lock);
+		val = hdx_tm_mic_query(m->chip, val);
+		mutex_unlock(&m->chip->lock);
+		return val;
+	case HDX_TM_IOC_IPS_TAP:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		if (val < 0 || val > 1)
+			return -EINVAL;
+		mutex_lock(&m->chip->lock);
+		val = hdx_tm_mic_set_tap(m, val != 0);
+		mutex_unlock(&m->chip->lock);
+		return val;
+	}
+	return -ENOTTY;
+}
+
+static const struct file_operations hdx_tm_mic_fops = {
+	.owner = THIS_MODULE,
+	.open = hdx_tm_mic_open,
+	.release = hdx_tm_mic_release,
+	.read = hdx_tm_mic_read,
+	.poll = hdx_tm_mic_poll,
+	.unlocked_ioctl = hdx_tm_mic_ioctl,
+	.llseek = noop_llseek,
+};
+
+int hdx_tm_mic_probe(struct hdx_tm *chip, struct device *dev)
+{
+	struct class *cls = chip->tm_class;
+	struct hdx_tm_mic *m;
+	int ret;
+
+	/*
+	 * The class "hdx_tm" is created by the codec path, which probes
+	 * before this one (see the probe of the main file); if it is not
+	 * there, the codec path failed and this one fails too.
+	 */
+	if (!cls)
+		return -ENODEV;
+
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return -ENOMEM;
+	m->chip = chip;
+	chip->mic = m;
+	INIT_LIST_HEAD(&m->tap_head);
+	spin_lock_init(&m->tap_lock);
+	init_waitqueue_head(&m->tap_wait);
+
+	/*
+	 * The tap channel, as AudioManModInit does it: clone AudioIPSOut on
+	 * the DSP, AddOutput() to the host channel (gAudio.AudManIPSChan,
+	 * here the AMIPS cookie) and open it [re/out/avc-audio/audio1.c:
+	 * 2586-2592].  "AMIPS" is the host half; the DSP has no module of
+	 * that name.
+	 */
+	m->amips_cookie = tm1700_new_cookie(chip->tm, hdx_tm_mic_ips_input, m);
+	if (!m->amips_cookie) {
+		ret = -ENOMEM;
+		goto err_m;
+	}
+	ret = tm1700_mod_create(chip->tm, "AudioIPSOut", 0, &m->amips_handle,
+				&m->amips_cookie);
+	if (!ret)
+		ret = tm1700_call(chip->tm, 0, m->amips_handle, "AddOutput", NULL, 0,
+				  "%x %d", m->amips_cookie, 0);
+	if (!ret)
+		ret = tm1700_call(chip->tm, 0, m->amips_handle, "ChangeState", NULL, 0,
+				  "%d", 1);
+	if (ret)
+		goto err_cookie;
+
+	ret = alloc_chrdev_region(&m->devt, 0, 1, "hdx_tm_mic");
+	if (ret)
+		goto err_cookie;
+	cdev_init(&m->cdev, &hdx_tm_mic_fops);
+	m->cdev.owner = THIS_MODULE;
+	ret = cdev_add(&m->cdev, m->devt, 1);
+	if (ret)
+		goto err_devt;
+	m->node = device_create(cls, dev, m->devt, NULL, "hdx_tm_mic%d",
+				chip->tm_instance);
+	if (IS_ERR(m->node)) {
+		ret = PTR_ERR(m->node);
+		m->node = NULL;
+		goto err_cdev;
+	}
+	return 0;
+err_cdev:
+	cdev_del(&m->cdev);
+err_devt:
+	unregister_chrdev_region(m->devt, 1);
+	m->devt = 0;
+err_cookie:
+	tm1700_del_cookie(chip->tm, m->amips_cookie);
+err_m:
+	kfree(m);
+	chip->mic = NULL;
+	return ret;
+}
+
+void hdx_tm_mic_remove(struct hdx_tm *chip)
+{
+	struct hdx_tm_mic *m = chip->mic;
+	struct hdx_tm_mic_buf *b, *tmp;
+	struct class *cls;
+	unsigned long flags;
+
+	if (!m)
+		return;
+
+	/* disarm the tap so the DSP stops sending while the node is gone */
+	mutex_lock(&chip->lock);
+	hdx_tm_mic_set_tap(m, false);
+	mutex_unlock(&chip->lock);
+
+	/* steal the queue and free the buffers outside the lock */
+	LIST_HEAD(free);
+	spin_lock_irqsave(&m->tap_lock, flags);
+	list_splice_init(&m->tap_head, &free);
+	m->tap_bytes = 0;
+	spin_unlock_irqrestore(&m->tap_lock, flags);
+	list_for_each_entry_safe(b, tmp, &free, node)
+		kfree(b);
+	wake_up_interruptible(&m->tap_wait);
+
+	/*
+	 * The class is created by the codec path, which removes after this
+	 * one (see the remove of the main file), so it is still there; the
+	 * guard keeps the node-less case safe anyway.
+	 */
+	cls = chip->tm_class;
+	if (cls && m->node)
+		device_destroy(cls, m->devt);
+	cdev_del(&m->cdev);
+	unregister_chrdev_region(m->devt, 1);
+	tm1700_del_cookie(chip->tm, m->amips_cookie);
+	kfree(m);
+	chip->mic = NULL;
+}
+
+MODULE_DESCRIPTION("the mic path of the HDX TriMedia audio: /dev/hdx_tm_micN");
+MODULE_LICENSE("GPL");

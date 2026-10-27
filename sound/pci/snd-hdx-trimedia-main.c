@@ -29,6 +29,7 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
+#include <linux/hdx_st.h>
 #include <linux/module.h>
 #include <linux/remoteproc/tm1700.h>
 #include <linux/slab.h>
@@ -38,6 +39,8 @@
 #include <sound/initval.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
+
+#include "snd-hdx-trimedia.h"
 
 static int index = SNDRV_DEFAULT_IDX1;
 module_param(index, int, 0444);
@@ -55,48 +58,17 @@ static int pcm_volume = 10;
 module_param(pcm_volume, int, 0444);
 MODULE_PARM_DESC(pcm_volume, "initial PCM volume (soundeffectsvolume, 0..10)");
 
-/* AudProxyAPIIndexT (DWARF of avc) */
-enum {
-	AS_WAV_CHAIN_SETUP	= 4,	/* eWavPlayerMWMChainSetup */
-	AS_NUM_WAV_BUF		= 9,	/* eNumWavBufNeeded */
-	AS_TIME_DIFF		= 35,	/* eAudManAudSubSysTimeDiff */
-	AS_MAX_CODEC_NUM	= 43,	/* eMaxAudioCodecNum */
-};
+/*
+ * The AudProxyAPIIndexT of avc (DWARF) and the codec indices live in
+ * snd-hdx-trimedia.h, shared with the codec path.
+ */
 
 #define NUM_CODECS		5	/* ChurchillAudioCodecNumSpec */
-#define NUM_WAVPLAYERS		3
 #define WAV_BUF_LEN		0xf00	/* InitWavPlayerCluster: 4 x 0xf00 */
 #define WAV_HDR_SPACE		0x40
 #define PKT_DESC_LEN		0xb4	/* sizeof(PacketDescT) */
 #define TICK_MS			10	/* WavPlayerTask: tm_wkafter(1) */
 #define MAX_BUFS_PER_TICK	4
-
-struct hdx_tm;
-
-struct hdx_tm_stream {
-	struct hdx_tm *chip;
-	struct snd_pcm_substream *substream;
-	struct delayed_work work;
-	bool running;
-	bool chain_open;
-	unsigned int chain_rate;
-	unsigned int frames_per_buf;	/* 20 ms */
-	snd_pcm_uframes_t hw_ptr;	/* frames handed to the DSP */
-	snd_pcm_uframes_t period_pos;
-	u8 *buf;			/* header space + PCM of one buffer */
-};
-
-struct hdx_tm {
-	struct tm1700 *tm;
-	struct snd_card *card;
-	struct snd_pcm *pcm;
-	struct workqueue_struct *wq;
-	struct mutex lock;
-
-	u32 as_handle, as_cookie;	/* AudioSubsys */
-	u32 wav_handle[NUM_WAVPLAYERS], wav_cookie;
-	struct hdx_tm_stream play;
-};
 
 /* -------------------------------------------------------------------- */
 /* the audio subsystem of the DSP                                        */
@@ -109,20 +81,58 @@ static int hdx_tm_api(struct hdx_tm *chip, int idx, int a0, int a1, int a2,
 }
 
 /*
- * The events of AudioSubsys (AudManCallback of avc).  0x23 asks for the
- * host's clock: avc answers at once with eAudManAudSubSysTimeDiff and its
- * millisecond counter [re/out/avc-audio/remmsg-config.c:564-575; doc 31].
+ * The events of AudioSubsys (AudManCallback of avc).  The clock query
+ * (eAudManAudSubSysTimeDiff) is answered at once with the RTC millisecond
+ * counter of hdx-st, like avc [re/out/avc-audio/remmsg-config.c:564-575;
+ * doc 31].  The rest are published as uevents (HDX_TM_EVENT=...) so that
+ * the hdxd daemon can republish them as audio.* events [doc 28, 32 §3.3].
  */
 static void hdx_tm_event(void *priv, u32 func, const int args[6])
 {
 	struct hdx_tm *chip = priv;
 
-	if (args[0] == AS_TIME_DIFF)
+	if (args[0] == AS_TIME_DIFF) {
+		/* RTCTR, as avc answered; Linux's clock if hdx-st is not loaded */
+		s64 ms = hdx_st_now_ms();
+
+		if (ms < 0)
+			ms = ktime_to_ms(ktime_get());
 		tm1700_post(chip->tm, 0, chip->as_handle, "ApiReceive", "%d %u %d %d %d %d",
-			    AS_TIME_DIFF, (u32)ktime_to_ms(ktime_get()), 0, 0, 0, 0);
-	else
+			    AS_TIME_DIFF, (u32)ms, 0, 0, 0, 0);
+		return;
+	}
+	switch (args[0]) {
+	case AS_EV_MIC_MUTE:
+		tm1700_emit_event(chip->tm, "MIC_MUTE", "mic=%d mute=%d", args[1], args[2]);
+		break;
+	case AS_EV_DOM_SPEAKER:
+		tm1700_emit_event(chip->tm, "DOM_SPEAKER", "mic=%d", args[1]);
+		break;
+	case AS_EV_AUDIO_METER:
+		tm1700_emit_event(chip->tm, "AUDIO_METER", "chan=%d db=%d", args[1], args[2]);
+		break;
+	case AS_EV_MIC_METER:
+		tm1700_emit_event(chip->tm, "MIC_METER", "mic=%d db=%d", args[1], args[2]);
+		break;
+	case AS_EV_MIC_MAX:
+		tm1700_emit_event(chip->tm, "MIC_MAX", "count=%d", args[1]);
+		break;
+	case AS_EV_AUDIO_MODE:
+		tm1700_emit_event(chip->tm, "AUDIO_MODE", "mode=%d", args[1]);
+		break;
+	case AS_EV_HAWKEYE:
+		tm1700_emit_event(chip->tm, "HAWKEYE", "mic=%d active=%d", args[1], args[2]);
+		break;
+	case AS_EV_TRACE_DUMP:
+		tm1700_emit_event(chip->tm, "TRACE_DUMP", "idx=%d", args[1]);
+		break;
+	case AS_EV_MIC_STATE:
+		tm1700_emit_event(chip->tm, "MIC_STATE", "mic=%d state=%d", args[1], args[2]);
+		break;
+	default:
 		dev_dbg(chip->card->dev, "audio event %u: %d %d %d %d %d %d\n", func,
 			args[0], args[1], args[2], args[3], args[4], args[5]);
+	}
 }
 
 static int hdx_tm_clone(struct hdx_tm *chip, const char *name, int inst, u32 *h)
@@ -151,22 +161,34 @@ static int hdx_tm_audio_init(struct hdx_tm *chip)
 		return ret;
 
 	if (factory_init) {
-		u32 acm;
-
-		ret = hdx_tm_clone(chip, "ACMpnx", 0, &acm);
+		ret = hdx_tm_clone(chip, "ACMpnx", 0, &chip->acm_handle);
 		if (ret)
 			return ret;
 		for (i = 0; i < NUM_CODECS; i++) {
-			hdx_tm_clone(chip, "ASDIn", i, &h);
+			struct hdx_tm_codec_tx *tx = &chip->tx[i];
+
+			hdx_tm_clone(chip, "ASDIn", i, &chip->asd_in[i]);
 			if (!hdx_tm_clone(chip, "LecRefIn", i, &lecrefin) &&
 			    !hdx_tm_clone(chip, "AudioLecRefDec", i, &h))
 				tm1700_call(chip->tm, 0, h, "AddOutput", NULL, 0, "%x %d",
 					    lecrefin, 1);
-			hdx_tm_clone(chip, "ASDOut", i, &h);
+			/*
+			 * The encoder of the slot i feeds ASDOut[i]; the DSP
+			 * sends the encoded frames to the host cookie
+			 * ("CALL Input <cookie>"), so the channel is cloned
+			 * with the cookie of the TX input callback [doc 32 §8].
+			 */
+			tx->chip = chip;
+			tx->slot = i;
+			tx->chan = NULL;
+			tx->cookie = tm1700_new_cookie(chip->tm,
+						       hdx_tm_codec_tx_input, tx);
+			tm1700_mod_create(chip->tm, "ASDOut", i, &tx->handle,
+					  &tx->cookie);
 			hdx_tm_clone(chip, "AudEnc", i, &h);
 			hdx_tm_clone(chip, "AudDec", i, &h);
 		}
-		tm1700_call(chip->tm, 0, acm, "AudioCodecApiCallIn", NULL, 0,
+		tm1700_call(chip->tm, 0, chip->acm_handle, "AudioCodecApiCallIn", NULL, 0,
 			    "%d %d %d %d %d %d", AS_MAX_CODEC_NUM, NUM_CODECS,
 			    NUM_CODECS, 0, 0, 0);
 	}
@@ -546,9 +568,32 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 	ret = snd_card_register(card);
 	if (ret)
 		goto err;
+
+	/* the character device of the codec path (/dev/hdx_tmN) [doc 32 §8] */
+	ret = hdx_tm_codec_probe(chip, dev);
+	if (ret)
+		goto err_codec;
+	/* the CLink2 telephony, the mic query/tap and the control ops */
+	ret = hdx_tm_clink_probe(chip, dev);
+	if (ret)
+		goto err_clink;
+	ret = hdx_tm_mic_probe(chip, dev);
+	if (ret)
+		goto err_mic;
+	ret = hdx_tm_ctl_probe(chip, dev);
+	if (ret)
+		goto err_ctl;
 	auxiliary_set_drvdata(adev, chip);
 	dev_info(dev, "HDX audio on the TriMedia ready\n");
 	return 0;
+err_ctl:
+	hdx_tm_mic_remove(chip);
+err_mic:
+	hdx_tm_clink_remove(chip);
+err_clink:
+	hdx_tm_codec_remove(chip);
+err_codec:
+	snd_card_disconnect(card);
 err:
 	destroy_workqueue(chip->wq);
 	return ret;
@@ -557,13 +602,21 @@ err:
 static void hdx_tm_remove(struct auxiliary_device *adev)
 {
 	struct hdx_tm *chip = auxiliary_get_drvdata(adev);
+	int i;
 
 	snd_card_disconnect(chip->card);
 	WRITE_ONCE(chip->play.running, false);
 	cancel_delayed_work_sync(&chip->play.work);
 	destroy_workqueue(chip->wq);
+	/* the character devices, before the tm cookies */
+	hdx_tm_ctl_remove(chip);
+	hdx_tm_mic_remove(chip);
+	hdx_tm_clink_remove(chip);
+	hdx_tm_codec_remove(chip);
 	tm1700_del_cookie(chip->tm, chip->as_cookie);
 	tm1700_del_cookie(chip->tm, chip->wav_cookie);
+	for (i = 0; i < NUM_CODECS; i++)
+		tm1700_del_cookie(chip->tm, chip->tx[i].cookie);
 }
 
 static const struct auxiliary_device_id hdx_tm_ids[] = {

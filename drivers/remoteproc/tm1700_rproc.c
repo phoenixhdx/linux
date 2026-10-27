@@ -38,6 +38,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
+#include <linux/kobject.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -181,6 +182,23 @@ struct tm1700 {
 	struct tm_log log[LOG_LINES];
 	unsigned int log_head;
 	u64 msgs_tx, msgs_rx, data_tx, data_rx;
+
+	/*
+	 * The kobject that emits the audio events of the DSP as uevents
+	 * (KOBJ_CHANGE, HDX_TM_EVENT=...).  The hdxd daemon (tools/hdxd)
+	 * listens to them with libudev (the "kernel" netlink group) inside its
+	 * epoll loop and republishes them as audio.* events [doc 28].
+	 */
+	struct kobject ev_kobj;
+};
+
+static void tm_ev_kobj_release(struct kobject *kobj)
+{
+	container_of(kobj, struct tm1700, ev_kobj);
+}
+
+static struct kobj_type tm_ev_ktype = {
+	.release = tm_ev_kobj_release,
 };
 
 /* -------------------------------------------------------------------- */
@@ -919,6 +937,47 @@ int tm1700_config_set(struct tm1700 *tm, const char *name, int inst,
 }
 EXPORT_SYMBOL_GPL(tm1700_config_set);
 
+/**
+ * tm1700_emit_event - publish an audio event of the DSP as a uevent
+ * @tm: the DSP
+ * @event: the event name (e.g. "MIC_STATE", "CODEC_STATE", "DTMF", "METER")
+ * @fmt: the event payload, printed into the HDX_TM_DATA environment variable
+ *
+ * Emits a KOBJ_CHANGE uevent carrying HDX_TM_EVENT=<event> and
+ * HDX_TM_DATA=<fmt>.  This is the kernel half of the "uevents / udev /
+ * epoll" event path the HDX drivers use [doc 28]: the hdxd daemon listens
+ * to the "kernel" netlink group with libudev, inside its epoll loop, and
+ * republishes these as audio.* events.  Safe to call from the poll work
+ * (the CallCallbacks handler); it only touches the kobject and the netlink
+ * socket.  Returns 0 or a negative errno.
+ */
+int tm1700_emit_event(struct tm1700 *tm, const char *event, const char *fmt, ...)
+{
+	char data[160];
+	char *envp[3];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(data, sizeof(data), fmt, ap);
+	va_end(ap);
+
+	envp[0] = kasprintf(GFP_KERNEL, "HDX_TM_EVENT=%s", event);
+	envp[1] = kasprintf(GFP_KERNEL, "HDX_TM_DATA=%s", data);
+	if (!envp[0] || !envp[1]) {
+		kfree(envp[0]);
+		kfree(envp[1]);
+		return -ENOMEM;
+	}
+	envp[2] = NULL;
+
+	kobject_uevent_env(&tm->ev_kobj, KOBJ_CHANGE, envp);
+
+	kfree(envp[0]);
+	kfree(envp[1]);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(tm1700_emit_event);
+
 /*
  * SendCmd from the DSP: RemMsgSendCmdProxyServer + MsgSendCmd of avc.  The
  * slave asks "config <name> <inst>" and waits (3 s) for SendRsp with
@@ -1205,7 +1264,7 @@ static int tm_ipc_show(struct seq_file *s, void *unused)
 		u64 sec = l->ns;
 		u32 ns = do_div(sec, NSEC_PER_SEC);
 
-		seq_printf(s, "%llu.%06u %c %s\n", sec, ns / NSEC_PER_USEC, l->dir, l->text);
+		seq_printf(s, "%llu.%06lu %c %s\n", sec, ns / NSEC_PER_USEC, l->dir, l->text);
 	}
 	return 0;
 }
@@ -1283,6 +1342,12 @@ static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 
 	pci_set_drvdata(pdev, tm);
+
+	/* the kobject that emits the audio events as uevents (doc 28) */
+	kobject_init(&tm->ev_kobj, &tm_ev_ktype);
+	if (kobject_add(&tm->ev_kobj, &pdev->dev.kobj, "tm1700_events"))
+		dev_warn(dev, "could not add the events kobject\n");
+
 	tm->dbg = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("ipc", 0400, tm->dbg, tm, &tm_ipc_fops);
 	debugfs_create_file("trace", 0400, tm->dbg, tm, &tm_trace_fops);
@@ -1304,6 +1369,7 @@ static void tm1700_remove(struct pci_dev *pdev)
 	/* devm_rproc_add() undoes itself after this: stop the DSP now */
 	if (tm->rproc->state == RPROC_RUNNING)
 		rproc_shutdown(tm->rproc);
+	kobject_put(&tm->ev_kobj);
 	debugfs_remove_recursive(tm->dbg);
 	destroy_workqueue(tm->wq);
 	list_for_each_entry_safe(c, ct, &tm->cookies, node)

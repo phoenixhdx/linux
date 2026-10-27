@@ -61,4 +61,15 @@ int tm1700_config_set(struct tm1700 *tm, const char *name, int inst,
 int tm1700_config_get(struct tm1700 *tm, const char *name, int inst,
 		      char *value, size_t len);
 
+/**
+ * tm1700_emit_event - publish an audio event of the DSP as a uevent
+ *
+ * Emits a KOBJ_CHANGE uevent carrying HDX_TM_EVENT=<event> and
+ * HDX_TM_DATA=<fmt>, the kernel half of the "uevents / udev / epoll" event
+ * path the HDX drivers use [doc 28].  The hdxd daemon listens to it with
+ * libudev and republishes it as an audio.* event.
+ */
+int tm1700_emit_event(struct tm1700 *tm, const char *event, const char *fmt, ...)
+	__printf(3, 4);
+
 #endif /* __LINUX_REMOTEPROC_TM1700_H */
