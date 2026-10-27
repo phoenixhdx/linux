@@ -141,6 +141,11 @@ MODULE_PARM_DESC(info_timeout_ms,
  */
 #define HDX_JCCP_CMD_TIMEOUT	250
 
+/* How long to wait for the acknowledge of a command whose answer nobody
+ * asked for (the moves): the 40 ms the firmware waits for an answer.
+ */
+#define HDX_JCCP_ACK_TIMEOUT	40
+
 /* How long a single read waits for more bytes, in milliseconds.  The
  * detection reads in slices so that it can be interrupted.
  */
@@ -343,18 +348,37 @@ static unsigned int hdx_jccp_left(unsigned long deadline)
 }
 
 /*
- * Send a frame and read the answer of the camera.  "rxlen" is the number
- * of bytes to read; the function returns the number of bytes that arrived.
+ * Send a frame and read the answer of the camera.  "rxlen" is the most
+ * that is read; the reading ends when the frame of the answer is complete
+ * (its first byte has the length) or when the camera goes quiet.  The
+ * function returns the number of bytes that arrived.
+ *
+ * The camera answers every command, also the moves, whose answer nobody
+ * asks for (rx NULL): that acknowledge is read and dropped here, and so is
+ * whatever was left in the FIFO, or it would pass for the start of the
+ * next answer (the position read after a move came out wrong).
  */
 static int hdx_jccp_xfer(struct hdx_jccp *jccp, const u8 *tx, unsigned int txlen,
 			  u8 *rx, unsigned int rxlen, unsigned int timeout)
 {
-	unsigned long deadline = jiffies + msecs_to_jiffies(timeout);
+	u8 ack[HDX_JCCP_FRAME_MAX], stale[16];
+	bool want = rx != NULL;
+	unsigned long deadline;
 	unsigned int got = 0;
 	int ret;
 
+	if (!want) {
+		rx = ack;
+		rxlen = sizeof(ack);
+		timeout = min_t(unsigned int, timeout, HDX_JCCP_ACK_TIMEOUT);
+	}
+	deadline = jiffies + msecs_to_jiffies(timeout);
+
 	mutex_lock(&jccp->io_lock);
 	hdx_fpga_uart_port_claim(jccp->port);
+
+	while (hdx_fpga_uart_port_read(jccp->port, stale, sizeof(stale), 0) > 0)
+		;
 
 	ret = hdx_fpga_uart_port_write(jccp->port, tx, txlen);
 	if (ret < 0)
@@ -375,8 +399,13 @@ static int hdx_jccp_xfer(struct hdx_jccp *jccp, const u8 *tx, unsigned int txlen
 		if (!ret)
 			break;
 		got += ret;
+		if ((rx[0] & HDX_JCCP_FRAME_HDR) &&
+		    got >= (rx[0] & 0x7fu) + 1)
+			break;
 	}
 
+	if (!want)
+		got = 0;
 	ret = got;
 
 out:
@@ -396,7 +425,6 @@ static int hdx_jccp_command(struct hdx_jccp *jccp, u16 cmd, const u8 *data,
 {
 	u8 buf[HDX_JCCP_FRAME_MAX];
 	unsigned int framelen = hdx_jccp_build(buf, cmd, data, len);
-	int ret;
 
 	return hdx_jccp_xfer(jccp, buf, framelen, rx, rxlen,
 			     HDX_JCCP_CMD_TIMEOUT);
@@ -997,10 +1025,13 @@ static const struct v4l2_ctrl_ops hdx_jccp_ctrl_ops = {
 	.s_ctrl = hdx_jccp_s_ctrl,
 };
 
+#define HDX_JCCP_CTRL_LIVE	(V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE)
+
 static int hdx_jccp_ctrl_init(struct hdx_jccp *jccp)
 {
 	struct v4l2_ctrl_handler *hdl = &jccp->ctrl_handler;
 	struct v4l2_ctrl_config cfg;
+	struct v4l2_ctrl *pos;
 	unsigned int i;
 	int ret;
 
@@ -1008,12 +1039,25 @@ static int hdx_jccp_ctrl_init(struct hdx_jccp *jccp)
 	if (ret)
 		return ret;
 
-	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_PAN_ABSOLUTE,
-			  0, HDX_JCCP_PAN_MAX, 1, HDX_JCCP_PAN_MAX / 2);
-	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_TILT_ABSOLUTE,
-			  0, HDX_JCCP_TILT_MAX, 1, HDX_JCCP_TILT_MAX / 2);
-	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_ZOOM_ABSOLUTE,
-			  0, HDX_JCCP_ZOOM_MAX, 1, 0);
+	/*
+	 * The position (and the values below) are read from the camera every
+	 * time (g_volatile_ctrl): the joystick, the continuous moves and the
+	 * presets move it.  VOLATILE alone would make the framework skip
+	 * s_ctrl (it cannot compare with a cached value), so the controls that
+	 * are also written are EXECUTE_ON_WRITE too.
+	 */
+	pos = v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_PAN_ABSOLUTE,
+				0, HDX_JCCP_PAN_MAX, 1, HDX_JCCP_PAN_MAX / 2);
+	if (pos)
+		pos->flags |= HDX_JCCP_CTRL_LIVE;
+	pos = v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_TILT_ABSOLUTE,
+				0, HDX_JCCP_TILT_MAX, 1, HDX_JCCP_TILT_MAX / 2);
+	if (pos)
+		pos->flags |= HDX_JCCP_CTRL_LIVE;
+	pos = v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_ZOOM_ABSOLUTE,
+				0, HDX_JCCP_ZOOM_MAX, 1, 0);
+	if (pos)
+		pos->flags |= HDX_JCCP_CTRL_LIVE;
 	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_PAN_SPEED,
 			  1, HDX_JCCP_SPEED_MAX, 1, 1);
 	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_TILT_SPEED,
@@ -1058,6 +1102,7 @@ static int hdx_jccp_ctrl_init(struct hdx_jccp *jccp)
 		cfg.max = vc->max;
 		cfg.step = 1;
 		cfg.def = vc->def;
+		cfg.flags = HDX_JCCP_CTRL_LIVE;
 		v4l2_ctrl_new_custom(hdl, &cfg, NULL);
 	}
 
