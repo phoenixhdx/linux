@@ -142,6 +142,7 @@ struct hdx_tm_ctl;
  */
 struct hdx_tm_stream {
 	struct hdx_tm *chip;
+	int player;			/* the WavPlayer (0..2) = the substream */
 	struct snd_pcm_substream *substream;
 	struct delayed_work work;
 	bool running;
@@ -208,7 +209,7 @@ struct hdx_tm {
 
 	u32 as_handle, as_cookie;	/* AudioSubsys */
 	u32 wav_handle[NUM_WAVPLAYERS], wav_cookie;
-	struct hdx_tm_stream play;
+	struct hdx_tm_stream play[NUM_WAVPLAYERS];	/* one per substream */
 
 	/* the codec chain of the DSP [doc 32 §3.4] */
 	u32 acm_handle;			/* ACMpnx (the AudioCodecMan) */

@@ -20,6 +20,12 @@
  *    16 bit little-endian PCM, the two channels one after the other
  *    (planar) for stereo, with a PacketDescT whose audio.flag is 1.
  *
+ * The three WavPlayers of the DSP are the three substreams of the playback:
+ * the DSP mixes them in SpkWavMix (and so they are all in the reference of
+ * the echo canceller), so the conference, the PC (hdx-bridge) and the
+ * sounds of the room can play at the same time, each opening hw:N,0 and
+ * getting the next free substream.
+ *
  * The DSP is the clock: the pointer of the PCM moves when it asks for data.
  * The volumes are configuration items of the firmware (speakervolumeraw0/1,
  * lineoutlevel, vcrdvdoutlevel, vcrdvdouton, soundeffectsvolume), which the
@@ -268,7 +274,7 @@ static int hdx_tm_audio_init(struct hdx_tm *chip)
 }
 
 /* -------------------------------------------------------------------- */
-/* the playback: WavPlayer 0                                             */
+/* the playback: one substream per WavPlayer                            */
 
 static const struct snd_pcm_hardware hdx_tm_playback_hw = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
@@ -295,8 +301,8 @@ static int hdx_tm_chain(struct hdx_tm_stream *s, unsigned int rate, bool open)
 	if (s->chain_open == open && (!open || s->chain_rate == rate))
 		return 0;
 	if (s->chain_open && open)
-		hdx_tm_api(s->chip, AS_WAV_CHAIN_SETUP, 0, s->chain_rate, 0, NULL, 0);
-	ret = hdx_tm_api(s->chip, AS_WAV_CHAIN_SETUP, 0, rate, open, NULL, 0);
+		hdx_tm_api(s->chip, AS_WAV_CHAIN_SETUP, s->player, s->chain_rate, 0, NULL, 0);
+	ret = hdx_tm_api(s->chip, AS_WAV_CHAIN_SETUP, s->player, rate, open, NULL, 0);
 	if (ret)
 		return -EIO;
 	s->chain_open = open;
@@ -342,7 +348,7 @@ static int hdx_tm_send_buf(struct hdx_tm_stream *s, struct snd_pcm_runtime *rt,
 	/* PacketDescT.audio.flag: 1 = stereo (planar) */
 	d[0xac / 4] = cpu_to_be32(ch == 2);
 
-	return tm1700_send_input(chip->tm, chip->wav_handle[0], d, sizeof(d),
+	return tm1700_send_input(chip->tm, chip->wav_handle[s->player], d, sizeof(d),
 				 s->buf, WAV_HDR_SPACE + bytes);
 }
 
@@ -359,7 +365,7 @@ static void hdx_tm_play_work(struct work_struct *w)
 		return;
 	rt = ss->runtime;
 
-	ret = hdx_tm_api(s->chip, AS_NUM_WAV_BUF, 0, 0, 0, res, sizeof(res));
+	ret = hdx_tm_api(s->chip, AS_NUM_WAV_BUF, s->player, 0, 0, res, sizeof(res));
 	if (ret == 0 && kstrtoint(strim(res), 10, &n))
 		n = 0;
 	n = clamp(n, 0, MAX_BUFS_PER_TICK);
@@ -405,24 +411,24 @@ static int hdx_tm_play_open(struct snd_pcm_substream *ss)
 	ret = snd_pcm_hw_constraint_minmax(rt, SNDRV_PCM_HW_PARAM_PERIOD_TIME, 10000, UINT_MAX);
 	if (ret < 0)
 		return ret;
-	chip->play.substream = ss;
+	chip->play[ss->number].substream = ss;
 	return 0;
 }
 
 static int hdx_tm_play_close(struct snd_pcm_substream *ss)
 {
-	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
+	struct hdx_tm_stream *s = &((struct hdx_tm *)snd_pcm_substream_chip(ss))->play[ss->number];
 
-	WRITE_ONCE(chip->play.running, false);
-	cancel_delayed_work_sync(&chip->play.work);
-	chip->play.substream = NULL;
+	WRITE_ONCE(s->running, false);
+	cancel_delayed_work_sync(&s->work);
+	s->substream = NULL;
 	return 0;
 }
 
 static int hdx_tm_play_prepare(struct snd_pcm_substream *ss)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
-	struct hdx_tm_stream *s = &chip->play;
+	struct hdx_tm_stream *s = &chip->play[ss->number];
 	struct snd_pcm_runtime *rt = ss->runtime;
 	int ret;
 
@@ -442,11 +448,12 @@ static int hdx_tm_play_prepare(struct snd_pcm_substream *ss)
 static int hdx_tm_play_hw_free(struct snd_pcm_substream *ss)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
+	struct hdx_tm_stream *s = &chip->play[ss->number];
 
-	WRITE_ONCE(chip->play.running, false);
-	cancel_delayed_work_sync(&chip->play.work);
+	WRITE_ONCE(s->running, false);
+	cancel_delayed_work_sync(&s->work);
 	mutex_lock(&chip->lock);
-	hdx_tm_chain(&chip->play, chip->play.chain_rate, false);
+	hdx_tm_chain(s, s->chain_rate, false);
 	mutex_unlock(&chip->lock);
 	return 0;
 }
@@ -454,16 +461,17 @@ static int hdx_tm_play_hw_free(struct snd_pcm_substream *ss)
 static int hdx_tm_play_trigger(struct snd_pcm_substream *ss, int cmd)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
+	struct hdx_tm_stream *s = &chip->play[ss->number];
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		WRITE_ONCE(chip->play.running, true);
-		queue_delayed_work(chip->wq, &chip->play.work, 0);
+		WRITE_ONCE(s->running, true);
+		queue_delayed_work(chip->wq, &s->work, 0);
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		WRITE_ONCE(chip->play.running, false);
+		WRITE_ONCE(s->running, false);
 		return 0;
 	default:
 		return -EINVAL;
@@ -474,7 +482,7 @@ static snd_pcm_uframes_t hdx_tm_play_pointer(struct snd_pcm_substream *ss)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
 
-	return READ_ONCE(chip->play.hw_ptr) % ss->runtime->buffer_size;
+	return READ_ONCE(chip->play[ss->number].hw_ptr) % ss->runtime->buffer_size;
 }
 
 static const struct snd_pcm_ops hdx_tm_playback_ops = {
@@ -666,11 +674,18 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 	chip->card = card;
 	chip->tm = tm1700_get(dev);
 	mutex_init(&chip->lock);
-	chip->play.chip = chip;
-	INIT_DELAYED_WORK(&chip->play.work, hdx_tm_play_work);
-	chip->play.buf = devm_kzalloc(dev, WAV_HDR_SPACE + WAV_BUF_LEN, GFP_KERNEL);
+	for (i = 0; i < NUM_WAVPLAYERS; i++) {
+		struct hdx_tm_stream *s = &chip->play[i];
+
+		s->chip = chip;
+		s->player = i;
+		INIT_DELAYED_WORK(&s->work, hdx_tm_play_work);
+		s->buf = devm_kzalloc(dev, WAV_HDR_SPACE + WAV_BUF_LEN, GFP_KERNEL);
+		if (!s->buf)
+			return -ENOMEM;
+	}
 	chip->wq = alloc_ordered_workqueue("hdx-tm-pcm", WQ_HIGHPRI);
-	if (!chip->play.buf || !chip->wq)
+	if (!chip->wq)
 		return -ENOMEM;
 
 	ret = hdx_tm_audio_init(chip);
@@ -684,8 +699,8 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 	strscpy(card->longname, "Polycom HDX audio (TriMedia TM1700)", sizeof(card->longname));
 	strscpy(card->mixername, "TriMedia", sizeof(card->mixername));
 
-	/* playback: WavPlayer 0; capture: the IPS tap (snd-hdx-trimedia-mic.c) */
-	ret = snd_pcm_new(card, "HDX TriMedia", 0, 1, 1, &chip->pcm);
+	/* playback: the WavPlayers; capture: the IPS tap (snd-hdx-trimedia-mic.c) */
+	ret = snd_pcm_new(card, "HDX TriMedia", 0, NUM_WAVPLAYERS, 1, &chip->pcm);
 	if (ret)
 		goto err;
 	chip->pcm->private_data = chip;
@@ -761,8 +776,10 @@ static void hdx_tm_remove(struct auxiliary_device *adev)
 	int i;
 
 	snd_card_disconnect(chip->card);
-	WRITE_ONCE(chip->play.running, false);
-	cancel_delayed_work_sync(&chip->play.work);
+	for (i = 0; i < NUM_WAVPLAYERS; i++) {
+		WRITE_ONCE(chip->play[i].running, false);
+		cancel_delayed_work_sync(&chip->play[i].work);
+	}
 	destroy_workqueue(chip->wq);
 	/* the character devices, before the tm cookies */
 	hdx_tm_ctl_remove(chip);
