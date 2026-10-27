@@ -50,15 +50,23 @@ enum {
 	AS_MUTE_CODEC		= 37,	/* eMuteCodec */
 	AS_TIME_DIFF		= 35,	/* eAudManAudSubSysTimeDiff */
 	AS_MAX_CODEC_NUM		= 43,	/* eMaxAudioCodecNum */
-	/* the events the DSP sends (CallCallbacks) [doc 32 §3.3] */
+	AS_DTMF			= 25,	/* eDTMF */
+	/*
+	 * The 13 events the DSP sends (CallCallbacks; AS_TIME_DIFF above is
+	 * the 13th, the clock query) [re/out/avc-audio/remmsg-config.c:
+	 * 564-728 (AudManCallback, DeferedAudManAPICall); doc 33f §4.1].
+	 */
 	AS_EV_MIC_MUTE		= 7,	/* eAudioMuteChange */
 	AS_EV_DOM_SPEAKER		= 8,	/* eDominantSpeakerChange */
+	AS_EV_POTS_SETUP		= 17,	/* ePotsAudioSetup */
 	AS_EV_AUDIO_METER		= 22,	/* eAudioMeter */
 	AS_EV_MIC_METER		= 23,	/* eMicMeter */
 	AS_EV_MIC_MAX		= 30,	/* eMicMaxNotify */
 	AS_EV_AUDIO_MODE		= 31,	/* eAudioModeChange */
+	AS_EV_PGA_SET		= 34,	/* eAudioPGASet */
 	AS_EV_HAWKEYE		= 38,	/* eHawkEyeDetect */
 	AS_EV_TRACE_DUMP		= 40,	/* eAudioExecTraceDump */
+	AS_EV_MICPOD_DATA		= 44,	/* eMicPodTrackingData */
 	AS_EV_MIC_STATE		= 10000,	/* eMicStateChangeNotify */
 };
 

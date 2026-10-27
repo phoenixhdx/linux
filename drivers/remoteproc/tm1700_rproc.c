@@ -125,6 +125,7 @@ struct tm_cookie {
 	u32 cookie;
 	tm1700_input_fn input;
 	tm1700_event_fn event;
+	tm1700_raw_event_fn raw;	/* binary CallCallbacks (CLink2) */
 	void *priv;
 };
 
@@ -133,6 +134,14 @@ struct tm_cfg {
 	int inst;
 	char name[32];
 	char value[64];
+};
+
+/* an item the DSP asked for and the host does not know (debugfs "config") */
+struct tm_cfg_miss {
+	struct list_head node;
+	int inst;
+	unsigned int count;
+	char name[40];
 };
 
 struct tm_log {
@@ -175,6 +184,7 @@ struct tm1700 {
 
 	struct mutex cfg_lock;
 	struct list_head cfg;
+	struct list_head cfg_miss;	/* asked but unknown (cfg_lock) */
 	u32 remmsg_handle, remmsg_cookie;
 
 	struct auxiliary_device *adev;
@@ -190,6 +200,7 @@ struct tm1700 {
 	 * epoll loop and republishes them as audio.* events [doc 28].
 	 */
 	struct kobject ev_kobj;
+	struct kset *ev_kset;
 };
 
 static void tm_ev_kobj_release(struct kobject *kobj)
@@ -199,6 +210,23 @@ static void tm_ev_kobj_release(struct kobject *kobj)
 
 static struct kobj_type tm_ev_ktype = {
 	.release = tm_ev_kobj_release,
+};
+
+/*
+ * The kset of the events kobject.  Without one, kobject_uevent() takes the
+ * kset of the PCI device (devices_kset), whose filter only lets real
+ * struct devices through (dev_uevent_filter, drivers/base/core.c): every
+ * HDX_TM_EVENT was silently dropped.  With its own kset and no filter the
+ * uevent goes out, still as SUBSYSTEM=devices, which is what hdxd listens
+ * to (tools/hdxd/src/hotplug.c, cls_trimedia.c tm_match).
+ */
+static const char *tm_ev_uevent_name(const struct kobject *kobj)
+{
+	return "devices";
+}
+
+static const struct kset_uevent_ops tm_ev_uevent_ops = {
+	.name = tm_ev_uevent_name,
 };
 
 /* -------------------------------------------------------------------- */
@@ -812,6 +840,31 @@ void tm1700_set_event_handler(struct tm1700 *tm, u32 cookie,
 EXPORT_SYMBOL_GPL(tm1700_set_event_handler);
 
 /**
+ * tm1700_set_raw_event_handler - the handler of a BINARY CallCallbacks
+ *
+ * For the modules whose DSP side packs the callback struct raw instead of
+ * printing it (CLink2CallCallbacksProxyClient [re/out/avc-audio/
+ * control-map.c:233-271]): the transport hands @fn the funcIndex and the
+ * struct as they came, without the text parse of tm1700_set_event_handler.
+ */
+void tm1700_set_raw_event_handler(struct tm1700 *tm, u32 cookie,
+				  tm1700_raw_event_fn fn, void *priv)
+{
+	struct tm_cookie *c;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tm->lock, flags);
+	list_for_each_entry(c, &tm->cookies, node) {
+		if (c->cookie == cookie) {
+			c->raw = fn;
+			c->priv = priv;
+		}
+	}
+	spin_unlock_irqrestore(&tm->lock, flags);
+}
+EXPORT_SYMBOL_GPL(tm1700_set_raw_event_handler);
+
+/**
  * tm1700_mod_create - ModClone() of a module on the DSP
  *
  * "ProxyAllocMod <cookie> <name> <inst>" and "Init <name> <inst> 0"
@@ -953,16 +1006,17 @@ EXPORT_SYMBOL_GPL(tm1700_config_set);
  */
 int tm1700_emit_event(struct tm1700 *tm, const char *event, const char *fmt, ...)
 {
-	char data[160];
-	char *envp[3];
+	char *envp[3], *data;
 	va_list ap;
 
+	/* no fixed buffer: the CLink2 events carry strings and hex dumps */
 	va_start(ap, fmt);
-	vsnprintf(data, sizeof(data), fmt, ap);
+	data = kvasprintf(GFP_KERNEL, fmt, ap);
 	va_end(ap);
 
 	envp[0] = kasprintf(GFP_KERNEL, "HDX_TM_EVENT=%s", event);
-	envp[1] = kasprintf(GFP_KERNEL, "HDX_TM_DATA=%s", data);
+	envp[1] = data ? kasprintf(GFP_KERNEL, "HDX_TM_DATA=%s", data) : NULL;
+	kfree(data);
 	if (!envp[0] || !envp[1]) {
 		kfree(envp[0]);
 		kfree(envp[1]);
@@ -979,10 +1033,45 @@ int tm1700_emit_event(struct tm1700 *tm, const char *event, const char *fmt, ...
 EXPORT_SYMBOL_GPL(tm1700_emit_event);
 
 /*
+ * Remember an item the DSP asked for and the host does not know, for the
+ * debugfs "config" file (which items the firmware really reads, doc 33f
+ * §11 #3).  Called with cfg_lock held.
+ */
+static void tm_cfg_note_miss(struct tm1700 *tm, const char *name, int inst)
+{
+	struct tm_cfg_miss *m;
+
+	list_for_each_entry(m, &tm->cfg_miss, node) {
+		if (m->inst == inst && !strcmp(m->name, name)) {
+			m->count++;
+			return;
+		}
+	}
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return;
+	strscpy(m->name, name, sizeof(m->name));
+	m->inst = inst;
+	m->count = 1;
+	list_add_tail(&m->node, &tm->cfg_miss);
+}
+
+/*
  * SendCmd from the DSP: RemMsgSendCmdProxyServer + MsgSendCmd of avc.  The
  * slave asks "config <name> <inst>" and waits (3 s) for SendRsp with
  * "config <name> <inst> <value>" [re/out/avc-audio/remmsg-config.c:208-320,
  * 347-400].
+ *
+ * Every request with a notify function is answered AT ONCE, known or not:
+ * for an item the host does not have, avc's ConfigCmd returns the
+ * kItemNotFound of ConfigRead and MsgSendCmd hands it to the notify with an
+ * empty string (DeferredNotify) [re/out/avc-audio/config-cmd.c:36-44,
+ * 254-266, 343-410], so the slave gets "SendRsp -25 <notify> <ud> " and
+ * reads the item as empty instead of waiting the 3 s of ConfigStoreReadEx.
+ * That covers the ~40 items a0.image registers callbacks for and that have
+ * no .choice file (mictype0..9, micversion*, audiosleepmute,
+ * rabbiteyestatus, ...: doc 33f §2.3); they are listed in debugfs "config".
+ * The same goes for any other shell command the slave sends to the master.
  */
 static int tm_serve_sendcmd(struct tm1700 *tm, const char *args, char *res, size_t len)
 {
@@ -1000,6 +1089,8 @@ static int tm_serve_sendcmd(struct tm1700 *tm, const char *args, char *res, size
 		if (c) {
 			scnprintf(rsp, sizeof(rsp), "config %s %d %s", name, c->inst, c->value);
 			err = TM1700_OK;
+		} else {
+			tm_cfg_note_miss(tm, name, nargs == 3 ? inst : 0);
 		}
 		mutex_unlock(&tm->cfg_lock);
 		dev_dbg(&tm->pdev->dev, "the DSP reads config %s[%d]: %s\n", name, inst,
@@ -1024,7 +1115,23 @@ static struct tm_cookie *tm_cookie_find(struct tm1700 *tm, u32 cookie)
 	return NULL;
 }
 
-static void tm_rx_ctl_msg(struct tm1700 *tm, char *msg)
+/*
+ * A binary CallCallbacks: "CallCallbacks %x " (the host cookie), the NUL of
+ * the sprintf padded to a word, the u32 funcIndex and the struct, the
+ * words in the byte order of the DSP.  CLink2CallCallbacksProxyClient
+ * builds it like this [re/out/avc-audio/control-map.c:259-266] and the
+ * server reads the funcIndex at word 1 and the struct from word 2 of what
+ * follows the text [control-map.c:300-304]; @p points there.
+ */
+static void tm_rx_raw_event(tm1700_raw_event_fn fn, void *priv,
+			    const u8 *p, size_t len)
+{
+	if (len < 8)
+		return;
+	fn(priv, get_unaligned_le32(p + 4), p + 8, len - 8);
+}
+
+static void tm_rx_ctl_msg(struct tm1700 *tm, char *msg, size_t len)
 {
 	char kind[8], func[64], res[160];
 	u32 tag, handle;
@@ -1059,20 +1166,26 @@ static void tm_rx_ctl_msg(struct tm1700 *tm, char *msg)
 		/* events: fire and forget [framework.c:795-805] */
 		int a[7] = { 0 };
 		tm1700_event_fn fn = NULL;
+		tm1700_raw_event_fn raw = NULL;
 		void *priv = NULL;
 
-		if (sscanf(msg + pos, "%d %d %d %d %d %d %d", &a[0], &a[1], &a[2], &a[3],
-			   &a[4], &a[5], &a[6]) < 2)
-			return;
 		spin_lock_irqsave(&tm->lock, flags);
 		c = tm_cookie_find(tm, handle);
 		if (c) {
 			fn = c->event;
+			raw = c->raw;
 			priv = c->priv;
 		}
 		spin_unlock_irqrestore(&tm->lock, flags);
-		if (fn)
-			fn(priv, a[0], &a[1]);
+		if (raw) {
+			if (len > pos)
+				tm_rx_raw_event(raw, priv, (const u8 *)msg + pos, len - pos);
+			return;
+		}
+		if (!fn || sscanf(msg + pos, "%d %d %d %d %d %d %d", &a[0], &a[1], &a[2],
+				  &a[3], &a[4], &a[5], &a[6]) < 2)
+			return;
+		fn(priv, a[0], &a[1]);
 		return;
 	}
 	if (!strcmp(func, "ProxyReturnBuf"))
@@ -1115,7 +1228,7 @@ static void tm_rx_ctl(struct tm1700 *tm)
 		*(__le32 *)(tm->hctl + 0x80) = cpu_to_le32(tm->hctl_rd);
 		tm->msgs_rx++;
 		tm_log(tm, '<', msg, len);
-		tm_rx_ctl_msg(tm, msg);
+		tm_rx_ctl_msg(tm, msg, len);
 	}
 }
 
@@ -1270,6 +1383,24 @@ static int tm_ipc_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(tm_ipc);
 
+/* the configuration the host answers, and what the DSP asked and was not there */
+static int tm_config_show(struct seq_file *s, void *unused)
+{
+	struct tm1700 *tm = s->private;
+	struct tm_cfg_miss *m;
+	struct tm_cfg *c;
+
+	mutex_lock(&tm->cfg_lock);
+	list_for_each_entry(c, &tm->cfg, node)
+		seq_printf(s, "%s %d %s\n", c->name, c->inst, c->value);
+	list_for_each_entry(m, &tm->cfg_miss, node)
+		seq_printf(s, "# asked, unknown (answered %d at once): %s %d x%u\n",
+			   TM1700_ENOTFOUND, m->name, m->inst, m->count);
+	mutex_unlock(&tm->cfg_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tm_config);
+
 /* TMTraceDump of avc: the trace ring of the DSP [re/out/avc-audio/wavplayer.c:537] */
 static int tm_trace_show(struct seq_file *s, void *unused)
 {
@@ -1319,6 +1450,7 @@ static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	INIT_LIST_HEAD(&tm->pending);
 	INIT_LIST_HEAD(&tm->cookies);
 	INIT_LIST_HEAD(&tm->cfg);
+	INIT_LIST_HEAD(&tm->cfg_miss);
 	init_waitqueue_head(&tm->rings_wait);
 	INIT_DELAYED_WORK(&tm->poll, tm_poll);
 	INIT_WORK(&tm->bringup, tm_bringup);
@@ -1344,13 +1476,17 @@ static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_set_drvdata(pdev, tm);
 
 	/* the kobject that emits the audio events as uevents (doc 28) */
+	tm->ev_kset = kset_create_and_add("tm1700_kset", &tm_ev_uevent_ops,
+					  &pdev->dev.kobj);
 	kobject_init(&tm->ev_kobj, &tm_ev_ktype);
-	if (kobject_add(&tm->ev_kobj, &pdev->dev.kobj, "tm1700_events"))
+	tm->ev_kobj.kset = tm->ev_kset;
+	if (!tm->ev_kset || kobject_add(&tm->ev_kobj, &pdev->dev.kobj, "tm1700_events"))
 		dev_warn(dev, "could not add the events kobject\n");
 
 	tm->dbg = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("ipc", 0400, tm->dbg, tm, &tm_ipc_fops);
 	debugfs_create_file("trace", 0400, tm->dbg, tm, &tm_trace_fops);
+	debugfs_create_file("config", 0400, tm->dbg, tm, &tm_config_fops);
 
 	ret = devm_rproc_add(dev, rproc);
 	if (ret) {
@@ -1365,17 +1501,21 @@ static void tm1700_remove(struct pci_dev *pdev)
 	struct tm1700 *tm = pci_get_drvdata(pdev);
 	struct tm_cookie *c, *ct;
 	struct tm_cfg *f, *ft;
+	struct tm_cfg_miss *m, *mt;
 
 	/* devm_rproc_add() undoes itself after this: stop the DSP now */
 	if (tm->rproc->state == RPROC_RUNNING)
 		rproc_shutdown(tm->rproc);
 	kobject_put(&tm->ev_kobj);
+	kset_unregister(tm->ev_kset);
 	debugfs_remove_recursive(tm->dbg);
 	destroy_workqueue(tm->wq);
 	list_for_each_entry_safe(c, ct, &tm->cookies, node)
 		kfree(c);
 	list_for_each_entry_safe(f, ft, &tm->cfg, node)
 		kfree(f);
+	list_for_each_entry_safe(m, mt, &tm->cfg_miss, node)
+		kfree(m);
 }
 
 static const struct pci_device_id tm1700_ids[] = {

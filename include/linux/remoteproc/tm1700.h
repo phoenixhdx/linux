@@ -39,6 +39,16 @@ typedef void (*tm1700_input_fn)(void *priv, const void *desc, size_t desc_len,
 /* An event of the audio subsystem of the DSP (AudioSubsys "CallCallbacks") */
 typedef void (*tm1700_event_fn)(void *priv, u32 func, const int args[6]);
 
+/*
+ * A BINARY event: the "CallCallbacks" of the modules whose proxy client
+ * packs the callback struct raw (CLink2CallCallbacksProxyClient:
+ * "CallCallbacks %x " + u32 funcIndex + the struct, sent with ProxyCallRaw
+ * [re/out/avc-audio/control-map.c:233-271]).  @args is the struct in the
+ * byte order of the DSP (little-endian words), @len its length.
+ */
+typedef void (*tm1700_raw_event_fn)(void *priv, u32 func, const void *args,
+				    size_t len);
+
 struct tm1700 *tm1700_get(struct device *aux_dev);
 
 int tm1700_call(struct tm1700 *tm, int prio, u32 handle, const char *func,
@@ -55,6 +65,8 @@ u32 tm1700_new_cookie(struct tm1700 *tm, tm1700_input_fn fn, void *priv);
 void tm1700_del_cookie(struct tm1700 *tm, u32 cookie);
 void tm1700_set_event_handler(struct tm1700 *tm, u32 cookie,
 			      tm1700_event_fn fn, void *priv);
+void tm1700_set_raw_event_handler(struct tm1700 *tm, u32 cookie,
+				  tm1700_raw_event_fn fn, void *priv);
 
 int tm1700_config_set(struct tm1700 *tm, const char *name, int inst,
 		      const char *value);

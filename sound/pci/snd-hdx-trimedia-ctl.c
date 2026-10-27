@@ -14,7 +14,10 @@
  * [re/out/avc-audio/dwarf1.txt:1] is exposed here, as a single generic
  * ioctl (HDX_TM_CTL_IOC_OP) that sends
  *
- *     "ApiReceive <op> <a0> <a1> <a2> <a3>"
+ *     "ApiReceive <op> <a0> <a1> <a2> <a3> 0"
+ *
+ * and one for eDTMF (HDX_TM_CTL_IOC_DTMF), whose levels are floats and
+ * whose fifth argument (a4, the where) the generic op cannot set.
  *
  * to the AudioSubsys handle (chip->as_handle), the same proxy format the
  * codec path uses [re/out/avc-audio/audio1.c:3396 (AudSysApiReceiveProxyClient);
@@ -32,9 +35,10 @@
  *                        channel: [u16 BE flow][samples], audio1.c:1327-1380).
  * 10  eTalkerStateChange   a0..a3 = the talker state change; no factory call
  *                        traced (the index is valid per dwarf1.txt:1).
- * 11  eCamTrackSetup       the factory treats it as a NOTIFY: on reception
- *                        it opens the POTS data channels (POTSEncodeData /
- *                        POTSDecodeData) [remmsg-config.c:617-623].
+ * 11  eCamTrackSetup       a0..a3 = unknown; no factory call traced.  (The
+ *                        "case 0x11" of DeferedAudManAPICall that opens the
+ *                        POTS data channels is 0x11 = 17, ePotsAudioSetup,
+ *                        not 11 [remmsg-config.c:617-623; doc 33f §4.1].)
  * 12  eCamTrackStartStop  a0 = start/stop of the camera tracking; no factory
  *                        call traced.
  * 13  eCamTrackCalibDone  a0 = the calibration done flag; no factory call
@@ -44,9 +48,6 @@
  * 15  ePresetChangeNotify camera preset change notify; no factory call
  *                        traced.
  * 16  ePresetClearNotify  camera preset clear notify; no factory call traced.
- * 17  ePotsAudioSetup     a0 = the POTS (telephone line) audio setup flags;
- *                        the POTS path of the factory uses the MWM setup
- *                        below [audio1.c:1968, 1723, 1476, 1562].
  * 18  ePotsOutMWMSetup    a0 = the packed POTS encoder setup
  *                        (flags | 0x2060) [audio1.c:1968 (AudioMan
  *                        GetEncoderOfType)].
@@ -65,16 +66,21 @@
  * 24  eTestTone           a0 = 1 on / 0 off / 2 toggle, a1 = 1 left / 2
  *                        right [remmsg-config.c:803-843 (ToneCmd)].
  * 25  eDTMF               a0 = the DTMF digit (ASCII '0'-'9', '*', '#'),
- *                        a1 = the first tone parameter (default
- *                        DAT_108b9554), a2 = the second tone parameter
- *                        (default DAT_108b9558), a3 = the duration in ms
- *                        (default 0x78 = 120); the 5th argument of the API
- *                        (the where, CSAudioWhere) is 0 [remmsg-config.c:
- *                        853-889 (DTMFCmd); audio1.c:4290 (csAudioPlayDTMF)
- *                        sends a1 = a2 = 2].
- * 26  eDTMFOff            a0 = the where (CSAudioWhere); stops the DTMF
- *                        tone.  No factory call traced (the eDTMF of the
- *                        factory is self-limiting: the duration of a3).
+ *                        a1 = lev0 and a2 = lev1 as the BITS of a float
+ *                        (DTMFCmd scans them with "%f" into an int: its
+ *                        defaults DAT_108b9554/9558 are 2.0 = 0x40000000
+ *                        and 1.6 = 0x3fcccccd [gdb-control-map.txt, x/2fw
+ *                        0x108b9554]; csAudioPlayDTMF's "DTMF %c 2 2 %d %d"
+ *                        goes through the same "%f": 2.0, not the integer
+ *                        2, which the DSP would take as a level of ~3e-45),
+ *                        a3 = the duration in ms (default 0x78 = 120), a4 =
+ *                        CSAudioWhere (0 near and far end, 1 near only)
+ *                        [remmsg-config.c:853-889 (DTMFCmd); audio1.c:
+ *                        4265-4300 (csAudioPlayDTMF)].  The generic op sends
+ *                        a4 = 0; HDX_TM_CTL_IOC_DTMF fills the defaults and
+ *                        a4 (hdx_tm_ctl_dtmf).
+ * 26  eDTMFOff            no arguments; stops the DTMF tone ("potscal
+ *                        toneoff", StopRemoteDtmf [control-map.c:127-140]).
  * 27  eGetAudioStats      a0..a3 = 0; the answer carries the audio stats
  *                        in the "<resto>" [remmsg-config.c:1047-1052
  *                        (ReportAudioStats)].
@@ -88,22 +94,12 @@
  * 29  eShowAudioCallMix   a0..a3 = 0; the answer carries the current call
  *                        mix [remmsg-config.c:991 (SetAudioCallMixCmd)].
  * 32  eSetRxLipSyncDelay  a0 = the decoder slot (the proxyDataChanIndex),
- *                        a1 = the delay in ms [audio1.c:2749-2752
- *                        (AudioManSetDelay); doc 32 §6].
- * 33  eSetTxLipSyncDelay  a0 = the encoder slot (the proxyDataChanIndex),
- *                        a1 = the delay in ms [audio1.c:2755-2756
- *                        (AudioManSetDelay)].
- * 34  eAudioPGASet        a0 = the PGA gain; the factory also receives it
- *                        as a NOTIFY (the DSP reports the gain: a float in
- *                        a0 and the UInt16 left/right gains at &a0+2, and
- *                        the host applies them to the SPI on the
- *                        Roosevelt) [remmsg-config.c:693-709 (Defered
- *                        AudManAPICall 0x22)].
- * 35  eAudManAudSubSysTimeDiff  a0 = the host time in ms (the answer to
- *                        the clock query of the DSP); the main path
- *                        already answers it in its event handler
- *                        [snd-hdx-trimedia-main.c hdx_tm_event;
- *                        remmsg-config.c:576-584 (AudManCallback)].
+ *                        a1 = an ADJUSTMENT in ms (signed, relative to the
+ *                        current latency; the DSP clamps the result to
+ *                        [0, max]) [audio1.c:23-87 (AdjustRxLipSync),
+ *                        2749-2752 (AudioManSetDelay); doc 33f §3].
+ * 33  eSetTxLipSyncDelay  a0 = the encoder slot, a1 = an adjustment in ms
+ *                        [audio1.c:88-160, 2755-2756].
  * 36  eAudioPosition      a0 = -1 for all the decoders or the
  *                        proxyDataChanIndex of one, a1 = the position,
  *                        a2 = the flag [audio1.c:3095-3123 (AudioSet
@@ -116,23 +112,30 @@
  *                        ACMpnx.AudioCodecApiCallIn(0x2a, on/off, 0, 0, 0,
  *                        0) [audio1.c:787]; the ApiReceive form is not
  *                        traced.
- * 44  eMicPodTrackingData the factory treats it as a NOTIFY: the DSP sends
- *                        the mic pod tracking data and the host forwards it
- *                        to the camera [remmsg-config.c:711-716 (Defered
- *                        AudManAPICall 0x2c)].
  *
- * The 9 inbound events are NOT ops: they arrive as uevents (HDX_TM_EVENT)
- * from the event handler of the main path [snd-hdx-trimedia-main.c hdx_tm_
- * event; doc 32 §3.3] and are rejected here:
+ * The 13 inbound events are NOT ops: they arrive from the DSP through
+ * CallCallbacks and the event handler of the main path publishes them as
+ * uevents (HDX_TM_EVENT) or, for the clock query, answers them
+ * [snd-hdx-trimedia-main.c hdx_tm_event; remmsg-config.c:564-728
+ * (AudManCallback, DeferedAudManAPICall); doc 33f §4.1].  They are
+ * rejected here:
  *
  *   7  eAudioMuteChange       (MIC_MUTE)
  *   8  eDominantSpeakerChange (DOM_SPEAKER)
+ *  17  ePotsAudioSetup        (POTS_SETUP; avc opens POTSEncodeData /
+ *                             POTSDecodeData, case 0x11 [:617-623])
  *  22  eAudioMeter            (AUDIO_METER)
- *  23  eMicMeter             (MIC_METER)
- *  30  eMicMaxNotify         (MIC_MAX)
- *  31  eAudioModeChange      (AUDIO_MODE)
- *  38  eHawkEyeDetect        (HAWKEYE)
- *  40  eAudioExecTraceDump   (TRACE_DUMP)
+ *  23  eMicMeter              (MIC_METER)
+ *  30  eMicMaxNotify          (MIC_MAX)
+ *  31  eAudioModeChange       (AUDIO_MODE)
+ *  34  eAudioPGASet           (PGA_SET; dB = a0 * 0.5 - 95.5, applied by
+ *                             avc only on the HDX 9000 [:693-709])
+ *  35  eAudManAudSubSysTimeDiff (the clock query: answered by the main
+ *                             path with hdx_st_now_ms() [:576-584])
+ *  38  eHawkEyeDetect         (HAWKEYE)
+ *  40  eAudioExecTraceDump    (TRACE_DUMP)
+ *  44  eMicPodTrackingData    (MICPOD_DATA; 12 bytes avc forwards to the
+ *                             EagleEye Director [:711-717])
  * 10000 eMicStateChangeNotify (MIC_STATE)
  *
  * (eAudioMeter / eMicMeter are also used by the factory as queries —
@@ -146,6 +149,7 @@
 #include <linux/ioctl.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 
 #include <uapi/linux/hdx_tm.h>
@@ -171,7 +175,7 @@ struct hdx_tm_ctl {
 /* the ioctl: the generic op of the AudioSubsys                          */
 
 /*
- * hdx_tm_ctl_is_event - whether @op is one of the 9 inbound events
+ * hdx_tm_ctl_is_event - whether @op is one of the 13 inbound events
  *
  * The events the DSP sends (the CallCallbacks of the AudioSubsys, published
  * as uevents by the main path [snd-hdx-trimedia-main.c hdx_tm_event; doc 32
@@ -187,12 +191,16 @@ static bool hdx_tm_ctl_is_event(unsigned int op)
 	switch (op) {
 	case AS_EV_MIC_MUTE:		/* 7 eAudioMuteChange */
 	case AS_EV_DOM_SPEAKER:		/* 8 eDominantSpeakerChange */
+	case AS_EV_POTS_SETUP:		/* 17 ePotsAudioSetup */
 	case AS_EV_AUDIO_METER:		/* 22 eAudioMeter */
 	case AS_EV_MIC_METER:		/* 23 eMicMeter */
 	case AS_EV_MIC_MAX:		/* 30 eMicMaxNotify */
 	case AS_EV_AUDIO_MODE:		/* 31 eAudioModeChange */
+	case AS_EV_PGA_SET:		/* 34 eAudioPGASet */
+	case AS_TIME_DIFF:		/* 35 eAudManAudSubSysTimeDiff */
 	case AS_EV_HAWKEYE:		/* 38 eHawkEyeDetect */
 	case AS_EV_TRACE_DUMP:		/* 40 eAudioExecTraceDump */
+	case AS_EV_MICPOD_DATA:		/* 44 eMicPodTrackingData */
 	case AS_EV_MIC_STATE:		/* 10000 eMicStateChangeNotify */
 		return true;
 	}
@@ -203,7 +211,7 @@ static bool hdx_tm_ctl_is_event(unsigned int op)
  * hdx_tm_ctl_op_valid - whether @op is a valid control op
  *
  * A valid op is an AudProxyAPIIndexT [dwarf1.txt:1] (0..44 or 10000) that
- * is not one of the 9 inbound events (hdx_tm_ctl_is_event).
+ * is not one of the 13 inbound events (hdx_tm_ctl_is_event).
  *
  * :param op: the AudProxyAPIIndexT
  * :type op: unsigned int
@@ -229,19 +237,49 @@ static bool hdx_tm_ctl_op_valid(unsigned int op)
  * :type chip: struct hdx_tm
  * :param op: the AudProxyAPIIndexT (the e* of the API)
  * :type op: u32
- * :param a0..a3: the four arguments of the API
- * :type a0..a3: u32
+ * :param a0..a4: the five arguments of the API
+ * :type a0..a4: u32
  * :returns: 0 on eErrorT == 0, the eErrorT (negative) otherwise
  * :rtype: int
  */
 static int hdx_tm_ctl_api(struct hdx_tm *chip, u32 op,
-			  u32 a0, u32 a1, u32 a2, u32 a3)
+			  u32 a0, u32 a1, u32 a2, u32 a3, u32 a4)
 {
 	/* tm1700_call() already parses the eErrorT (res gets only the rest) */
 	int err = tm1700_call(chip->tm, 0, chip->as_handle, "ApiReceive", NULL, 0,
-			"%u %u %u %u %u %u", op, a0, a1, a2, a3, 0);
+			"%u %u %u %u %u %u", op, a0, a1, a2, a3, a4);
 
 	return err > 0 ? -EIO : err;
+}
+
+/*
+ * hdx_tm_ctl_dtmf - eDTMF with the arguments of avc's DTMFCmd
+ *
+ * "ApiReceive 25 <digit> <lev0> <lev1> <duration> <where>", where lev0 and
+ * lev1 are the bits of a float (DTMFCmd scans them with "%f" into an int
+ * and passes the int on; its defaults are 2.0 = 0x40000000 and
+ * 1.6 = 0x3fcccccd) and the duration defaults to 120 ms
+ * [re/out/avc-audio/remmsg-config.c:853-889; gdb-control-map.txt, x/2fw
+ * 0x108b9554].  The kernel does no float arithmetic: userspace gives the
+ * bits, or 0 for the default.
+ *
+ * :param chip: the chip
+ * :type chip: struct hdx_tm
+ * :param d: the tone
+ * :type d: const struct hdx_tm_ctl_dtmf *
+ * :returns: 0 on eErrorT == 0, -EINVAL for a digit that is not a DTMF one,
+ *   the eErrorT (negative) otherwise
+ * :rtype: int
+ */
+static int hdx_tm_ctl_dtmf(struct hdx_tm *chip, const struct hdx_tm_ctl_dtmf *d)
+{
+	if (d->digit > 0x7f || !strchr("0123456789*#", d->digit) || !d->digit ||
+	    d->where > 1)
+		return -EINVAL;
+	return hdx_tm_ctl_api(chip, AS_DTMF, d->digit,
+			      d->lev0 ? d->lev0 : HDX_TM_DTMF_LEV0_DEFAULT,
+			      d->lev1 ? d->lev1 : HDX_TM_DTMF_LEV1_DEFAULT,
+			      d->duration ? d->duration : 120, d->where);
 }
 
 /*
@@ -250,7 +288,9 @@ static int hdx_tm_ctl_api(struct hdx_tm *chip, u32 op,
  *  - HDX_TM_CTL_IOC_OP (struct hdx_tm_ctl_op): forwards the op to the
  *    AudioSubsys (hdx_tm_ctl_api).  The op is validated against the
  *    AudProxyAPIIndexT table [dwarf1.txt:1] and the inbound events are
- *    rejected (they arrive as uevents, doc 32 §3.3).
+ *    rejected (they arrive as uevents, doc 33f §4.1).
+ *  - HDX_TM_CTL_IOC_DTMF (struct hdx_tm_ctl_dtmf): eDTMF with the float
+ *    levels and the where (hdx_tm_ctl_dtmf).
  *
  * :param filp: the open file
  * :type filp: struct file *
@@ -266,19 +306,29 @@ static long hdx_tm_ctl_ioctl(struct file *filp, unsigned int cmd,
 			     unsigned long arg)
 {
 	struct hdx_tm_ctl *ctl = filp->private_data;
+	struct hdx_tm_ctl_dtmf dtmf;
 	struct hdx_tm_ctl_op op;
 	int ret;
 
-	if (cmd != HDX_TM_CTL_IOC_OP)
-		return -ENOTTY;
-	if (copy_from_user(&op, (void __user *)arg, sizeof(op)))
-		return -EFAULT;
-	if (!hdx_tm_ctl_op_valid(op.op))
-		return -EINVAL;
-	mutex_lock(&ctl->chip->lock);
-	ret = hdx_tm_ctl_api(ctl->chip, op.op, op.a0, op.a1, op.a2, op.a3);
-	mutex_unlock(&ctl->chip->lock);
-	return ret;
+	switch (cmd) {
+	case HDX_TM_CTL_IOC_OP:
+		if (copy_from_user(&op, (void __user *)arg, sizeof(op)))
+			return -EFAULT;
+		if (!hdx_tm_ctl_op_valid(op.op))
+			return -EINVAL;
+		mutex_lock(&ctl->chip->lock);
+		ret = hdx_tm_ctl_api(ctl->chip, op.op, op.a0, op.a1, op.a2, op.a3, 0);
+		mutex_unlock(&ctl->chip->lock);
+		return ret;
+	case HDX_TM_CTL_IOC_DTMF:
+		if (copy_from_user(&dtmf, (void __user *)arg, sizeof(dtmf)))
+			return -EFAULT;
+		mutex_lock(&ctl->chip->lock);
+		ret = hdx_tm_ctl_dtmf(ctl->chip, &dtmf);
+		mutex_unlock(&ctl->chip->lock);
+		return ret;
+	}
+	return -ENOTTY;
 }
 
 /*

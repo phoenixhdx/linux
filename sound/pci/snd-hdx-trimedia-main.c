@@ -82,15 +82,32 @@ static int hdx_tm_api(struct hdx_tm *chip, int idx, int a0, int a1, int a2,
 }
 
 /*
- * The events of AudioSubsys (AudManCallback of avc).  The clock query
- * (eAudManAudSubSysTimeDiff) is answered at once with the RTC millisecond
- * counter of hdx-st, like avc [re/out/avc-audio/remmsg-config.c:564-575;
- * doc 31].  The rest are published as uevents (HDX_TM_EVENT=...) so that
- * the hdxd daemon can republish them as audio.* events [doc 28, 32 §3.3].
+ * The 14 meters of eAudioMeter, in the order of the packed int8 of the
+ * event (AudioMeterName of avc) [re/out/avc-audio/remmsg-config.c:645-660;
+ * gdb-control-map.txt].
+ */
+static const char *const hdx_tm_meter_name[14] = {
+	"micleft", "micright", "lineinleft", "lineinright", "lineoutleft",
+	"lineoutright", "mediainleft", "mediainright", "vcrinleft", "vcrinright",
+	"vcroutleft", "vcroutright", "farendleft", "farendright",
+};
+
+/*
+ * The events of AudioSubsys (AudManCallback of avc): the 13 DSP->host
+ * indices of AudProxyAPIIndexT, 7, 8, 17, 22, 23, 30, 31, 34, 35, 38, 40,
+ * 44 and 10000 [re/out/avc-audio/remmsg-config.c:564-728; doc 33f §4.1].
+ * The clock query (eAudManAudSubSysTimeDiff, 35) is answered at once with
+ * the RTC millisecond counter of hdx-st, like avc [remmsg-config.c:
+ * 564-584; doc 31].  The rest are published as uevents (HDX_TM_EVENT=...)
+ * so that the hdxd daemon can republish them as audio.* events [doc 28];
+ * the keys follow what DeferedAudManAPICall reads of each one.  @args[0]
+ * is the index, @args[1..5] are arg0..arg4.
  */
 static void hdx_tm_event(void *priv, u32 func, const int args[6])
 {
 	struct hdx_tm *chip = priv;
+	char buf[14 * 20];
+	int i, off = 0;
 
 	if (args[0] == AS_TIME_DIFF) {
 		/* RTCTR, as avc answered; Linux's clock if hdx-st is not loaded */
@@ -104,31 +121,75 @@ static void hdx_tm_event(void *priv, u32 func, const int args[6])
 	}
 	switch (args[0]) {
 	case AS_EV_MIC_MUTE:
-		tm1700_emit_event(chip->tm, "MIC_MUTE", "mic=%d mute=%d", args[1], args[2]);
+		/* gAudio.micMute = arg0; "AUD mic near mute 0 on|off" [:625-634] */
+		tm1700_emit_event(chip->tm, "MIC_MUTE", "mic=0 mute=%d", args[1]);
 		break;
 	case AS_EV_DOM_SPEAKER:
-		tm1700_emit_event(chip->tm, "DOM_SPEAKER", "mic=%d", args[1]);
+		/* arg0: 0 none, 1 local, 2 remote; arg1: decoder slot + 1 [:635-643] */
+		tm1700_emit_event(chip->tm, "DOM_SPEAKER", "location=%d slot=%d",
+				  args[1], args[2]);
+		break;
+	case AS_EV_POTS_SETUP:
+		/* no arguments: avc opens POTSEncodeData/POTSDecodeData [:617-623] */
+		tm1700_emit_event(chip->tm, "POTS_SETUP", "%s", "");
 		break;
 	case AS_EV_AUDIO_METER:
-		tm1700_emit_event(chip->tm, "AUDIO_METER", "chan=%d db=%d", args[1], args[2]);
+		/* 14 int8 packed in arg0..arg3, low byte first [:645-660] */
+		for (i = 0; i < 14; i++)
+			off += scnprintf(buf + off, sizeof(buf) - off, "%s%s=%d",
+					 i ? " " : "", hdx_tm_meter_name[i],
+					 (s8)((u32)args[1 + i / 4] >> (8 * (i % 4))));
+		tm1700_emit_event(chip->tm, "AUDIO_METER", "%s", buf);
 		break;
 	case AS_EV_MIC_METER:
-		tm1700_emit_event(chip->tm, "MIC_METER", "mic=%d db=%d", args[1], args[2]);
+		/* micLeft/Right 0..4: bytes 0 and 2 of arg0..arg4 [:661-672] */
+		for (i = 0; i < 10; i++)
+			off += scnprintf(buf + off, sizeof(buf) - off, "%s%s%d=%d",
+					 i ? " " : "", i & 1 ? "right" : "left", i / 2,
+					 (s8)((u32)args[1 + i / 2] >> (16 * (i & 1))));
+		tm1700_emit_event(chip->tm, "MIC_METER", "%s", buf);
 		break;
 	case AS_EV_MIC_MAX:
+		/* MicMaxNotify(arg0): "AUD mic max %d" [:613-614] */
 		tm1700_emit_event(chip->tm, "MIC_MAX", "count=%d", args[1]);
 		break;
 	case AS_EV_AUDIO_MODE:
+		/* StereoECMode = StereoPlumbing = arg0 [:686-692] */
 		tm1700_emit_event(chip->tm, "AUDIO_MODE", "mode=%d", args[1]);
 		break;
+	case AS_EV_PGA_SET:
+		/*
+		 * The PGA2320 code: dB = arg0 * 0.5 - 95.5, the low 16 bits to
+		 * the SPI; avc applies it only on kRoosevelt (HDX 9000), the
+		 * HDX 7000 has no PGA2320 [:693-709].  db10 is the dB x 10.
+		 */
+		tm1700_emit_event(chip->tm, "PGA_SET", "code=%d spi=%u db10=%d",
+				  args[1], (u32)args[1] & 0xffff, args[1] * 5 - 955);
+		break;
 	case AS_EV_HAWKEYE:
-		tm1700_emit_event(chip->tm, "HAWKEYE", "mic=%d active=%d", args[1], args[2]);
+		/* "SYS device state -1000 attached|detached HawkeyeMic" [:675-684] */
+		tm1700_emit_event(chip->tm, "HAWKEYE", "attached=%d", args[1] == 1);
 		break;
 	case AS_EV_TRACE_DUMP:
-		tm1700_emit_event(chip->tm, "TRACE_DUMP", "idx=%d", args[1]);
+		/* no arguments: avc runs TMTraceDump() (debugfs "trace") [:722-724] */
+		tm1700_emit_event(chip->tm, "TRACE_DUMP", "%s", "");
+		break;
+	case AS_EV_MICPOD_DATA:
+		/*
+		 * 12 opaque bytes (arg0..arg2) avc forwards to the EagleEye
+		 * Director (CameraNearProcessMicPodData) [:711-717]
+		 */
+		tm1700_emit_event(chip->tm, "MICPOD_DATA", "data=%08x%08x%08x",
+				  (u32)args[1], (u32)args[2], (u32)args[3]);
 		break;
 	case AS_EV_MIC_STATE:
-		tm1700_emit_event(chip->tm, "MIC_STATE", "mic=%d state=%d", args[1], args[2]);
+		/*
+		 * arg0 = the mic; avc then asks MicQuery(arg0 + 10000) for the
+		 * text [:718-721]: HDX_TM_IOC_MIC_QUERY does that (an RPC cannot
+		 * be made from here, the poll work that runs this is the one
+		 * that receives its answer).
+		 */
+		tm1700_emit_event(chip->tm, "MIC_STATE", "mic=%d", args[1]);
 		break;
 	default:
 		dev_dbg(chip->card->dev, "audio event %u: %d %d %d %d %d %d\n", func,
