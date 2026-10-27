@@ -540,12 +540,14 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 	strscpy(card->longname, "Polycom HDX audio (TriMedia TM1700)", sizeof(card->longname));
 	strscpy(card->mixername, "TriMedia", sizeof(card->mixername));
 
-	ret = snd_pcm_new(card, "HDX TriMedia", 0, 1, 0, &chip->pcm);
+	/* playback: WavPlayer 0; capture: the IPS tap (snd-hdx-trimedia-mic.c) */
+	ret = snd_pcm_new(card, "HDX TriMedia", 0, 1, 1, &chip->pcm);
 	if (ret)
 		goto err;
 	chip->pcm->private_data = chip;
 	strscpy(chip->pcm->name, "HDX TriMedia", sizeof(chip->pcm->name));
 	snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_PLAYBACK, &hdx_tm_playback_ops);
+	snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_CAPTURE, &hdx_tm_capture_ops);
 	snd_pcm_set_managed_buffer_all(chip->pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
 
 	for (i = 0; i < ARRAY_SIZE(hdx_tm_cfg_ctls); i++) {

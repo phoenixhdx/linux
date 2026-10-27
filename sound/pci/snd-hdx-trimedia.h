@@ -316,6 +316,9 @@ void hdx_tm_clink_remove(struct hdx_tm *chip);
  */
 int hdx_tm_mic_probe(struct hdx_tm *chip, struct device *dev);
 
+/* the ALSA capture of the IPS tap (snd-hdx-trimedia-mic.c) */
+extern const struct snd_pcm_ops hdx_tm_capture_ops;
+
 /*
  * hdx_tm_mic_remove - destroy the mic interface
  *
