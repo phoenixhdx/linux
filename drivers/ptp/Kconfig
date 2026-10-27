@@ -167,6 +167,19 @@ config PTP_1588_CLOCK_FC3W
 	  To compile this driver as a module, choose M here: the module
 	  will be called ptp_fc3.
 
+config PTP_1588_CLOCK_HDX_ST
+	tristate "Polycom HDX system time (MPC83xx RTC) as a PTP clock"
+	depends on PTP_1588_CLOCK
+	depends on PPC_83xx
+	help
+	  The common time base of the Polycom HDX: the Real Time Clock module
+	  of the MPC8343 at 1 kHz, programmed as Polycom's software does and
+	  disciplined against the timebase.  The DSPs read the same counter
+	  over PCI.  Published read-only as /dev/ptpN and to other drivers.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called ptp_hdx_st.
+
 config PTP_1588_CLOCK_MOCK
 	tristate "Mock-up PTP clock"
 	depends on PTP_1588_CLOCK
