@@ -4,13 +4,14 @@
  * TriMedia DSP), the WavPlayer stream and the codec channel pair of the
  * character device /dev/hdx_tmN [doc 32].
  *
- * Five source files build the module: snd-hdx-trimedia-main.c (the ALSA
+ * Six source files build the module: snd-hdx-trimedia-main.c (the ALSA
  * card: WavPlayer playback, the factory init, the volumes, the events),
  * snd-hdx-trimedia-codec.c (the character device that forwards encoded
  * frames to the AudDec/AudEnc of the DSP), snd-hdx-trimedia-clink.c (the
  * CLink2 telephony), snd-hdx-trimedia-mic.c (the MicQuery and the IPS tap)
- * and snd-hdx-trimedia-ctl.c (the remaining control ops of the
- * AudioSubsys).  This header is the contract between them: the chip
+ * snd-hdx-trimedia-ctl.c (the remaining control ops of the
+ * AudioSubsys) and snd-hdx-trimedia-mixer.c (the ALSA controls of the
+ * ApiReceive ops and events).  This header is the contract between them: the chip
  * struct, the RPC indices they share and the probe/remove of each path.
  */
 #ifndef __SND_HDX_TRIMEDIA_H
@@ -226,6 +227,7 @@ struct hdx_tm {
 	struct hdx_tm_clink *clink;	/* the CLink2 telephony */
 	struct hdx_tm_mic *mic;		/* the MicQuery + IPS tap */
 	struct hdx_tm_ctl *ctl;		/* the remaining control ops */
+	struct hdx_tm_mixer *mixer;	/* the ApiReceive/event controls */
 };
 
 /*
@@ -365,5 +367,31 @@ int hdx_tm_ctl_probe(struct hdx_tm *chip, struct device *dev);
  * :type chip: struct hdx_tm
  */
 void hdx_tm_ctl_remove(struct hdx_tm *chip);
+
+/*
+ * hdx_tm_mixer_add - the ALSA controls of the ApiReceive ops and events
+ *
+ * The input switches, the test tone, the call mix, the DTMF tone, the
+ * meters and the mic count (snd-hdx-trimedia-mixer.c) [doc 33f §9.1].
+ * Called from the auxiliary probe, before snd_card_register().
+ *
+ * :param chip: the chip, with the card and the AudioSubsys handle ready
+ * :type chip: struct hdx_tm
+ * :param dev: the device, for the devres
+ * :type dev: struct device
+ * :returns: 0 on success, a negative errno otherwise
+ * :rtype: int
+ */
+int hdx_tm_mixer_add(struct hdx_tm *chip, struct device *dev);
+
+/*
+ * hdx_tm_mixer_event - update the controls an AudioSubsys event moves
+ *
+ * :param chip: the chip
+ * :type chip: struct hdx_tm
+ * :param args: args[0] = the event index, args[1..5] = arg0..arg4
+ * :type args: const int[6]
+ */
+void hdx_tm_mixer_event(struct hdx_tm *chip, const int args[6]);
 
 #endif /* __SND_HDX_TRIMEDIA_H */

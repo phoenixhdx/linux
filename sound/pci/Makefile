@@ -45,7 +45,8 @@ obj-$(CONFIG_SND_ENS1371) += snd-ens1371.o
 obj-$(CONFIG_SND_ES1938) += snd-es1938.o
 obj-$(CONFIG_SND_ES1968) += snd-es1968.o
 obj-$(CONFIG_SND_FM801) += snd-fm801.o
-snd-hdx-trimedia-objs := snd-hdx-trimedia-main.o snd-hdx-trimedia-codec.o snd-hdx-trimedia-clink.o snd-hdx-trimedia-mic.o snd-hdx-trimedia-ctl.o
+snd-hdx-trimedia-objs := snd-hdx-trimedia-main.o snd-hdx-trimedia-codec.o snd-hdx-trimedia-clink.o snd-hdx-trimedia-mic.o snd-hdx-trimedia-ctl.o \
+	snd-hdx-trimedia-mixer.o
 obj-$(CONFIG_SND_HDX_TRIMEDIA) += snd-hdx-trimedia.o
 obj-$(CONFIG_SND_INTEL8X0) += snd-intel8x0.o
 obj-$(CONFIG_SND_INTEL8X0M) += snd-intel8x0m.o

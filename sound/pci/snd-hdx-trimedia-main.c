@@ -119,6 +119,7 @@ static void hdx_tm_event(void *priv, u32 func, const int args[6])
 			    AS_TIME_DIFF, (u32)ms, 0, 0, 0, 0);
 		return;
 	}
+	hdx_tm_mixer_event(chip, args);
 	switch (args[0]) {
 	case AS_EV_MIC_MUTE:
 		/* gAudio.micMute = arg0; "AUD mic near mute 0 on|off" [:625-634] */
@@ -713,6 +714,9 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 		if (ret)
 			goto err;
 	}
+	ret = hdx_tm_mixer_add(chip, dev);
+	if (ret)
+		goto err;
 	/* the PCM stream is the media, not a ring tone: full level by default */
 	if (hdx_tm_cfg_find("PCM Playback Volume"))
 		hdx_tm_cfg_write(chip, hdx_tm_cfg_find("PCM Playback Volume"), pcm_volume);
