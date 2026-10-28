@@ -314,6 +314,55 @@ static int hdx_tm_chain(struct hdx_tm_stream *s, unsigned int rate, bool open)
  * One 20 ms buffer to the DSP: the PacketDescT (big-endian, the DSP swaps
  * it), the header space and the PCM, planar when stereo, like WavPlayerWork.
  */
+/*
+ * The gain of each WavPlayer ("WavPlayer Playback Volume", index = the
+ * substream): the DSP has one level for the three (soundeffectsvolume,
+ * "PCM Playback Volume"), so the host scales its own PCM.  Q15, 1 dB per
+ * step from -59 dB; 0 is mute, 60 is 0 dB (untouched).
+ */
+#define HDX_TM_VOL_MAX	60
+static const u16 hdx_tm_vol_q15[HDX_TM_VOL_MAX + 1] = {
+	0, 37, 41, 46, 52, 58, 65, 73, 82, 92,
+	104, 116, 130, 146, 164, 184, 207, 232, 260, 292,
+	328, 368, 413, 463, 519, 583, 654, 734, 823, 924,
+	1036, 1163, 1305, 1464, 1642, 1843, 2068, 2320, 2603, 2920,
+	3277, 3677, 4125, 4629, 5193, 5827, 6538, 7336, 8231, 9235,
+	10362, 11627, 13045, 14637, 16423, 18427, 20675, 23198, 26029, 29205,
+	32768,
+};
+static const DECLARE_TLV_DB_SCALE(hdx_tm_vol_tlv, -6000, 100, 1);
+
+static int hdx_tm_vol_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = 1;
+	ui->value.integer.min = 0;
+	ui->value.integer.max = HDX_TM_VOL_MAX;
+	return 0;
+}
+
+static int hdx_tm_vol_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct hdx_tm *chip = snd_kcontrol_chip(kc);
+
+	uv->value.integer.value[0] = READ_ONCE(chip->play[kc->private_value].vol);
+	return 0;
+}
+
+static int hdx_tm_vol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct hdx_tm *chip = snd_kcontrol_chip(kc);
+	struct hdx_tm_stream *s = &chip->play[kc->private_value];
+	long v = uv->value.integer.value[0];
+
+	if (v < 0 || v > HDX_TM_VOL_MAX)
+		return -EINVAL;
+	if (v == READ_ONCE(s->vol))
+		return 0;
+	WRITE_ONCE(s->vol, v);
+	return 1;
+}
+
 static int hdx_tm_send_buf(struct hdx_tm_stream *s, struct snd_pcm_runtime *rt,
 			   snd_pcm_uframes_t frames)
 {
@@ -326,10 +375,18 @@ static int hdx_tm_send_buf(struct hdx_tm_stream *s, struct snd_pcm_runtime *rt,
 	snd_pcm_uframes_t pos = s->hw_ptr % rt->buffer_size;
 	unsigned int i, c;
 	u32 pdata = chip->wav_cookie + 0x100;
+	int vol = READ_ONCE(s->vol);
+	s32 g = hdx_tm_vol_q15[vol];
 
 	for (i = 0; i < fpb; i++) {
-		for (c = 0; c < ch; c++)
-			pcm[c * fpb + i] = i < frames ? src[pos * ch + c] : 0;
+		for (c = 0; c < ch; c++) {
+			u16 x = i < frames ? src[pos * ch + c] : 0;
+
+			/* S16_LE as it is in the buffer; scaled unless 0 dB */
+			if (vol != HDX_TM_VOL_MAX)
+				x = cpu_to_le16((s16)(((s16)le16_to_cpu(x) * g) >> 15));
+			pcm[c * fpb + i] = x;
+		}
 		if (++pos == rt->buffer_size)
 			pos = 0;
 	}
@@ -725,6 +782,24 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 				    SNDRV_CTL_ELEM_ACCESS_TLV_READ;
 			kn.tlv.p = hdx_tm_cfg_ctls[i].tlv;
 		}
+		ret = snd_ctl_add(card, snd_ctl_new1(&kn, chip));
+		if (ret)
+			goto err;
+	}
+	for (i = 0; i < NUM_WAVPLAYERS; i++) {
+		struct snd_kcontrol_new kn = {
+			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+			.name = "WavPlayer Playback Volume",
+			.index = i,
+			.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+			.info = hdx_tm_vol_info,
+			.get = hdx_tm_vol_get,
+			.put = hdx_tm_vol_put,
+			.tlv.p = hdx_tm_vol_tlv,
+			.private_value = i,
+		};
+
+		chip->play[i].vol = HDX_TM_VOL_MAX;
 		ret = snd_ctl_add(card, snd_ctl_new1(&kn, chip));
 		if (ret)
 			goto err;

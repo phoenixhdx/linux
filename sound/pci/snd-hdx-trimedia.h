@@ -152,6 +152,7 @@ struct hdx_tm_stream {
 	snd_pcm_uframes_t hw_ptr;	/* frames handed to the DSP */
 	snd_pcm_uframes_t period_pos;
 	u8 *buf;			/* header space + PCM of one buffer */
+	int vol;			/* "WavPlayer Playback Volume": 0 (mute) .. 60 (0 dB) */
 };
 
 /*
