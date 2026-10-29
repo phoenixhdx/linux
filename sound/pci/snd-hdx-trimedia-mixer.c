@@ -38,6 +38,7 @@
 #include <linux/spinlock.h>
 #include <sound/control.h>
 #include <sound/core.h>
+#include <sound/tlv.h>
 
 #include "snd-hdx-trimedia.h"
 
@@ -235,6 +236,19 @@ static int dtmf_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 /* -------------------------------------------------------------------- */
 /* the meters (22, 23) and the mic count (30)                            */
 
+/*
+ * The meters in dBFS.  The DSP's unit is dB relative to -20 dBFS: INFERIDO
+ * on the HDX 7000 (2026-10-29), the DSP test tone, -6.8 dBFS peak on the
+ * LineOut test point, read 13 and silence -20 (its floor, -40 dBFS).  The
+ * driver subtracts the 20 (meter_dbfs) so that the controls read dBFS.
+ */
+static const DECLARE_TLV_DB_SCALE(meter_tlv, -12800, 100, 0);
+
+static s8 meter_dbfs(s8 raw)
+{
+	return raw <= -108 ? -128 : raw - 20;
+}
+
 static int meter_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 {
 	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
@@ -341,14 +355,14 @@ void hdx_tm_mixer_event(struct hdx_tm *chip, const int args[6])
 		/* 14 int8 packed in arg0..arg3, low byte first */
 		spin_lock_irqsave(&mx->lock, flags);
 		for (i = 0; i < 14; i++)
-			mx->meter[i] = (s8)((u32)args[1 + i / 4] >> (8 * (i % 4)));
+			mx->meter[i] = meter_dbfs((s8)((u32)args[1 + i / 4] >> (8 * (i % 4))));
 		spin_unlock_irqrestore(&mx->lock, flags);
 		break;
 	case AS_EV_MIC_METER:
 		/* left/right 0..4: bytes 0 and 2 of arg0..arg4 */
 		spin_lock_irqsave(&mx->lock, flags);
 		for (i = 0; i < 10; i++)
-			mx->mic_meter[i] = (s8)((u32)args[1 + i / 2] >> (16 * (i & 1)));
+			mx->mic_meter[i] = meter_dbfs((s8)((u32)args[1 + i / 2] >> (16 * (i & 1))));
 		spin_unlock_irqrestore(&mx->lock, flags);
 		break;
 	}
@@ -429,9 +443,11 @@ int hdx_tm_mixer_add(struct hdx_tm *chip, struct device *dev)
 		kn = (struct snd_kcontrol_new) {
 			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 			.name = meter_name[i],
-			.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+			.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE |
+				  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
 			.info = meter_info,
 			.get = meter_get,
+			.tlv.p = meter_tlv,
 			.private_value = i,
 		};
 		ret = add(chip, &kn, NULL);
@@ -442,9 +458,11 @@ int hdx_tm_mixer_add(struct hdx_tm *chip, struct device *dev)
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.name = "Mic Pod Peak Meter",
 		.count = 5,
-		.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE |
+			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
 		.info = meter_info,
 		.get = mic_meter_get,
+		.tlv.p = meter_tlv,
 	};
 	ret = add(chip, &kn, NULL);
 	if (ret)
