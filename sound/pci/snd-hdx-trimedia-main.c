@@ -799,7 +799,9 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 	strscpy(chip->pcm->name, "HDX TriMedia", sizeof(chip->pcm->name));
 	snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_PLAYBACK, &hdx_tm_playback_ops);
 	snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_CAPTURE, &hdx_tm_capture_ops);
-	hdx_tm_cap_names_set(chip->pcm);
+	ret = hdx_tm_cap_pcms_new(chip);
+	if (ret)
+		goto err;
 	for (ss = chip->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream; ss; ss = ss->next)
 		snprintf(ss->name, sizeof(ss->name), "WavPlayer %d", ss->number);
 	snd_pcm_set_managed_buffer_all(chip->pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
