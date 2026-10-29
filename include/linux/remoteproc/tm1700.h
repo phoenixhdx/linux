@@ -72,6 +72,7 @@ int tm1700_config_set(struct tm1700 *tm, const char *name, int inst,
 		      const char *value);
 int tm1700_config_get(struct tm1700 *tm, const char *name, int inst,
 		      char *value, size_t len);
+int tm1700_shell(struct tm1700 *tm, const char *cmd);
 
 /**
  * tm1700_emit_event - publish an audio event of the DSP as a uevent

@@ -1074,6 +1074,24 @@ int tm1700_config_set(struct tm1700 *tm, const char *name, int inst,
 EXPORT_SYMBOL_GPL(tm1700_config_set);
 
 /**
+ * tm1700_shell - a command of the shell of the DSP ("aprobe ...", "clink2 ...")
+ * @tm: the DSP
+ * @cmd: the command line
+ *
+ * Like the host shell of avc does through remmsg: "SendCmd 0 0 <cmd>"
+ * [re/out/avc-audio/remmsg-config.c:208-320].  Whatever the command
+ * prints goes to the printf of the DSP (debugfs "ipc").  Returns the
+ * eErrorT of SendCmd (0: the command exists) or a negative errno.
+ */
+int tm1700_shell(struct tm1700 *tm, const char *cmd)
+{
+	if (!tm->running || !tm->remmsg_handle)
+		return -ENOTCONN;
+	return tm1700_call(tm, 0, tm->remmsg_handle, "SendCmd", NULL, 0, "%x %x %s ", 0, 0, cmd);
+}
+EXPORT_SYMBOL_GPL(tm1700_shell);
+
+/**
  * tm1700_emit_event - publish an audio event of the DSP as a uevent
  * @tm: the DSP
  * @event: the event name (e.g. "MIC_STATE", "CODEC_STATE", "DTMF", "METER")
