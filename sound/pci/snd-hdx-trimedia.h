@@ -282,13 +282,26 @@ int hdx_tm_codec_probe(struct hdx_tm *chip, struct device *dev);
 void hdx_tm_codec_remove(struct hdx_tm *chip);
 
 /*
+ * hdx_tm_clink_init - clone the CLink2 module of the DSP ("EClink")
+ *
+ * Registers its CallCallbacks cookie (the call/conference state
+ * notifications go to tm1700_emit_event) and clones the module
+ * (tm1700_mod_create).  Must run BEFORE the AudioSubsys is created: the
+ * audio task of the DSP waits for it while the AudioSubsys initializes.
+ *
+ * :param chip: the chip, with the tm ready
+ * :type chip: struct hdx_tm
+ * :returns: 0 on success, a negative errno otherwise
+ * :rtype: int
+ */
+int hdx_tm_clink_init(struct hdx_tm *chip);
+
+/*
  * hdx_tm_clink_probe - create the CLink2 telephony interface
  *
- * Clones the CLink2 module of the DSP (tm1700_mod_create), registers its
- * CallCallbacks cookie (the call/conference state notifications go to
- * tm1700_emit_event) and creates the character device of the call control
- * (the ioctls of the CLink2 functions).  Called from the auxiliary probe,
- * after the factory init and the codec path.
+ * Creates the character device of the call control (the ioctls of the
+ * CLink2 functions) for the module of hdx_tm_clink_init().  Called from
+ * the auxiliary probe, after the factory init and the codec path.
  *
  * :param chip: the chip, with the tm ready
  * :type chip: struct hdx_tm

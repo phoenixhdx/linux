@@ -997,19 +997,20 @@ static const struct file_operations hdx_tm_clink_fops = {
 /* -------------------------------------------------------------------- */
 /* the probe / remove of the CLink2 path                                 */
 
-int hdx_tm_clink_probe(struct hdx_tm *chip, struct device *dev)
+/*
+ * The CLink2 module of the DSP, cloned BEFORE the AudioSubsys: the factory
+ * makes it in CLink2ApiInit (ModClone of "EClink" on proc 1, retried up to
+ * 300 times 10 ms apart [re/out/avc-audio/control-map.c:430-460]), and the
+ * audio task of the DSP needs it while the AudioSubsys initializes:
+ * AudioCl2Init looks for it with ModFindByName("EClink") for ~5 s and
+ * then asserts ("Could not obtain Clink2 module pointer", AudioSetup.c
+ * 2049); if it appears while that task is already further on, the task
+ * asserts in mod.c:1041.  Measured on the real HDX 7000 (2026-10-28).
+ */
+int hdx_tm_clink_init(struct hdx_tm *chip)
 {
-	struct class *cls = chip->tm_class;
 	struct hdx_tm_clink *c;
 	int ret;
-
-	/*
-	 * The class "hdx_tm" is created by the codec path, which probes
-	 * before this one (see the probe of the main file); if it is not
-	 * there, the codec path failed and this one fails too.
-	 */
-	if (!cls)
-		return -ENODEV;
 
 	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
@@ -1032,22 +1033,36 @@ int hdx_tm_clink_probe(struct hdx_tm *chip, struct device *dev)
 	}
 	tm1700_set_raw_event_handler(chip->tm, c->cookie, hdx_tm_clink_event, c);
 
-	/*
-	 * The CLink2 module of the DSP: the factory names it "EClink",
-	 * instance 0 [re/out/avc-audio/remmsg-config.c:1164].  (The task
-	 * pointed at audio1.c, but the only factory reference to the module
-	 * name in the decompiled audio code is remmsg-config.c; the module
-	 * itself is created in the comm layer, not in AudioManModInit
-	 * [re/out/avc-audio/audio1.c:2286-2603].)
-	 */
-	ret = tm1700_mod_create(chip->tm, "EClink", 0, &c->handle,
-				&c->cookie);
+	/* "EClink", instance 0 [re/out/avc-audio/control-map.c:438] */
+	ret = tm1700_mod_create(chip->tm, "EClink", 0, &c->handle, &c->cookie);
 	if (ret)
 		goto err_cookie;
+	return 0;
+err_cookie:
+	tm1700_del_cookie(chip->tm, c->cookie);
+err_c:
+	kfree(c);
+	chip->clink = NULL;
+	return ret;
+}
+
+int hdx_tm_clink_probe(struct hdx_tm *chip, struct device *dev)
+{
+	struct class *cls = chip->tm_class;
+	struct hdx_tm_clink *c = chip->clink;
+	int ret;
+
+	/*
+	 * The class "hdx_tm" is created by the codec path, which probes
+	 * before this one (see the probe of the main file); if it is not
+	 * there, the codec path failed and this one fails too.
+	 */
+	if (!cls || !c)
+		return -ENODEV;
 
 	ret = alloc_chrdev_region(&c->devt, 0, 1, "hdx_tm_call");
 	if (ret)
-		goto err_cookie;
+		return ret;
 	cdev_init(&c->cdev, &hdx_tm_clink_fops);
 	c->cdev.owner = THIS_MODULE;
 	ret = cdev_add(&c->cdev, c->devt, 1);
@@ -1066,11 +1081,6 @@ err_cdev:
 err_devt:
 	unregister_chrdev_region(c->devt, 1);
 	c->devt = 0;
-err_cookie:
-	tm1700_del_cookie(chip->tm, c->cookie);
-err_c:
-	kfree(c);
-	chip->clink = NULL;
 	return ret;
 }
 
@@ -1090,8 +1100,10 @@ void hdx_tm_clink_remove(struct hdx_tm *chip)
 	cls = chip->tm_class;
 	if (cls && c->node)
 		device_destroy(cls, c->devt);
-	cdev_del(&c->cdev);
-	unregister_chrdev_region(c->devt, 1);
+	if (c->devt) {
+		cdev_del(&c->cdev);
+		unregister_chrdev_region(c->devt, 1);
+	}
 	tm1700_del_cookie(chip->tm, c->cookie);
 	kfree(c);
 	chip->clink = NULL;

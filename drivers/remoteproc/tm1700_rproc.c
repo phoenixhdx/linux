@@ -19,7 +19,11 @@
  *  - control messages (<= 0x200 bytes) and data messages (<= 0x1400 bytes,
  *    "mode 1": the data travel inside the ring slot) go into the ring of the
  *    receiver, each followed by the doorbell (BAR1 + 0x100820 <- 2);
- *  - the messages are Polycom's "Proxy" RPC, in ASCII.
+ *  - the messages are Polycom's "Proxy" RPC, in ASCII;
+ *  - a third pair of rings, the "flash file" (ipcf) ones, carries the file
+ *    requests of the DSP (open/read/write/close of a file of the host,
+ *    avc's FFServer); the firmware waits for those answers while it
+ *    initializes its audio subsystem, so the host must serve them.
  *
  * This driver boots the DSP (remoteproc), runs the transport and the RPC
  * core, answers the configuration queries of the firmware ("config <name>
@@ -102,6 +106,7 @@ MODULE_PARM_DESC(dsp_printk, "copy the printf of the DSP to the kernel log");
 #define SEM_BYTES		0x65E0
 #define MPROC_CTL(p, q)		(0x50 + (p) * 0xF0 + (q) * 4)
 #define MPROC_DATA(p, q)	(0xA0 + (p) * 0xF0 + (q) * 4)
+#define MPROC_FULL(p, q)	(0xF0 + (p) * 0xF0 + (q) * 4)	/* ipcf [ipc.c ipcf_open] */
 
 #define RB_HDR			0x180
 #define RB_ENTRIES		64
@@ -109,7 +114,18 @@ MODULE_PARM_DESC(dsp_printk, "copy the printf of the DSP to the kernel log");
 #define RB_DATA_SIZE		0x1400
 #define RB_BYTES(sz)		(RB_HDR + RB_ENTRIES * (sz))
 
-#define LOG_LINES		256
+/* the flash file requests of the DSP [avc FFReadHandler@0x10015f80] */
+#define FF_OPEN_READ		1
+#define FF_OPEN_WRITE		2
+#define FF_READ			3
+#define FF_WRITE		4
+#define FF_CLOSE		5
+#define FF_MAX_READ		0x1000
+#define FF_FILES		8
+#define FF_FW_PREFIX		"polycom/ff"
+#define FF_CWD			"/polycom/bin"	/* the working directory of avc */
+
+#define LOG_LINES		1024
 #define LOG_LEN			120
 
 struct tm_pending {
@@ -150,6 +166,12 @@ struct tm_log {
 	char text[LOG_LEN];
 };
 
+/* a file the DSP opened through the flash file rings (read only) */
+struct tm_ff_file {
+	const struct firmware *fw;
+	size_t pos;
+};
+
 struct tm1700 {
 	struct pci_dev *pdev;
 	struct rproc *rproc;
@@ -166,6 +188,15 @@ struct tm1700 {
 	u8 *hctl, *hdata;		/* the host's receive rings */
 	dma_addr_t hctl_dma, hdata_dma;
 	unsigned int hctl_rd, hdata_rd;
+	u8 *hfull;			/* the host's flash file ring */
+	dma_addr_t hfull_dma;
+	unsigned int hfull_rd;
+	void __iomem *tfull;		/* the DSP's flash file ring (BAR0) */
+	unsigned int tfull_wr;
+	struct tm_ff_file ff[FF_FILES];
+	u8 *ff_buf;			/* FF_MAX_READ, for the poll work only */
+	struct mutex dbg_lock;		/* debugfs "rpc" */
+	char dbg_res[TM1700_CTL_MAX];
 
 	void __iomem *tctl, *tdata;	/* the DSP's receive rings (BAR0) */
 	unsigned int tctl_wr, tdata_wr;
@@ -373,16 +404,27 @@ static int tm1700_load(struct rproc *rproc, const struct firmware *fw)
 	memset(tm->sem, 0, SEM_BYTES);
 	memset(tm->hctl, 0, RB_BYTES(RB_CTL_SIZE));
 	memset(tm->hdata, 0, RB_BYTES(RB_DATA_SIZE));
+	memset(tm->hfull, 0, RB_BYTES(RB_DATA_SIZE));
 	*(__le32 *)(tm->hctl + 0x100) = cpu_to_le32(RB_ENTRIES);
 	*(__le32 *)(tm->hctl + 0x104) = cpu_to_le32(RB_CTL_SIZE);
 	*(__le32 *)(tm->hctl + 0x10c) = cpu_to_le32(RB_ENTRIES - 1);
 	*(__le32 *)(tm->hdata + 0x100) = cpu_to_le32(RB_ENTRIES);
 	*(__le32 *)(tm->hdata + 0x104) = cpu_to_le32(RB_DATA_SIZE);
 	*(__le32 *)(tm->hdata + 0x10c) = cpu_to_le32(RB_ENTRIES - 1);
-	tm->hctl_rd = tm->hdata_rd = 0;
-	tm->tctl_wr = tm->tdata_wr = 0;
+	*(__le32 *)(tm->hfull + 0x100) = cpu_to_le32(RB_ENTRIES);
+	*(__le32 *)(tm->hfull + 0x104) = cpu_to_le32(RB_DATA_SIZE);
+	*(__le32 *)(tm->hfull + 0x10c) = cpu_to_le32(RB_ENTRIES - 1);
+	tm->hctl_rd = tm->hdata_rd = tm->hfull_rd = 0;
+	tm->tctl_wr = tm->tdata_wr = tm->tfull_wr = 0;
 	*(__le32 *)(tm->mproc + MPROC_CTL(0, TM_PROC)) = cpu_to_le32((u32)tm->hctl_dma);
 	*(__le32 *)(tm->mproc + MPROC_DATA(0, TM_PROC)) = cpu_to_le32((u32)tm->hdata_dma);
+	/*
+	 * ipcf_open of ipc.ko publishes the flash file ring at (proc + 0x3c) * 4;
+	 * without it the DSP's file requests fail ("ipcDataWrite: NULL RB
+	 * address - proc num 1, remote proc num 0") and its AudioSubsys never
+	 * answers an ApiReceive.
+	 */
+	*(__le32 *)(tm->mproc + MPROC_FULL(0, TM_PROC)) = cpu_to_le32((u32)tm->hfull_dma);
 
 	/* ppc_info [re/out/avc-dsp/dsp_ipc.c:211-292, dsp_ipc2.c:34-79] */
 	memset_io(tm->ppc_info, 0, TM_PPC_INFO_LEN);
@@ -485,6 +527,16 @@ static void tm_fail_pending(struct tm1700 *tm)
 	spin_unlock_irqrestore(&tm->lock, flags);
 }
 
+static void tm_ff_close_all(struct tm1700 *tm)
+{
+	int i;
+
+	for (i = 0; i < FF_FILES; i++) {
+		release_firmware(tm->ff[i].fw);
+		tm->ff[i].fw = NULL;
+	}
+}
+
 static int tm1700_stop(struct rproc *rproc)
 {
 	struct tm1700 *tm = rproc->priv;
@@ -504,8 +556,11 @@ static int tm1700_stop(struct rproc *rproc)
 		pci_iounmap(tm->pdev, tm->tctl);
 	if (tm->tdata)
 		pci_iounmap(tm->pdev, tm->tdata);
-	tm->tctl = tm->tdata = NULL;
+	if (tm->tfull)
+		pci_iounmap(tm->pdev, tm->tfull);
+	tm->tctl = tm->tdata = tm->tfull = NULL;
 	mutex_unlock(&tm->tx_lock);
+	tm_ff_close_all(tm);
 	tm->remmsg_handle = 0;
 	return 0;
 }
@@ -529,10 +584,38 @@ static void __iomem *tm_map_ring(struct tm1700 *tm, u32 bus, size_t len)
 	return pci_iomap_range(tm->pdev, 0, off, len);
 }
 
+/*
+ * The flash file ring of the DSP (ipcf_write: (proc + 1) * 0xF0 of
+ * mproc_info [re/out/ipc.c:1296-1310]).  The DSP publishes it with the
+ * others; it is looked up apart so that a firmware without it still works.
+ */
+static void tm_find_full_ring(struct tm1700 *tm)
+{
+	void __iomem *r;
+	u32 f;
+
+	if (tm->tfull)
+		return;
+	f = le32_to_cpu(READ_ONCE(*(__le32 *)(tm->mproc + MPROC_FULL(TM_PROC, 0))));
+	if (!f)
+		return;
+	r = tm_map_ring(tm, f, RB_BYTES(RB_DATA_SIZE));
+	if (!r) {
+		dev_err(&tm->pdev->dev, "bad flash file ring from the DSP (0x%08x)\n", f);
+		*(__le32 *)(tm->mproc + MPROC_FULL(TM_PROC, 0)) = 0;
+		return;
+	}
+	mutex_lock(&tm->tx_lock);
+	tm->tfull = r;
+	mutex_unlock(&tm->tx_lock);
+	dev_info(&tm->pdev->dev, "flash file ring up (0x%08x)\n", f);
+}
+
 static void tm_find_rings(struct tm1700 *tm)
 {
 	u32 c, d;
 
+	tm_find_full_ring(tm);
 	if (tm->tctl)
 		return;
 	c = le32_to_cpu(READ_ONCE(*(__le32 *)(tm->mproc + MPROC_CTL(TM_PROC, 0))));
@@ -1294,6 +1377,135 @@ static void tm_rx_data(struct tm1700 *tm)
 	}
 }
 
+/*
+ * The flash file server (avc's FFServer/FFReadHandler@0x10015f80, which
+ * keeps 10 reads of 0x1014 bytes queued on /dev/dsp/ipcf1).  A request is
+ * little-endian words: op, two words of the DSP that the answer echoes,
+ * then
+ *   1/2 open "r"/"w":  the path (NUL-terminated) -> handle (0 = failed)
+ *   3 read:  handle, size  -> the data (at most 0x1000 bytes; 0 = EOF)
+ *   4 write: handle, size, data -> the number of bytes written
+ *   5 close: handle        -> nothing
+ * The answer is the two echoed words and the result.  Avc serves any
+ * file of the host; here only reads are served, from the firmware loader
+ * ("polycom/ff" + the path, e.g. polycom/ff/var/log/MicPod_TIP.dat; a
+ * relative path is relative to avc's working directory, /polycom/bin: the
+ * DSP asks "mica.rbf", the FPGA image it downloads to the mic pods through
+ * CLink2, and "micadiag.rbf"), and opening for writing fails: the DSP
+ * handles a missing file (for the pods' room model it says "Using the
+ * arbitary room model").
+ */
+static void tm_ff_reply(struct tm1700 *tm, const u8 *req, const void *res, size_t len)
+{
+	const void *parts[2] = { req + 4, res };
+	size_t lens[2] = { 8, len };
+	int ret;
+
+	mutex_lock(&tm->tx_lock);
+	ret = tm->tfull ? tm_ring_write(tm, tm->tfull, &tm->tfull_wr, RB_DATA_SIZE,
+					parts, lens, len ? 2 : 1) : -ENOTCONN;
+	mutex_unlock(&tm->tx_lock);
+	if (ret)
+		dev_warn_ratelimited(&tm->pdev->dev, "cannot answer a file request: %d\n", ret);
+}
+
+static void tm_ff_msg(struct tm1700 *tm, const u8 *m, u32 len)
+{
+	u32 op, h, n, val = 0;
+	struct tm_ff_file *f = NULL;
+	char path[96], name[128], line[LOG_LEN];
+	int i, ret;
+
+	if (len < 12)
+		return;
+	op = get_unaligned_le32(m);
+	h = len >= 16 ? get_unaligned_le32(m + 12) : 0;
+	if ((op == FF_READ || op == FF_WRITE || op == FF_CLOSE) && h >= 1 && h <= FF_FILES &&
+	    tm->ff[h - 1].fw)
+		f = &tm->ff[h - 1];
+
+	switch (op) {
+	case FF_OPEN_READ:
+	case FF_OPEN_WRITE:
+		strscpy(path, m + 12, min_t(size_t, sizeof(path), len - 12 + 1));
+		for (i = 0; i < FF_FILES && tm->ff[i].fw; i++)
+			;
+		ret = -EMFILE;
+		if (op == FF_OPEN_READ && i < FF_FILES && path[0] && !strstr(path, "..")) {
+			/* a relative path is avc's: mica.rbf is /polycom/bin/mica.rbf */
+			snprintf(name, sizeof(name), FF_FW_PREFIX "%s%s", path[0] == '/' ? "" :
+				 FF_CWD "/", path);
+			ret = request_firmware_direct(&tm->ff[i].fw, name, &tm->pdev->dev);
+			if (!ret) {
+				tm->ff[i].pos = 0;
+				val = i + 1;
+			} else {
+				tm->ff[i].fw = NULL;
+			}
+		} else if (op == FF_OPEN_WRITE) {
+			ret = -EROFS;
+		}
+		snprintf(line, sizeof(line), "open %s \"%s\" -> %u (%d)",
+			 op == FF_OPEN_READ ? "r" : "w", path, val, ret);
+		tm_log(tm, 'F', line, strlen(line));
+		dev_info(&tm->pdev->dev, "the DSP opens %s (%s): %s\n", path,
+			 op == FF_OPEN_READ ? "r" : "w", val ? "served" : "not available");
+		put_unaligned_le32(val, &val);
+		tm_ff_reply(tm, m, &val, 4);
+		break;
+	case FF_READ:
+		n = len >= 20 ? min_t(u32, get_unaligned_le32(m + 16), FF_MAX_READ) : 0;
+		if (!f)
+			n = 0;
+		else
+			n = min_t(size_t, n, f->fw->size - f->pos);
+		if (n) {
+			memcpy(tm->ff_buf, f->fw->data + f->pos, n);
+			f->pos += n;
+		}
+		snprintf(line, sizeof(line), "read %u -> %u bytes", h, n);
+		tm_log(tm, 'F', line, strlen(line));
+		tm_ff_reply(tm, m, tm->ff_buf, n);
+		break;
+	case FF_WRITE:
+		snprintf(line, sizeof(line), "write %u (refused)", h);
+		tm_log(tm, 'F', line, strlen(line));
+		tm_ff_reply(tm, m, &val, 4);
+		break;
+	case FF_CLOSE:
+		if (f) {
+			release_firmware(f->fw);
+			f->fw = NULL;
+		}
+		snprintf(line, sizeof(line), "close %u", h);
+		tm_log(tm, 'F', line, strlen(line));
+		tm_ff_reply(tm, m, NULL, 0);
+		break;
+	default:
+		snprintf(line, sizeof(line), "unknown file request %u (%u bytes)", op, len);
+		tm_log(tm, 'F', line, strlen(line));
+	}
+}
+
+static void tm_rx_full(struct tm1700 *tm)
+{
+	int guard = RB_ENTRIES;
+
+	while (guard--) {
+		u8 *slot = tm->hfull + RB_HDR + tm->hfull_rd * RB_DATA_SIZE;
+		u32 len = le32_to_cpu(READ_ONCE(*(__le32 *)slot));
+
+		if (!len)
+			break;
+		rmb();	/* the length before the data it guards */
+		len = min_t(u32, len, RB_DATA_SIZE - 4);
+		tm_ff_msg(tm, slot + 4, len);
+		WRITE_ONCE(*(__le32 *)slot, 0);
+		tm->hfull_rd = (tm->hfull_rd + 1) % RB_ENTRIES;
+		*(__le32 *)(tm->hfull + 0x80) = cpu_to_le32(tm->hfull_rd);
+	}
+}
+
 /* The DSP -> host doorbell (message unit) is not wired up: poll. */
 static void tm_poll(struct work_struct *w)
 {
@@ -1305,6 +1517,7 @@ static void tm_poll(struct work_struct *w)
 	tm_find_rings(tm);
 	tm_rx_ctl(tm);
 	tm_rx_data(tm);
+	tm_rx_full(tm);
 	queue_delayed_work(tm->wq, &tm->poll, max(1UL, msecs_to_jiffies(poll_ms)));
 }
 
@@ -1416,6 +1629,91 @@ static int tm_trace_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(tm_trace);
 
+/* mproc_info as the host sees it: who published which ring */
+static int tm_mproc_show(struct seq_file *s, void *unused)
+{
+	struct tm1700 *tm = s->private;
+	int i;
+
+	for (i = 0; i < 0x200; i += 4) {
+		u32 v = le32_to_cpu(READ_ONCE(*(__le32 *)(tm->mproc + i)));
+
+		if (v)
+			seq_printf(s, "%03x: %08x\n", i, v);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tm_mproc);
+
+/*
+ * debugfs "rpc": a raw RPC for debugging, "<handle> <func> [<args>]"
+ * (handle in hex, 0 for ProxyAllocMod); reading it gives the last answer.
+ */
+static __printf(7, 8)
+int tm_dbg_call(struct tm1700 *tm, u32 handle, const char *func, u32 *val,
+		char *res, size_t res_len, const char *fmt, ...)
+{
+	va_list ap;
+	int ret;
+
+	va_start(ap, fmt);
+	ret = tm_vcall(tm, 0, handle, func, val, res, res_len, true, fmt, ap);
+	va_end(ap);
+	return ret;
+}
+
+static ssize_t tm_rpc_write(struct file *file, const char __user *ubuf, size_t len,
+			    loff_t *ppos)
+{
+	struct tm1700 *tm = file->private_data;
+	char func[48], *buf, *res;
+	u32 handle, val = 0;
+	int n = 0, ret;
+
+	if (len >= TM1700_CTL_MAX - 32)
+		return -EINVAL;
+	buf = memdup_user_nul(ubuf, len);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	strim(buf);
+	res = kzalloc(TM1700_CTL_MAX, GFP_KERNEL);
+	if (!res || sscanf(buf, "%x %47s %n", &handle, func, &n) < 2) {
+		ret = res ? -EINVAL : -ENOMEM;
+		goto out;
+	}
+	ret = tm_dbg_call(tm, handle, func, &val, res, TM1700_CTL_MAX, "%s", n ? buf + n : "");
+	mutex_lock(&tm->dbg_lock);
+	if (ret)
+		scnprintf(tm->dbg_res, sizeof(tm->dbg_res), "error %d", ret);
+	else
+		scnprintf(tm->dbg_res, sizeof(tm->dbg_res), "0x%x %s", val, res);
+	mutex_unlock(&tm->dbg_lock);
+	ret = len;
+out:
+	kfree(res);
+	kfree(buf);
+	return ret;
+}
+
+static ssize_t tm_rpc_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	struct tm1700 *tm = file->private_data;
+	char buf[TM1700_CTL_MAX + 2];
+	int n;
+
+	mutex_lock(&tm->dbg_lock);
+	n = scnprintf(buf, sizeof(buf), "%s\n", tm->dbg_res);
+	mutex_unlock(&tm->dbg_lock);
+	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
+}
+
+static const struct file_operations tm_rpc_fops = {
+	.open = simple_open,
+	.read = tm_rpc_read,
+	.write = tm_rpc_write,
+	.llseek = default_llseek,
+};
+
 /* -------------------------------------------------------------------- */
 
 static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -1446,6 +1744,7 @@ static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	tm->next_cookie = 0x10b00000;
 	mutex_init(&tm->tx_lock);
 	mutex_init(&tm->cfg_lock);
+	mutex_init(&tm->dbg_lock);
 	spin_lock_init(&tm->lock);
 	INIT_LIST_HEAD(&tm->pending);
 	INIT_LIST_HEAD(&tm->cookies);
@@ -1466,7 +1765,10 @@ static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	tm->sem = dmam_alloc_coherent(dev, SEM_BYTES, &tm->sem_dma, GFP_KERNEL);
 	tm->hctl = dmam_alloc_coherent(dev, RB_BYTES(RB_CTL_SIZE), &tm->hctl_dma, GFP_KERNEL);
 	tm->hdata = dmam_alloc_coherent(dev, RB_BYTES(RB_DATA_SIZE), &tm->hdata_dma, GFP_KERNEL);
-	if (!tm->pbuf || !tm->mproc || !tm->sem || !tm->hctl || !tm->hdata)
+	tm->hfull = dmam_alloc_coherent(dev, RB_BYTES(RB_DATA_SIZE), &tm->hfull_dma, GFP_KERNEL);
+	tm->ff_buf = devm_kmalloc(dev, FF_MAX_READ, GFP_KERNEL);
+	if (!tm->pbuf || !tm->mproc || !tm->sem || !tm->hctl || !tm->hdata || !tm->hfull ||
+	    !tm->ff_buf)
 		return -ENOMEM;
 
 	tm->wq = alloc_ordered_workqueue("tm1700", WQ_HIGHPRI | WQ_MEM_RECLAIM);
@@ -1487,6 +1789,8 @@ static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	debugfs_create_file("ipc", 0400, tm->dbg, tm, &tm_ipc_fops);
 	debugfs_create_file("trace", 0400, tm->dbg, tm, &tm_trace_fops);
 	debugfs_create_file("config", 0400, tm->dbg, tm, &tm_config_fops);
+	debugfs_create_file("mproc", 0400, tm->dbg, tm, &tm_mproc_fops);
+	debugfs_create_file("rpc", 0600, tm->dbg, tm, &tm_rpc_fops);
 
 	ret = devm_rproc_add(dev, rproc);
 	if (ret) {

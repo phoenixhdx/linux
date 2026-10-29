@@ -224,6 +224,10 @@ static int hdx_tm_audio_init(struct hdx_tm *chip)
 	if (!chip->as_cookie)
 		return -ENOMEM;
 	tm1700_set_event_handler(chip->tm, chip->as_cookie, hdx_tm_event, chip);
+	/* the CLink2 module first: the AudioSubsys of the DSP waits for it */
+	ret = hdx_tm_clink_init(chip);
+	if (ret)
+		return ret;
 	ret = tm1700_mod_create(chip->tm, "AudioSubsys", 0, &chip->as_handle,
 				&chip->as_cookie);
 	if (ret)
@@ -841,6 +845,7 @@ err_clink:
 err_codec:
 	snd_card_disconnect(card);
 err:
+	hdx_tm_clink_remove(chip);	/* the module of hdx_tm_audio_init() */
 	destroy_workqueue(chip->wq);
 	return ret;
 }
