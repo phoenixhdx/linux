@@ -290,7 +290,14 @@ static const struct snd_pcm_hardware hdx_tm_playback_hw = {
 		SNDRV_PCM_INFO_BATCH,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	/* the rates of the factory's WAV files: 8000 (prompts) and 48000 */
-	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_48000,
+	/*
+	 * The rate goes to the DSP with the chain (eWavPlayerMWMChainSetup) and
+	 * its wavRes resampler brings it to 48 kHz.  The factory WAV files are
+	 * 8 and 48 kHz; 16, 32 and 44.1 kHz were measured on the HDX 7000
+	 * (doc 32 §3.2).
+	 */
+	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_32000 |
+		 SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
 	.rate_min = 8000,
 	.rate_max = 48000,
 	.channels_min = 1,
@@ -437,13 +444,23 @@ static void hdx_tm_play_work(struct work_struct *w)
 
 	for (i = 0; i < n && READ_ONCE(s->running); i++) {
 		snd_pcm_uframes_t frames = s->frames_per_buf;
+		snd_pcm_sframes_t left = snd_pcm_playback_hw_avail(rt);
 
 		if (READ_ONCE(rt->state) == SNDRV_PCM_STATE_DRAINING) {
-			snd_pcm_sframes_t left = snd_pcm_playback_hw_avail(rt);
-
 			if (left <= 0)
 				break;
 			frames = min_t(snd_pcm_uframes_t, frames, left);
+		} else if (left < (snd_pcm_sframes_t)frames && i) {
+			/*
+			 * The DSP asks to fill its queue (up to 4 buffers, 80 ms,
+			 * at the start or after a slow tick): only what the
+			 * application already wrote goes, the rest the next tick.
+			 * Taking more ran past appl_ptr: an xrun for a client
+			 * with a short buffer (hdx-confaudio keeps 60 ms).  At
+			 * least one buffer per request keeps the pace of the DSP,
+			 * which is the clock of the stream.
+			 */
+			break;
 		}
 		if (hdx_tm_send_buf(s, rt, frames))
 			break;
@@ -476,6 +493,13 @@ static int hdx_tm_play_open(struct snd_pcm_substream *ss)
 	ret = snd_pcm_hw_constraint_minmax(rt, SNDRV_PCM_HW_PARAM_PERIOD_TIME, 10000, UINT_MAX);
 	if (ret < 0)
 		return ret;
+	/*
+	 * The DSP asks for buffers at its own pace through an RPC every tick:
+	 * with the default timeout of the core (max(100 ms, 1.1 x buffer)) a
+	 * moment of CPU load or of an RPC that takes long gave the writer an
+	 * -EIO ("writei: I/O error" of hdx-alsatest, 80 ms buffer).
+	 */
+	ss->wait_time = 1000;
 	chip->play[ss->number].substream = ss;
 	return 0;
 }
@@ -730,6 +754,7 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 	struct device *dev = &adev->dev;
 	struct snd_card *card;
 	struct hdx_tm *chip;
+	struct snd_pcm_substream *ss;
 	int i, ret;
 
 	ret = snd_devm_card_new(dev, index, id, THIS_MODULE, sizeof(*chip), &card);
@@ -765,13 +790,16 @@ static int hdx_tm_probe(struct auxiliary_device *adev,
 	strscpy(card->mixername, "TriMedia", sizeof(card->mixername));
 
 	/* playback: the WavPlayers; capture: the IPS tap (snd-hdx-trimedia-mic.c) */
-	ret = snd_pcm_new(card, "HDX TriMedia", 0, NUM_WAVPLAYERS, 1, &chip->pcm);
+	ret = snd_pcm_new(card, "HDX TriMedia", 0, NUM_WAVPLAYERS, HDX_TM_CAP_SUBDEVS, &chip->pcm);
 	if (ret)
 		goto err;
 	chip->pcm->private_data = chip;
 	strscpy(chip->pcm->name, "HDX TriMedia", sizeof(chip->pcm->name));
 	snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_PLAYBACK, &hdx_tm_playback_ops);
 	snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_CAPTURE, &hdx_tm_capture_ops);
+	hdx_tm_cap_names_set(chip->pcm);
+	for (ss = chip->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream; ss; ss = ss->next)
+		snprintf(ss->name, sizeof(ss->name), "WavPlayer %d", ss->number);
 	snd_pcm_set_managed_buffer_all(chip->pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
 
 	for (i = 0; i < ARRAY_SIZE(hdx_tm_cfg_ctls); i++) {
