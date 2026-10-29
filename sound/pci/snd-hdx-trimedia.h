@@ -309,6 +309,15 @@ int hdx_tm_clink_init(struct hdx_tm *chip);
 int hdx_tm_clink_sync(struct hdx_tm *chip);
 
 /*
+ * hdx_tm_mixer_pod_added - a pod joined the CLink2 chain: if the room is
+ * muted, assert the mute again (eAudioInputs 0) so that the pod's LED follows
+ *
+ * :param chip: the chip
+ * :type chip: struct hdx_tm
+ */
+void hdx_tm_mixer_pod_added(struct hdx_tm *chip);
+
+/*
  * hdx_tm_clink_probe - create the CLink2 telephony interface
  *
  * Creates the character device of the call control (the ioctls of the

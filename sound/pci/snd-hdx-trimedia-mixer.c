@@ -119,6 +119,23 @@ static int input_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	return 1;
 }
 
+/*
+ * A pod joined the chain (CLink2DeviceList, created = 1): the firmware
+ * sends it the global mute on discovery ("CLinkDEP: sending mute of N"),
+ * but the host asserts it again when the room is muted so that its LED
+ * can never come up green on a muted room.  Runs in the tm1700 poll work
+ * (the handlers of the DSP's messages): tm1700_post, no answer awaited.
+ */
+void hdx_tm_mixer_pod_added(struct hdx_tm *chip)
+{
+	struct hdx_tm_mixer *mx = chip->mixer;
+
+	if (!mx || READ_ONCE(mx->input[0]))
+		return;
+	tm1700_post(chip->tm, 0, chip->as_handle, "ApiReceive", "%d %d %d %d %d %d",
+		    AS_AUDIO_INPUTS, 0, 0, 100, 0, 0);
+}
+
 /* -------------------------------------------------------------------- */
 /* the enumerated ones: test tone (24), call mix (28), DTMF (25/26)      */
 

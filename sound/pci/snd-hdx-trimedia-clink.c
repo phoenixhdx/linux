@@ -687,6 +687,8 @@ static void hdx_tm_clink_devices(struct hdx_tm *chip, const u8 *a, size_t len)
 			sizeof(chip->clink->devices));
 		mutex_unlock(&chip->clink->dev_lock);
 	}
+	if (clink_w(a, 1))
+		hdx_tm_mixer_pod_added(chip);
 	tm1700_emit_event(chip->tm, "CLINK_DEVICES",
 			  "count=%u created=%u devices=%s",
 			  clink_w(a, 0), clink_w(a, 1), devs);
