@@ -1582,8 +1582,9 @@ static int tm_ipc_show(struct seq_file *s, void *unused)
 	struct tm1700 *tm = s->private;
 	unsigned int i, head;
 
-	seq_printf(s, "# running=%d rings=%d ctl tx=%llu rx=%llu data tx=%llu rx=%llu\n",
-		   tm->running, !!tm->tctl, tm->msgs_tx, tm->msgs_rx, tm->data_tx, tm->data_rx);
+	seq_printf(s, "# running=%d rings=%d ctl tx=%llu rx=%llu data tx=%llu rx=%llu remmsg=%x\n",
+		   tm->running, !!tm->tctl, tm->msgs_tx, tm->msgs_rx, tm->data_tx, tm->data_rx,
+		   tm->remmsg_handle);
 	head = READ_ONCE(tm->log_head);
 	for (i = head > LOG_LINES ? head - LOG_LINES : 0; i < head; i++) {
 		struct tm_log *l = &tm->log[i % LOG_LINES];
