@@ -297,6 +297,18 @@ void hdx_tm_codec_remove(struct hdx_tm *chip);
 int hdx_tm_clink_init(struct hdx_tm *chip);
 
 /*
+ * hdx_tm_clink_sync - CLink2SyncInit(0), the start of the mic pod discovery
+ *
+ * What SysMsgInit of avc does after the audio modules are created.
+ *
+ * :param chip: the chip, after hdx_tm_clink_init()
+ * :type chip: struct hdx_tm
+ * :returns: 0, an eErrorT of the DSP or a negative errno
+ * :rtype: int
+ */
+int hdx_tm_clink_sync(struct hdx_tm *chip);
+
+/*
  * hdx_tm_clink_probe - create the CLink2 telephony interface
  *
  * Creates the character device of the call control (the ioctls of the

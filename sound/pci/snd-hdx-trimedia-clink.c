@@ -1046,6 +1046,23 @@ err_c:
 	return ret;
 }
 
+/*
+ * CLink2SyncInit(UseExternalLVDS): what SysMsgInit of avc does once the
+ * EClink exists (the CLink2SyncInit entry of its proxy table; 1 only on a
+ * kRoosevelt whose IDPROM says so, 0 on the HDX 7000)
+ * [re/out: SysMsgInit@0x10302f50].  Without it the CLink2 stack of the DSP
+ * waits ~120 s, says "starting without client sync" and its discovery of
+ * the mic pods times out ("discovery initialization timeout").
+ */
+int hdx_tm_clink_sync(struct hdx_tm *chip)
+{
+	struct hdx_tm_clink *c = chip->clink;
+
+	if (!c)
+		return -ENODEV;
+	return tm1700_call(chip->tm, 0, c->handle, "CLink2SyncInit", NULL, 0, "%d", 0);
+}
+
 int hdx_tm_clink_probe(struct hdx_tm *chip, struct device *dev)
 {
 	struct class *cls = chip->tm_class;

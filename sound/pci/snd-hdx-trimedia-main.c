@@ -274,6 +274,10 @@ static int hdx_tm_audio_init(struct hdx_tm *chip)
 		/* ChanOpen() */
 		tm1700_call(chip->tm, 0, chip->wav_handle[i], "ChangeState", NULL, 0, "%d", 1);
 	}
+	/* SysMsgInit: the CLink2 stack starts the discovery of the mic pods */
+	ret = hdx_tm_clink_sync(chip);
+	if (ret)
+		dev_warn(chip->card->dev, "CLink2SyncInit: %d\n", ret);
 	return 0;
 }
 
