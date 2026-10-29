@@ -1351,10 +1351,12 @@ static void tm_rx_data_msg(struct tm1700 *tm, u8 *m, u32 len)
 	if (len < TM1700_INPUT_HDR + 0x40)
 		return;
 	m[TM1700_INPUT_HDR - 1] = '\0';
-	tm_log(tm, '{', m, strlen(m));
 	if (sscanf(m, "%x %d CALL %15s %x", &tag, &prio, func, &handle) != 4 ||
-	    strcmp(func, "Input"))
+	    strcmp(func, "Input")) {
+		tm_log(tm, '{', m, strlen(m));
 		return;
+	}
+	/* the Inputs (the tap: 50 a second per flow) only count: data rx */
 	desc_len = get_unaligned_le16(m + TM1700_INPUT_HDR + 0x08);
 	pdata = get_unaligned_le32(m + TM1700_INPUT_HDR + 0x10);
 	ptr = get_unaligned_le32(m + TM1700_INPUT_HDR + 0x18);
