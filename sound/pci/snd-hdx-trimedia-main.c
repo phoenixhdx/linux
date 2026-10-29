@@ -292,12 +292,14 @@ static const struct snd_pcm_hardware hdx_tm_playback_hw = {
 	/* the rates of the factory's WAV files: 8000 (prompts) and 48000 */
 	/*
 	 * The rate goes to the DSP with the chain (eWavPlayerMWMChainSetup) and
-	 * its wavRes resampler brings it to 48 kHz.  The factory WAV files are
-	 * 8 and 48 kHz; 16, 32 and 44.1 kHz were measured on the HDX 7000
-	 * (doc 32 §3.2).
+	 * its wavRes resampler brings it to 48 kHz.  Measured on the HDX 7000
+	 * (2026-10-29): 8, 16, 32 and 48 kHz play at the right pace; 44.1 kHz
+	 * ASSERTS the DSP ("This Resampling ratio is NOT supported",
+	 * Resample.c:1579: the processor goes off line), so it must never get
+	 * there: alsa-lib's plug converts it.
 	 */
 	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_32000 |
-		 SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
+		 SNDRV_PCM_RATE_48000,
 	.rate_min = 8000,
 	.rate_max = 48000,
 	.channels_min = 1,
