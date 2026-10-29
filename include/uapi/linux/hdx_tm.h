@@ -19,7 +19,7 @@
  *  /dev/hdx_tm_micN  the mic: HDX_TM_IOC_MIC_QUERY (trigger the MicQuery;
  *                    the answer arrives as a uevent) and the IPS tap
  *                    (HDX_TM_IOC_IPS_TAP arms it, read()/poll() then
- *                    delivers the raw "[u16 BE flow#][samples]" buffers the
+ *                    delivers the raw "[u16 LE flow#][samples]" buffers the
  *                    DSP sends on its AMIPS channel).
  *  /dev/hdx_tm_ctlN  the remaining control ops of the AudioSubsys: the
  *                    generic HDX_TM_CTL_IOC_OP forwards
@@ -296,7 +296,7 @@ struct hdx_tm_clink_dtmf {
 /*
  * HDX_TM_IOC_IPS_TAP: arm or disarm the IPS debug tap of the DSP
  * (ApiReceive(eSetIPSFlag, flag)).  While armed, the DSP sends the raw
- * tap buffers ("[u16 BE flow#][samples]") to the AMIPS channel of the
+ * tap buffers ("[u16 LE flow#][samples]") to the AMIPS channel of the
  * host and read()/poll() of the device deliver them.
  * Argument: an int, 1 to arm the tap, 0 to disarm it.
  * Return: 0 on eErrorT == 0, a negative errno otherwise.

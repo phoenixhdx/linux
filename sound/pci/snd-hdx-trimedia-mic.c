@@ -21,7 +21,7 @@
  *    [audio1.c:3238-3239] and ApiReceive(eSetIPSFlag, 0, 0, 0, 0, 0)
  *    disarms it [audio1.c:4955-4957]; eSetIPSFlag = 5 [dwarf1.txt:1];
  *  - the data:   the DSP sends "CALL Input <cookie>" buffers of
- *    "[u16 BE flow#][samples]" (<= 0x1400 B) to the AMIPS channel of the
+ *    "[u16 LE flow#][samples]" (<= 0x1400 B) to the AMIPS channel of the
  *    host [audio1.c:1327-1380 (AudioIPSInput); doc 32 §8.2].
  *
  * The probe does what AudioManModInit does: it clones AudioIPSOut on the
@@ -69,6 +69,21 @@ module_param(cap_flow_r, uint, 0644);
 MODULE_PARM_DESC(cap_flow_r, "Flow of the IPS tap for the right capture channel");
 
 /*
+ * What the tap carries.  On the real DSP the flows of AudioIPSOut are the
+ * "capture IDs" of its audio probes, in the order they were added: the tap
+ * sends nothing until the shell arms some ("aprobe testpoint probe <n>",
+ * "aprobe capmode on"; "aprobe testpoint list" names them).  By default
+ * the VCR/DVD out L/R (6/7): the near-end send mix (the mics after the
+ * canceller and the mute, plus the test tone), without the WavPlayers (the
+ * remote guests): what goes to the far end.  Measured on the HDX 7000
+ * (2026-10-29): flows 0/1 at 48 kHz, 50 buffers of 960 samples a second.
+ */
+static char *cap_probes = "6,7";
+module_param(cap_probes, charp, 0444);
+MODULE_PARM_DESC(cap_probes,
+		 "Test points of the DSP armed for the tap (aprobe testpoint list), in flow order; empty: none");
+
+/*
  * The private state of the mic path of one chip: the character device
  * (the cdev is added before the node, so there is never a node without a
  * cdev behind it, the ti_davinci_hd pattern) and the queue of the tap
@@ -90,6 +105,7 @@ struct hdx_tm_mic {
 	wait_queue_head_t tap_wait;
 	unsigned int tap_bytes;		/* the bytes queued */
 	bool tap_on;			/* the eSetIPSFlag state */
+	bool probes_armed;		/* cap_probes sent to the DSP */
 	bool tap_cdev;			/* armed for /dev/hdx_tm_micN */
 	bool tap_pcm;			/* armed for the ALSA capture */
 
@@ -106,7 +122,7 @@ struct hdx_tm_mic {
 
 /*
  * One tap buffer queued for read(): the raw bytes of the AMIPS Input
- * message, "[u16 BE flow#][samples]" [re/out/avc-audio/audio1.c:1327-1380].
+ * message, "[u16 LE flow#][samples]" [re/out/avc-audio/audio1.c:1327-1380].
  * The queue is a plain linked list guarded by the tap_lock of the mic
  * state; the total bytes are bounded by HDX_TM_TAP_QUEUE_MAX so a slow
  * reader cannot exhaust memory.
@@ -134,7 +150,8 @@ static void hdx_tm_cap_feed(struct hdx_tm_mic *m, const u8 *data, size_t len)
 
 	if (len < 2)
 		return;
-	flow = data[0] << 8 | data[1];
+	/* the DSP's byte order: AudioIPSInput of avc swaps it to the host's */
+	flow = get_unaligned_le16(data);
 	if (flow == cap_flow_l)
 		ch = 0;
 	else if (flow == cap_flow_r)
@@ -189,7 +206,7 @@ out:
  *
  * The DSP sends the tap buffers to this callback ("CALL Input <cookie>")
  * [doc 32 §8.2; tm1700_rproc.c tm_rx_data_msg].  The buffer is
- * "[u16 BE flow#][samples]" (<= 0x1400 B) [re/out/avc-audio/audio1.c:1327-
+ * "[u16 LE flow#][samples]" (<= 0x1400 B) [re/out/avc-audio/audio1.c:1327-
  * 1380 (AudioIPSInput), which byte-swaps the u16 flow number and stores the
  * rest per flow]; the factory uses the flows for its TCP data streaming
  * (DataStreamingCmd).  The driver queues the whole buffer as it arrives —
@@ -206,7 +223,7 @@ out:
  * :type desc: const void *
  * :param desc_len: the length of @desc
  * :type desc_len: size_t
- * :param data: the tap buffer "[u16 BE flow#][samples]", from pData on
+ * :param data: the tap buffer "[u16 LE flow#][samples]", from pData on
  * :type data: const void *
  * :param len: the length of @data
  * :type len: size_t
@@ -316,6 +333,26 @@ static int hdx_tm_mic_query(struct hdx_tm *chip, int mic)
  * :returns: 0 on eErrorT == 0, a negative errno otherwise
  * :rtype: int
  */
+/* the probes of cap_probes and the capture mode, before the tap is armed */
+static void hdx_tm_mic_probes(struct hdx_tm_mic *m)
+{
+	char buf[64], cmd[48], *p, *t;
+
+	if (!cap_probes || !*cap_probes)
+		return;
+	strscpy(buf, cap_probes, sizeof(buf));
+	/* a re-arm must not add them twice: the capture IDs would move */
+	tm1700_shell(m->chip->tm, "aprobe capmode off");
+	for (p = buf; (t = strsep(&p, ",")); ) {
+		t = strim(t);
+		if (!*t)
+			continue;
+		snprintf(cmd, sizeof(cmd), "aprobe testpoint probe %s", t);
+		tm1700_shell(m->chip->tm, cmd);
+	}
+	tm1700_shell(m->chip->tm, "aprobe capmode on");
+}
+
 static int hdx_tm_mic_set_tap(struct hdx_tm_mic *m, bool on)
 {
 	int ret;
@@ -323,6 +360,10 @@ static int hdx_tm_mic_set_tap(struct hdx_tm_mic *m, bool on)
 	on = on || m->tap_cdev || m->tap_pcm;
 	if (m->tap_on == on)
 		return 0;
+	if (on && !m->probes_armed) {
+		hdx_tm_mic_probes(m);
+		m->probes_armed = true;
+	}
 	/* eSetIPSFlag = 5 [re/out/avc-audio/dwarf1.txt:1] */
 	ret = hdx_tm_mic_api(m->chip, 5, on ? 1 : 0, 0, 0, 0, 0);
 	if (!ret)
@@ -335,7 +376,7 @@ static int hdx_tm_mic_set_tap(struct hdx_tm_mic *m, bool on)
  *
  * Blocks until the tap queues buffers (or the file is closed), and copies
  * the queued buffers to userspace.  Each buffer is the raw AMIPS Input
- * message "[u16 BE flow#][samples]" [re/out/avc-audio/audio1.c:1327-1380].
+ * message "[u16 LE flow#][samples]" [re/out/avc-audio/audio1.c:1327-1380].
  * The buffer has no length field, so each read() returns exactly one, like
  * a datagram (-EMSGSIZE if it does not fit, up to 0x1400 bytes); the reader
  * demultiplexes the up to 16 flows by the 2-byte big-endian flow number.  Returns -ENXIO while the tap is disarmed (no data will come).
