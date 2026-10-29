@@ -63,22 +63,30 @@
  */
 static unsigned int cap_flow_l;
 module_param(cap_flow_l, uint, 0644);
-MODULE_PARM_DESC(cap_flow_l, "Flow of the IPS tap for the left capture channel");
+MODULE_PARM_DESC(cap_flow_l, "Flow of the IPS tap for the left channel of capture subdevice 0");
 static unsigned int cap_flow_r = 1;
 module_param(cap_flow_r, uint, 0644);
-MODULE_PARM_DESC(cap_flow_r, "Flow of the IPS tap for the right capture channel");
+MODULE_PARM_DESC(cap_flow_r, "Flow of the IPS tap for the right channel of capture subdevice 0");
 
 /*
  * What the tap carries.  On the real DSP the flows of AudioIPSOut are the
  * "capture IDs" of its audio probes, in the order they were added: the tap
  * sends nothing until the shell arms some ("aprobe testpoint probe <n>",
  * "aprobe capmode on"; "aprobe testpoint list" names them).  By default
- * the VCR/DVD out L/R (6/7): the near-end send mix (the mics after the
- * canceller and the mute, plus the test tone), without the WavPlayers (the
- * remote guests): what goes to the far end.  Measured on the HDX 7000
- * (2026-10-29): flows 0/1 at 48 kHz, 50 buffers of 960 samples a second.
+ * three stereo pairs, one per capture subdevice (flows 2k, 2k + 1):
+ *   0  VCR/DVD out L/R (6/7): the near-end send mix (the mics after the
+ *      canceller and the mute, plus the test tone), without the WavPlayers
+ *      (the remote guests): what goes to the far end;
+ *   1  Line In L/R (8/9);
+ *   2  VCR/DVD in L/R (4/5).
+ * Measured on the HDX 7000 (2026-10-29): 48 kHz, 50 buffers of 960 samples
+ * a second per flow.
  */
-static char *cap_probes = "6,7";
+#define HDX_TM_CAP_SUBS		3
+static const char *const hdx_tm_cap_names[HDX_TM_CAP_SUBS] = {
+	"Sala (mezcla de envío)", "Line In", "VCR In",
+};
+static char *cap_probes = "6,7,8,9,4,5";
 module_param(cap_probes, charp, 0444);
 MODULE_PARM_DESC(cap_probes,
 		 "Test points of the DSP armed for the tap (aprobe testpoint list), in flow order; empty: none");
@@ -107,18 +115,28 @@ struct hdx_tm_mic {
 	bool tap_on;			/* the eSetIPSFlag state */
 	bool probes_armed;		/* cap_probes sent to the DSP */
 	bool tap_cdev;			/* armed for /dev/hdx_tm_micN */
-	bool tap_pcm;			/* armed for the ALSA capture */
 
-	/* the ALSA capture of the tap (flows cap_flow_l/cap_flow_r) */
+	/* the ALSA capture of the tap: one subdevice per pair of flows */
 	spinlock_t cap_lock;
-	struct snd_pcm_substream *cap_ss;
-	bool cap_running;
-	snd_pcm_uframes_t cap_ptr;	/* frames written into the buffer */
-	snd_pcm_uframes_t cap_period_pos;
-	s16 cap_stage[2][HDX_TM_CAP_STAGE];	/* L/R of the current 20 ms */
-	unsigned int cap_have[2];
-	u64 cap_frames, cap_lost;
+	unsigned int tap_pcm_users;	/* capture subdevices prepared */
+	struct hdx_tm_cap {
+		struct snd_pcm_substream *ss;
+		bool running, prepared;
+		snd_pcm_uframes_t ptr;	/* frames written into the buffer */
+		snd_pcm_uframes_t period_pos;
+		s16 stage[2][HDX_TM_CAP_STAGE];	/* L/R of the current 20 ms */
+		unsigned int have[2];
+		u64 frames, lost;
+	} cap[HDX_TM_CAP_SUBS];
 };
+
+/* the flows of the left/right channel of capture subdevice @sub */
+static unsigned int hdx_tm_cap_flow(unsigned int sub, unsigned int ch)
+{
+	if (sub == 0)
+		return ch ? cap_flow_r : cap_flow_l;
+	return 2 * sub + ch;
+}
 
 /*
  * One tap buffer queued for read(): the raw bytes of the AMIPS Input
@@ -142,9 +160,10 @@ struct hdx_tm_mic_buf {
  */
 static void hdx_tm_cap_feed(struct hdx_tm_mic *m, const u8 *data, size_t len)
 {
-	struct snd_pcm_substream *ss;
+	struct snd_pcm_substream *ss = NULL;
 	struct snd_pcm_runtime *rt;
-	unsigned int flow, ch, n, i, elapsed = 0;
+	unsigned int flow, ch = 0, n, i, sub, elapsed = 0;
+	struct hdx_tm_cap *c = NULL;
 	unsigned long flags;
 	__le16 *dst;
 
@@ -152,47 +171,49 @@ static void hdx_tm_cap_feed(struct hdx_tm_mic *m, const u8 *data, size_t len)
 		return;
 	/* the DSP's byte order: AudioIPSInput of avc swaps it to the host's */
 	flow = get_unaligned_le16(data);
-	if (flow == cap_flow_l)
-		ch = 0;
-	else if (flow == cap_flow_r)
-		ch = 1;
-	else
+	for (sub = 0; sub < HDX_TM_CAP_SUBS && !c; sub++)
+		for (ch = 0; ch < 2; ch++)
+			if (hdx_tm_cap_flow(sub, ch) == flow) {
+				c = &m->cap[sub];
+				break;
+			}
+	if (!c)
 		return;
 	n = min_t(size_t, (len - 2) / 2, HDX_TM_CAP_STAGE);
 
 	spin_lock_irqsave(&m->cap_lock, flags);
-	ss = m->cap_ss;
-	if (!ss || !m->cap_running)
+	ss = c->ss;
+	if (!ss || !c->running)
 		goto out;
 	rt = ss->runtime;
-	if (m->cap_have[ch]) {
+	if (c->have[ch]) {
 		/* the other flow did not come: drop the stale half */
-		m->cap_lost += m->cap_have[ch];
-		m->cap_have[ch ^ 1] = 0;
+		c->lost += c->have[ch];
+		c->have[ch ^ 1] = 0;
 	}
 	for (i = 0; i < n; i++)
-		m->cap_stage[ch][i] = get_unaligned_le16(data + 2 + 2 * i);
-	m->cap_have[ch] = n;
-	if (rt->channels == 2 && (!m->cap_have[0] || !m->cap_have[1]))
+		c->stage[ch][i] = get_unaligned_le16(data + 2 + 2 * i);
+	c->have[ch] = n;
+	if (rt->channels == 2 && (!c->have[0] || !c->have[1]))
 		goto out;
 	if (rt->channels == 1 && ch != 0)
 		goto out;
 
-	n = rt->channels == 2 ? min(m->cap_have[0], m->cap_have[1]) : m->cap_have[0];
+	n = rt->channels == 2 ? min(c->have[0], c->have[1]) : c->have[0];
 	dst = (__le16 *)rt->dma_area;	/* S16_LE on a big-endian CPU */
 	for (i = 0; i < n; i++) {
-		snd_pcm_uframes_t pos = (m->cap_ptr + i) % rt->buffer_size;
+		snd_pcm_uframes_t pos = (c->ptr + i) % rt->buffer_size;
 
-		dst[pos * rt->channels] = cpu_to_le16(m->cap_stage[0][i]);
+		dst[pos * rt->channels] = cpu_to_le16(c->stage[0][i]);
 		if (rt->channels == 2)
-			dst[pos * 2 + 1] = cpu_to_le16(m->cap_stage[1][i]);
+			dst[pos * 2 + 1] = cpu_to_le16(c->stage[1][i]);
 	}
-	m->cap_ptr += n;
-	m->cap_frames += n;
-	m->cap_have[0] = m->cap_have[1] = 0;
-	m->cap_period_pos += n;
-	while (m->cap_period_pos >= rt->period_size) {
-		m->cap_period_pos -= rt->period_size;
+	c->ptr += n;
+	c->frames += n;
+	c->have[0] = c->have[1] = 0;
+	c->period_pos += n;
+	while (c->period_pos >= rt->period_size) {
+		c->period_pos -= rt->period_size;
 		elapsed++;
 	}
 out:
@@ -237,7 +258,7 @@ static void hdx_tm_mic_ips_input(void *priv, const void *desc, size_t desc_len,
 
 	if (!len || len > TM1700_DATA_MAX)
 		return;
-	if (READ_ONCE(m->tap_pcm))
+	if (READ_ONCE(m->tap_pcm_users))
 		hdx_tm_cap_feed(m, data, len);
 	if (!READ_ONCE(m->tap_cdev))
 		return;
@@ -357,7 +378,7 @@ static int hdx_tm_mic_set_tap(struct hdx_tm_mic *m, bool on)
 {
 	int ret;
 
-	on = on || m->tap_cdev || m->tap_pcm;
+	on = on || m->tap_cdev || m->tap_pcm_users;
 	if (m->tap_on == on)
 		return 0;
 	if (on && !m->probes_armed) {
@@ -537,18 +558,33 @@ static const struct snd_pcm_hardware hdx_tm_capture_hw = {
 	.periods_max = 64,
 };
 
+static struct hdx_tm_cap *hdx_tm_cap_of(struct snd_pcm_substream *ss)
+{
+	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
+
+	return chip->mic && ss->number < HDX_TM_CAP_SUBS ? &chip->mic->cap[ss->number] : NULL;
+}
+
 static int hdx_tm_cap_open(struct snd_pcm_substream *ss)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
 	struct hdx_tm_mic *m = chip->mic;
+	struct hdx_tm_cap *c = hdx_tm_cap_of(ss);
 	unsigned long flags;
+	int ret;
 
-	if (!m)
+	if (!c)
 		return -ENODEV;
 	ss->runtime->hw = hdx_tm_capture_hw;
+	/* the tap comes in 20 ms buffers: whole multiples of them */
+	ret = snd_pcm_hw_constraint_step(ss->runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 960);
+	if (ret < 0)
+		return ret;
+	/* the poll of the rings and the 20 ms buffers: more than 100 ms of slack */
+	ss->wait_time = 1000;
 	spin_lock_irqsave(&m->cap_lock, flags);
-	m->cap_ss = ss;
-	m->cap_running = false;
+	c->ss = ss;
+	c->running = false;
 	spin_unlock_irqrestore(&m->cap_lock, flags);
 	return 0;
 }
@@ -557,10 +593,12 @@ static int hdx_tm_cap_hw_free(struct snd_pcm_substream *ss)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
 	struct hdx_tm_mic *m = chip->mic;
+	struct hdx_tm_cap *c = hdx_tm_cap_of(ss);
 
 	mutex_lock(&chip->lock);
-	if (m->tap_pcm) {
-		m->tap_pcm = false;
+	if (c && c->prepared) {
+		c->prepared = false;
+		m->tap_pcm_users--;
 		hdx_tm_mic_set_tap(m, false);
 	}
 	mutex_unlock(&chip->lock);
@@ -571,12 +609,13 @@ static int hdx_tm_cap_close(struct snd_pcm_substream *ss)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
 	struct hdx_tm_mic *m = chip->mic;
+	struct hdx_tm_cap *c = hdx_tm_cap_of(ss);
 	unsigned long flags;
 
 	hdx_tm_cap_hw_free(ss);
 	spin_lock_irqsave(&m->cap_lock, flags);
-	m->cap_running = false;
-	m->cap_ss = NULL;
+	c->running = false;
+	c->ss = NULL;
 	spin_unlock_irqrestore(&m->cap_lock, flags);
 	return 0;
 }
@@ -586,22 +625,26 @@ static int hdx_tm_cap_prepare(struct snd_pcm_substream *ss)
 {
 	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
 	struct hdx_tm_mic *m = chip->mic;
+	struct hdx_tm_cap *c = hdx_tm_cap_of(ss);
 	unsigned long flags;
 	int ret = 0;
 
 	spin_lock_irqsave(&m->cap_lock, flags);
-	m->cap_running = false;
-	m->cap_ptr = 0;
-	m->cap_period_pos = 0;
-	m->cap_have[0] = m->cap_have[1] = 0;
+	c->running = false;
+	c->ptr = 0;
+	c->period_pos = 0;
+	c->have[0] = c->have[1] = 0;
 	spin_unlock_irqrestore(&m->cap_lock, flags);
 
 	mutex_lock(&chip->lock);
-	if (!m->tap_pcm) {
-		m->tap_pcm = true;
+	if (!c->prepared) {
+		c->prepared = true;
+		m->tap_pcm_users++;
 		ret = hdx_tm_mic_set_tap(m, false);
-		if (ret)
-			m->tap_pcm = false;
+		if (ret) {
+			c->prepared = false;
+			m->tap_pcm_users--;
+		}
 	}
 	mutex_unlock(&chip->lock);
 	return ret ? -EIO : 0;
@@ -609,18 +652,17 @@ static int hdx_tm_cap_prepare(struct snd_pcm_substream *ss)
 
 static int hdx_tm_cap_trigger(struct snd_pcm_substream *ss, int cmd)
 {
-	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
-	struct hdx_tm_mic *m = chip->mic;
+	struct hdx_tm_cap *c = hdx_tm_cap_of(ss);
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		m->cap_have[0] = m->cap_have[1] = 0;
-		m->cap_running = true;
+		c->have[0] = c->have[1] = 0;
+		c->running = true;
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		m->cap_running = false;
+		c->running = false;
 		return 0;
 	default:
 		return -EINVAL;
@@ -629,9 +671,17 @@ static int hdx_tm_cap_trigger(struct snd_pcm_substream *ss, int cmd)
 
 static snd_pcm_uframes_t hdx_tm_cap_pointer(struct snd_pcm_substream *ss)
 {
-	struct hdx_tm *chip = snd_pcm_substream_chip(ss);
+	return READ_ONCE(hdx_tm_cap_of(ss)->ptr) % ss->runtime->buffer_size;
+}
 
-	return READ_ONCE(chip->mic->cap_ptr) % ss->runtime->buffer_size;
+/* the names of the capture subdevices (arecord -l, the web mixer) */
+void hdx_tm_cap_names_set(struct snd_pcm *pcm)
+{
+	struct snd_pcm_substream *ss;
+
+	for (ss = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream; ss; ss = ss->next)
+		if (ss->number < HDX_TM_CAP_SUBS)
+			strscpy(ss->name, hdx_tm_cap_names[ss->number], sizeof(ss->name));
 }
 
 const struct snd_pcm_ops hdx_tm_capture_ops = {
@@ -793,7 +843,8 @@ void hdx_tm_mic_remove(struct hdx_tm *chip)
 
 	/* disarm the tap so the DSP stops sending while the node is gone */
 	mutex_lock(&chip->lock);
-	m->tap_cdev = m->tap_pcm = false;
+	m->tap_cdev = false;
+	m->tap_pcm_users = 0;
 	hdx_tm_mic_set_tap(m, false);
 	mutex_unlock(&chip->lock);
 

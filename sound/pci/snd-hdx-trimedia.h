@@ -364,6 +364,9 @@ int hdx_tm_mic_probe(struct hdx_tm *chip, struct device *dev);
 
 /* the ALSA capture of the IPS tap (snd-hdx-trimedia-mic.c) */
 extern const struct snd_pcm_ops hdx_tm_capture_ops;
+/* the capture subdevices: 0 the send mix, 1 Line In, 2 VCR In (mic.c) */
+#define HDX_TM_CAP_SUBDEVS	3
+void hdx_tm_cap_names_set(struct snd_pcm *pcm);
 
 /*
  * hdx_tm_mic_remove - destroy the mic interface
