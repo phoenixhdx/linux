@@ -134,6 +134,13 @@ struct hdx_tm_clink {
 	struct cdev cdev;
 	struct device *node;	/* the /dev/hdx_tm_callN node (device_create) */
 	dev_t devt;
+	/*
+	 * The devices on the chain now (sysfs "clink_devices"): the list of the
+	 * last CLink2DeviceList with created = 1, "type:sw:hw,..." in hex;
+	 * empty after one with created = 0 (a pod unplugged).
+	 */
+	struct mutex dev_lock;
+	char devices[16 * 30 + 1];
 };
 
 /* -------------------------------------------------------------------- */
@@ -674,10 +681,34 @@ static void hdx_tm_clink_devices(struct hdx_tm *chip, const u8 *a, size_t len)
 		off += scnprintf(devs + off, sizeof(devs) - off, "%s%u:%x:%x",
 				 i ? "," : "", clink_w(a, 2 + 3 * i),
 				 clink_w(a, 3 + 3 * i), clink_w(a, 4 + 3 * i));
+	if (chip->clink) {
+		mutex_lock(&chip->clink->dev_lock);
+		strscpy(chip->clink->devices, clink_w(a, 1) ? devs : "",
+			sizeof(chip->clink->devices));
+		mutex_unlock(&chip->clink->dev_lock);
+	}
 	tm1700_emit_event(chip->tm, "CLINK_DEVICES",
 			  "count=%u created=%u devices=%s",
 			  clink_w(a, 0), clink_w(a, 1), devs);
 }
+
+/*
+ * /sys/class/hdx_tm/hdx_tm_callN/clink_devices: the chain as the last
+ * CLINK_DEVICES left it, so that a daemon that starts after the pods were
+ * plugged in (hdxd) knows them without waiting for a replug.
+ */
+static ssize_t clink_devices_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct hdx_tm_clink *c = dev_get_drvdata(dev);
+	ssize_t n;
+
+	mutex_lock(&c->dev_lock);
+	n = sysfs_emit(buf, "%s\n", c->devices);
+	mutex_unlock(&c->dev_lock);
+	return n;
+}
+static DEVICE_ATTR_RO(clink_devices);
 
 /*
  * hdx_tm_clink_event - the handler of the binary CallCallbacks cookie
@@ -1016,6 +1047,7 @@ int hdx_tm_clink_init(struct hdx_tm *chip)
 	if (!c)
 		return -ENOMEM;
 	c->chip = chip;
+	mutex_init(&c->dev_lock);
 	chip->clink = c;
 
 	/*
@@ -1085,13 +1117,15 @@ int hdx_tm_clink_probe(struct hdx_tm *chip, struct device *dev)
 	ret = cdev_add(&c->cdev, c->devt, 1);
 	if (ret)
 		goto err_devt;
-	c->node = device_create(cls, dev, c->devt, NULL, "hdx_tm_call%d",
+	c->node = device_create(cls, dev, c->devt, c, "hdx_tm_call%d",
 				chip->tm_instance);
 	if (IS_ERR(c->node)) {
 		ret = PTR_ERR(c->node);
 		c->node = NULL;
 		goto err_cdev;
 	}
+	if (device_create_file(c->node, &dev_attr_clink_devices))
+		dev_warn(dev, "no clink_devices in sysfs\n");
 	return 0;
 err_cdev:
 	cdev_del(&c->cdev);
@@ -1115,8 +1149,10 @@ void hdx_tm_clink_remove(struct hdx_tm *chip)
 	 * guard keeps the node-less case safe anyway.
 	 */
 	cls = chip->tm_class;
-	if (cls && c->node)
+	if (cls && c->node) {
+		device_remove_file(c->node, &dev_attr_clink_devices);
 		device_destroy(cls, c->devt);
+	}
 	if (c->devt) {
 		cdev_del(&c->cdev);
 		unregister_chrdev_region(c->devt, 1);
