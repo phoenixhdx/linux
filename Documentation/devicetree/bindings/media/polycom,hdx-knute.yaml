@@ -25,6 +25,51 @@ properties:
   reg:
     maxItems: 1
 
+  '#address-cells':
+    const: 1
+
+  '#size-cells':
+    const: 0
+
+  polycom,routes:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: the output (0-3 the DM642, 4 the capture of the
+            DM6467, 5 the NEPV path)
+          maximum: 5
+        - description: the input (0-2 the PixelWorks, 3 the NEPV input)
+          maximum: 3
+    description:
+      The routes of the crossbar that the board fixes, as pairs of
+      <output input>.  Several outputs can take the same input.
+
+patternProperties:
+  "^input@[0-2]$":
+    type: object
+    description:
+      An input of a PixelWorks digitizer.  The Knute generates its timing
+      (the mode that the digitizer outputs, 1280x720 at 60 Hz).
+    properties:
+      reg:
+        maximum: 2
+
+      polycom,amplifier:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          The THS7303 in front of the digitizer.  It is programmed for a
+          component camera.
+
+      polycom,amplifier-input:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum: [0, 1]
+        description: The input of the mux of the amplifier.
+
+    required:
+      - reg
+
+    additionalProperties: false
+
 required:
   - compatible
   - reg
@@ -34,8 +79,25 @@ additionalProperties: false
 examples:
   - |
     i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        ths7303_cam1: amplifier@2c {
+            compatible = "ti,ths7303";
+            reg = <0x2c>;
+        };
+
         knute: knute@5a {
             compatible = "polycom,hdx-knute";
             reg = <0x5a>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            polycom,routes = <4 0>;
+
+            input@0 {
+                reg = <0>;
+                polycom,amplifier = <&ths7303_cam1>;
+                polycom,amplifier-input = <0>;
+            };
         };
     };

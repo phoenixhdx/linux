@@ -31,6 +31,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/videodev2.h>
 #include <linux/workqueue.h>
@@ -165,43 +166,219 @@ static int hdx_knute_get_count(struct hdx_knute *knute, unsigned int channel)
 }
 
 /*
- * The generador de timings of a channel.  It is only needed by the inputs
- * that do not bring their own timings (the ones of the PixelWorks), but
- * the firmware programs it anyway, so the driver does the same.
+ * The timing generator of an input.  The PixelWorks digitizers send their
+ * pixels with a data enable only, so the Knute regenerates the
+ * synchronism of the input from the delays and the sizes of the mode.  The
+ * sequence, the constants (0x30..0x41) and the polarity bits are the ones of
+ * the factory firmware (cfgPixelWorksInput of avc, called from
+ * ikeVideoCrossBarSetInputRoute): the generator is disabled (bit 7 of the
+ * control register), programmed with every value minus 2, and enabled
+ * again.
+ *
+ * [fuente: re/out/avc-video/XBAR_extra.c, cfgPixelWorksInput @ 10403a00]
  */
-static int hdx_knute_set_timings(struct hdx_knute *knute, unsigned int channel,
-				 unsigned int width, unsigned int height)
+struct hdx_knute_timing {
+	unsigned int hdelay;	/* sync + back porch, in pixels */
+	unsigned int hactive;	/* 0: the maximum (see below) */
+	unsigned int vdelay;	/* sync + back porch, in lines (both fields) */
+	unsigned int vactive;	/* lines (both fields) */
+	bool hsync_pos;
+	bool vsync_pos;
+};
+
+/*
+ * The output mode that the PixelWorks are given (1280x720 at 60 Hz) as the
+ * factory routes it: hdelay = 80 + 220 and vdelay = 5 + 20 of
+ * timingHD_1280x720_59hz in jkpAllVidModeDesc, both polarities of the
+ * arguments 0.  The firmware does not set the active width (the field of
+ * its arguments stays 0, so it writes 0 - 2): the line ends with the data
+ * enable of the digitizer.
+ */
+static const struct hdx_knute_timing hdx_knute_pxw_720p = {
+	.hdelay = 300,
+	.vdelay = 25,
+	.vactive = 720,
+};
+
+static const u8 hdx_knute_timing_consts[] = {
+	0x37, 0x08, 0x0d, 0x0e, 0x42, 0xfb, 0x21, 0x10, 0x3b,
+	0xf4, 0xb1, 0xf6, 0x21, 0x03, 0xb8, 0xfd, 0x0d, 0x0e,
+};
+
+#define HDX_KNUTE_TIMING_CONSTS	0x30
+
+static int hdx_knute_write16m2(struct hdx_knute *knute, u8 reg, unsigned int val)
 {
-	u8 reg = channel * HDX_KNUTE_CHANNEL_SIZE;
 	int ret;
 
-	/* the timing: the polaridad del sincronismo */
-	ret = hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_CTRL, 0x62);
+	ret = hdx_knute_write(knute, reg, (val - 2) & 0xff);
 	if (ret)
 		return ret;
 
-	ret = hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_HACTIVE,
-			      (width - 2) & 0xff);
+	return hdx_knute_write(knute, reg + 1, ((val - 2) >> 8) & 0xff);
+}
+
+static int hdx_knute_set_timings(struct hdx_knute *knute, unsigned int channel,
+				 const struct hdx_knute_timing *t)
+{
+	u8 reg = channel * HDX_KNUTE_CHANNEL_SIZE;
+	u8 ctrl;
+	unsigned int i;
+	int ret;
+
+	/* bit 0: negative horizontal sync, bit 1 (0x62 vs 0x60): vertical */
+	ctrl = (t->vsync_pos ? 0x60 : 0x62) | (t->hsync_pos ? 0 : 1);
+
+	ret = hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_CTRL, ctrl);
+	if (!ret)
+		ret = hdx_knute_write16m2(knute, reg + HDX_KNUTE_TIMING_HACTIVE,
+					  t->hactive);
+	if (!ret)
+		ret = hdx_knute_write16m2(knute, reg + HDX_KNUTE_TIMING_VACTIVE,
+					  t->vactive);
+	if (!ret)
+		ret = hdx_knute_write16m2(knute, reg + HDX_KNUTE_TIMING_HSYNC,
+					  t->hdelay);
+	if (!ret)
+		ret = hdx_knute_write16m2(knute, reg + HDX_KNUTE_TIMING_VDELAY,
+					  t->vdelay);
+	for (i = 0; !ret && i < ARRAY_SIZE(hdx_knute_timing_consts); i++)
+		ret = hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_CONSTS + i,
+				      hdx_knute_timing_consts[i]);
 	if (ret)
 		return ret;
 
-	ret = hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_HACTIVE_H,
-			      ((width - 2) >> 8) & 0xff);
+	/* the generator back on */
+	return hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_CTRL, ctrl | 0x80);
+}
+
+/*
+ * The routing: every output of the Knute (OUT_SELECT, 0x10 + output) picks
+ * one input in its bits 1:0 and is enabled with the bit 7; the output to
+ * the NEPV path also takes the bit 6.  Several outputs can take the same
+ * input (the factory sends camera 1 to the DM642 #0 and to the DM6467 at
+ * the same time).
+ *
+ * [fuente: re/out/avc-video/XBAR_extra.c, getOutSelCommonBits, doSetOutput]
+ */
+#define HDX_KNUTE_NUM_OUTPUTS	6
+#define HDX_KNUTE_OUT_NEPV	5
+
+static int hdx_knute_set_route(struct hdx_knute *knute, unsigned int output,
+			       unsigned int input)
+{
+	u8 val = 0x80 | (input & 0x3);
+
+	if (output == HDX_KNUTE_OUT_NEPV)
+		val |= 0x40;
+
+	return hdx_knute_write(knute, HDX_KNUTE_OUT_SELECT + output, val);
+}
+
+/*
+ * The THS7303 in front of a PixelWorks input, the way vin-ths7303 of the
+ * factory leaves it for a component camera ("--cable component --in2out"):
+ * the 1080p/SXGA filter in the three channels (0xd8), the bias of Y, Pb
+ * and Pr (4, 4, 5) and the mux input of the camera in the bit 5.
+ *
+ * [fuente: re/out/vin-ths7303.c, FUN_10001aa4 and FUN_10001fa0; the table
+ *  of ike/churchill: camera 1 -> PixelWorks 0 is bus 0, 0x2c, input 0]
+ */
+static int hdx_knute_set_amplifier(struct i2c_client *amp, unsigned int mux)
+{
+	static const u8 bias[3] = { 4, 4, 5 };
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(bias); i++) {
+		ret = i2c_smbus_write_byte_data(amp, 1 + i,
+						0xd8 | (mux & 1) << 5 | bias[i]);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/* The inputs that the timing generator serves: the three PixelWorks */
+#define HDX_KNUTE_NUM_PXW	3
+
+/*
+ * The fixed part of the video input of a board, from the device tree: the
+ * inputs that are wired (a child node per input, with the THS7303 that
+ * feeds its digitizer) and the routes of the crossbar ("polycom,routes",
+ * pairs of <output input>).  The firmware of the factory programs this
+ * when it selects the camera; a board without camera selection gets it at
+ * probe.
+ */
+static int hdx_knute_of_setup(struct hdx_knute *knute)
+{
+	struct device *dev = &knute->client->dev;
+	struct device_node *np = dev->of_node, *child;
+	u32 route[2 * HDX_KNUTE_NUM_OUTPUTS];
+	int count, i, ret;
+
+	if (!np)
+		return 0;
+
+	for_each_available_child_of_node(np, child) {
+		struct device_node *anp;
+		u32 input, mux = 0;
+
+		if (of_property_read_u32(child, "reg", &input) ||
+		    input >= HDX_KNUTE_NUM_PXW) {
+			dev_warn(dev, "%pOF: not an input of a PixelWorks\n", child);
+			continue;
+		}
+
+		anp = of_parse_phandle(child, "polycom,amplifier", 0);
+		if (anp) {
+			struct i2c_client *amp = of_find_i2c_device_by_node(anp);
+
+			of_node_put(anp);
+			if (!amp) {
+				of_node_put(child);
+				return -EPROBE_DEFER;
+			}
+			of_property_read_u32(child, "polycom,amplifier-input", &mux);
+			ret = hdx_knute_set_amplifier(amp, mux);
+			put_device(&amp->dev);
+			if (ret) {
+				dev_err(dev, "input %u: the amplifier does not answer\n", input);
+				of_node_put(child);
+				return ret;
+			}
+		}
+
+		ret = hdx_knute_set_timings(knute, input, &hdx_knute_pxw_720p);
+		if (!ret)
+			ret = hdx_knute_set_count(knute, input, HDX_KNUTE_COUNT_LINES);
+		if (ret) {
+			of_node_put(child);
+			return ret;
+		}
+	}
+
+	count = of_property_count_u32_elems(np, "polycom,routes");
+	if (count <= 0)
+		return 0;
+	if (count % 2 || count > ARRAY_SIZE(route))
+		return -EINVAL;
+	ret = of_property_read_u32_array(np, "polycom,routes", route, count);
 	if (ret)
 		return ret;
 
-	ret = hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_VACTIVE,
-			      (height - 2) & 0xff);
-	if (ret)
-		return ret;
+	for (i = 0; i < count; i += 2) {
+		if (route[i] >= HDX_KNUTE_NUM_OUTPUTS ||
+		    route[i + 1] >= HDX_KNUTE_NUM_CHANNELS)
+			return -EINVAL;
+		ret = hdx_knute_set_route(knute, route[i], route[i + 1]);
+		if (ret)
+			return ret;
+		dev_info(dev, "output %u <- input %u\n", route[i], route[i + 1]);
+	}
 
-	ret = hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_VACTIVE_H,
-			      ((height - 2) >> 8) & 0xff);
-	if (ret)
-		return ret;
-
-	/* el commit: el mismo registro de timing, con el bit 7 */
-	return hdx_knute_write(knute, reg + HDX_KNUTE_TIMING_CTRL, 0xe2);
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -328,16 +505,22 @@ static int hdx_knute_s_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
 				  struct v4l2_dv_timings *dv_timings)
 {
 	struct hdx_knute *knute = to_knute(sd);
+	struct hdx_knute_timing t = { };
 	int ret;
 
 	if (!dv_timings || dv_timings->type != V4L2_DV_BT_656_1120)
 		return -EINVAL;
 
+	t.hdelay = dv_timings->bt.hsync + dv_timings->bt.hbackporch;
+	t.vdelay = dv_timings->bt.vsync + dv_timings->bt.vbackporch +
+		   dv_timings->bt.il_vsync + dv_timings->bt.il_vbackporch;
+	t.vactive = dv_timings->bt.height;
+	t.hsync_pos = dv_timings->bt.polarities & V4L2_DV_HSYNC_POS_POL;
+	t.vsync_pos = dv_timings->bt.polarities & V4L2_DV_VSYNC_POS_POL;
+
 	mutex_lock(&knute->lock);
 
-	ret = hdx_knute_set_timings(knute, knute->channel,
-				     dv_timings->bt.width,
-				     dv_timings->bt.height);
+	ret = hdx_knute_set_timings(knute, knute->channel, &t);
 
 	/* the counter of líneas del canal seleccionado */
 	if (!ret)
@@ -482,6 +665,13 @@ static int hdx_knute_probe(struct i2c_client *client)
 	if (!v4l2_ctrl_new_custom(&knute->ctrl_handler,
 				  &hdx_knute_channel_cfg, NULL)) {
 		ret = -ENOMEM;
+		goto err_ctrl;
+	}
+
+	/* The inputs and the routes that the board wires */
+	ret = hdx_knute_of_setup(knute);
+	if (ret) {
+		dev_err_probe(&client->dev, ret, "the input setup failed\n");
 		goto err_ctrl;
 	}
 
