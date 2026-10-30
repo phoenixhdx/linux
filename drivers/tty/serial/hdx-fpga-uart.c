@@ -94,7 +94,14 @@ struct hdx_fpga_uart {
 	struct hdx_fpga_uart_port ports[HDX_FPGA_UART_NR_PORTS];
 	void __iomem *ctrl;		/* the control FPGA's registers */
 	void __iomem *brio;		/* the Brio FPGA's registers */
-	int irq;
+	/*
+	 * Either one interrupt for the whole block (irq[0], nr_irqs = 1) or
+	 * the receive interrupt of every port of the control FPGA (irq[i]
+	 * for the port i), when the interrupt controller of the FPGA is
+	 * described.
+	 */
+	int irq[HDX_FPGA_UART_NR_PORTS];
+	unsigned int nr_irqs;
 	/*
 	 * The status, baud and line control registers hold fields of several
 	 * ports (and of both FPGAs' ports in the same layout), so every
@@ -363,68 +370,77 @@ static void hdx_fpga_uart_config_port(struct uart_port *port, int flags)
 }
 
 /*
- * Receive.  All the ports of the block share one interrupt, so the handler
- * looks at every port that is open.
+ * Receive: empty the FIFO of one port.  Returns whether there was anything
+ * in it.
+ */
+static bool hdx_fpga_uart_rx(struct hdx_fpga_uart_port *p)
+{
+	unsigned long flags;
+	u32 status, value;
+	bool claimed, opened;
+
+	/* the ports of the Brio FPGA, when its window is absent */
+	if (!p->mmio)
+		return false;
+
+	status = hdx_fpga_uart_read(p, p->regs->status);
+	if (!(status & p->regs->rx_avail))
+		return false;
+
+	/*
+	 * A port that is open belongs to the tty; a port that is
+	 * claimed belongs to somebody else (the PTZ layer), and the
+	 * bytes go to its own buffer.  A port that is neither gets
+	 * its bytes dropped, but they have to be read all the same:
+	 * the interrupt of the block is level triggered and it only
+	 * goes away when the FIFO of the port is empty.
+	 */
+	claimed = READ_ONCE(p->claimed);
+	opened = READ_ONCE(p->opened);
+
+	/*
+	 * The lock of the port cannot be used here: the
+	 * transmission holds it while it writes, and an interrupt
+	 * that arrives in the middle of that would deadlock.
+	 */
+	spin_lock_irqsave(&p->rx_lock, flags);
+	do {
+		value = hdx_fpga_uart_read(p, p->regs->data);
+		if (claimed) {
+			unsigned int next = (p->fifo_head + 1) %
+					    HDX_FPGA_UART_FIFO_DEPTH;
+
+			if (next != p->fifo_tail) {
+				p->fifo[p->fifo_head] = value & 0xff;
+				p->fifo_head = next;
+			}
+		} else if (opened) {
+			uart_insert_char(&p->port, 0, 0, value & 0xff,
+					 TTY_NORMAL);
+			p->port.icount.rx++;
+		}
+	} while (value & p->regs->rx_more);
+	spin_unlock_irqrestore(&p->rx_lock, flags);
+
+	if (claimed)
+		wake_up_interruptible(&p->fifo_wait);
+	else if (opened)
+		tty_flip_buffer_push(&p->port.state->port);
+
+	return true;
+}
+
+/*
+ * The interrupt of the whole block: all the ports share it, so the handler
+ * looks at every one of them.
  */
 static irqreturn_t hdx_fpga_uart_irq(int irq, void *data)
 {
 	struct hdx_fpga_uart *uart = data;
-	unsigned long flags;
 	int i;
 
-	for (i = 0; i < HDX_FPGA_UART_NR_PORTS; i++) {
-		struct hdx_fpga_uart_port *p = &uart->ports[i];
-		u32 status, value;
-		bool claimed, opened;
-
-		/* the ports of the Brio FPGA, when its window is absent */
-		if (!p->mmio)
-			continue;
-
-		status = hdx_fpga_uart_read(p, p->regs->status);
-		if (!(status & p->regs->rx_avail))
-			continue;
-
-		/*
-		 * A port that is open belongs to the tty; a port that is
-		 * claimed belongs to somebody else (the PTZ layer), and the
-		 * bytes go to its own buffer.  A port that is neither gets
-		 * its bytes dropped, but they have to be read all the same:
-		 * the interrupt of the block is level triggered and it only
-		 * goes away when the FIFO of the port is empty.
-		 */
-		claimed = READ_ONCE(p->claimed);
-		opened = READ_ONCE(p->opened);
-
-		/*
-		 * The lock of the port cannot be used here: the
-		 * transmission holds it while it writes, and an interrupt
-		 * that arrives in the middle of that would deadlock.
-		 */
-		spin_lock_irqsave(&p->rx_lock, flags);
-		do {
-			value = hdx_fpga_uart_read(p, p->regs->data);
-			if (claimed) {
-				unsigned int next = (p->fifo_head + 1) %
-						    HDX_FPGA_UART_FIFO_DEPTH;
-
-				if (next != p->fifo_tail) {
-					p->fifo[p->fifo_head] = value & 0xff;
-					p->fifo_head = next;
-				}
-			} else if (opened) {
-				uart_insert_char(&p->port, 0, 0, value & 0xff,
-						 TTY_NORMAL);
-				p->port.icount.rx++;
-			}
-		} while (value & p->regs->rx_more);
-		spin_unlock_irqrestore(&p->rx_lock, flags);
-
-		if (claimed)
-			wake_up_interruptible(&p->fifo_wait);
-		else if (opened)
-			tty_flip_buffer_push(&p->port.state->port);
-	}
+	for (i = 0; i < HDX_FPGA_UART_NR_PORTS; i++)
+		hdx_fpga_uart_rx(&uart->ports[i]);
 
 	/*
 	 * The interrupt of the block is level triggered and the interrupt
@@ -432,6 +448,12 @@ static irqreturn_t hdx_fpga_uart_irq(int irq, void *data)
 	 * has been read, so it is always reported as handled.
 	 */
 	return IRQ_HANDLED;
+}
+
+/* The receive interrupt of one port. */
+static irqreturn_t hdx_fpga_uart_port_irq(int irq, void *data)
+{
+	return hdx_fpga_uart_rx(data) ? IRQ_HANDLED : IRQ_NONE;
 }
 
 static int hdx_fpga_uart_startup(struct uart_port *port)
@@ -681,7 +703,7 @@ static int hdx_fpga_uart_probe(struct platform_device *pdev)
 {
 	struct hdx_fpga_uart *uart;
 	struct device *dev = &pdev->dev;
-	int irq, ret, i;
+	int nr_irqs, ret, i;
 
 	uart = devm_kzalloc(dev, sizeof(*uart), GFP_KERNEL);
 	if (!uart)
@@ -709,12 +731,24 @@ static int hdx_fpga_uart_probe(struct platform_device *pdev)
 			return PTR_ERR(uart->brio);
 	}
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0) {
-		dev_err(dev, "no interrupt\n");
-		return irq;
+	/*
+	 * One interrupt for the whole block, or one receive interrupt per
+	 * port of the control FPGA (in the order of the ports) when the
+	 * device tree describes the FPGA's interrupt controller.
+	 */
+	nr_irqs = platform_irq_count(pdev);
+	if (nr_irqs < 0)
+		return nr_irqs;
+	if (nr_irqs != 1 && nr_irqs != HDX_FPGA_UART_NR_CTRL)
+		return dev_err_probe(dev, -EINVAL,
+				     "%d interrupts: need 1 or %d\n",
+				     nr_irqs, HDX_FPGA_UART_NR_CTRL);
+	uart->nr_irqs = nr_irqs;
+	for (i = 0; i < nr_irqs; i++) {
+		uart->irq[i] = platform_get_irq(pdev, i);
+		if (uart->irq[i] < 0)
+			return uart->irq[i];
 	}
-	uart->irq = irq;
 
 	for (i = 0; i < HDX_FPGA_UART_NR_PORTS; i++) {
 		struct hdx_fpga_uart_port *port = &uart->ports[i];
@@ -734,7 +768,7 @@ static int hdx_fpga_uart_probe(struct platform_device *pdev)
 		port->port.iotype = UPIO_MEM;
 		port->port.iobase = 0;
 		port->port.membase = port->mmio;
-		port->port.irq = uart->irq;
+		port->port.irq = uart->irq[i < uart->nr_irqs ? i : 0];
 		/*
 		 * The clock of the port: the serial core divides it by
 		 * sixteen to get the "baud base" of the standard serial API
@@ -763,17 +797,35 @@ static int hdx_fpga_uart_probe(struct platform_device *pdev)
 		}
 	}
 
-	ret = request_irq(uart->irq, hdx_fpga_uart_irq, IRQF_SHARED,
-			  HDX_FPGA_UART_DRIVER_NAME, uart);
+	if (uart->nr_irqs == 1) {
+		ret = request_irq(uart->irq[0], hdx_fpga_uart_irq, IRQF_SHARED,
+				  HDX_FPGA_UART_DRIVER_NAME, uart);
+	} else {
+		for (i = 0; i < uart->nr_irqs; i++) {
+			const char *name = devm_kasprintf(dev, GFP_KERNEL,
+							  HDX_FPGA_UART_TTY_NAME "%d",
+							  i);
+
+			ret = name ? request_irq(uart->irq[i],
+						 hdx_fpga_uart_port_irq, 0,
+						 name, &uart->ports[i]) :
+				     -ENOMEM;
+			if (ret) {
+				while (--i >= 0)
+					free_irq(uart->irq[i], &uart->ports[i]);
+				break;
+			}
+		}
+	}
 	if (ret) {
-		dev_err(dev, "failed to request the interrupt\n");
+		dev_err(dev, "failed to request the interrupts\n");
 		goto err_ports;
 	}
 
 	hdx_fpga_uart_instance = uart;
 
-	dev_info(dev, "ten RS-232 ports of the HDX FPGAs, interrupt %d\n",
-		 uart->irq);
+	dev_info(dev, "ten RS-232 ports of the HDX FPGAs, %u interrupt%s\n",
+		 uart->nr_irqs, uart->nr_irqs == 1 ? "" : "s");
 
 	return 0;
 
@@ -792,7 +844,11 @@ static void hdx_fpga_uart_remove(struct platform_device *pdev)
 
 	hdx_fpga_uart_instance = NULL;
 
-	free_irq(uart->irq, uart);
+	if (uart->nr_irqs == 1)
+		free_irq(uart->irq[0], uart);
+	else
+		for (i = 0; i < uart->nr_irqs; i++)
+			free_irq(uart->irq[i], &uart->ports[i]);
 
 	for (i = HDX_FPGA_UART_NR_PORTS - 1; i >= 0; i--)
 		uart_remove_one_port(&hdx_fpga_uart_driver, &uart->ports[i].port);

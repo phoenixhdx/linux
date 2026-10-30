@@ -300,6 +300,17 @@ config TS4800_IRQ
 	help
 	  Support for the TS-4800 FPGA IRQ controller
 
+config HDX_FPGA_IRQ
+	tristate "Polycom HDX control FPGA interrupt controller"
+	select IRQ_DOMAIN
+	depends on HAS_IOMEM
+	depends on PPC_83xx || COMPILE_TEST
+	help
+	  Support for the interrupt controller of the control FPGA of the
+	  Polycom HDX video conferencing systems, which multiplexes the
+	  interrupts of the FPGA's RS-232 ports and IR receiver onto one
+	  interrupt line of the SoC.
+
 config VERSATILE_FPGA_IRQ
 	bool
 	select IRQ_DOMAIN

@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/interrupt-controller/polycom,hdx-fpga-intc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Polycom HDX control FPGA interrupt controller
+
+maintainers:
+  - Jorge Casanova <jorge.casanova@polycom.com>
+
+description: |
+  The control FPGA of the Polycom HDX collects the interrupts of its
+  blocks (the RS-232 ports, the IR receiver, ...) and drives one interrupt
+  line of the SoC.  It has 128 level triggered sources, with four status
+  words at the start of its register window and four enable words 0x100
+  bytes later.  Source n is bit (31 - n % 32) of word n / 32.
+
+properties:
+  compatible:
+    const: polycom,hdx-fpga-intc
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  interrupt-controller: true
+
+  '#interrupt-cells':
+    const: 2
+    description: |
+      The first cell is the number of the source (0 to 127), the second
+      one its type, which is always IRQ_TYPE_LEVEL_HIGH.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-controller
+  - '#interrupt-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    interrupt-controller@2800 {
+        compatible = "polycom,hdx-fpga-intc";
+        reg = <0x2800 0x200>;
+        interrupt-parent = <&ipic>;
+        interrupts = <17 IRQ_TYPE_LEVEL_LOW>;
+        interrupt-controller;
+        #interrupt-cells = <2>;
+    };
