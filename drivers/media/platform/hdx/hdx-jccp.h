@@ -47,6 +47,12 @@
  * GetPanPosition 82 03 04, A0 8A 41 50 ... the one to GetPTZPosition.
  */
 #define HDX_JCCP_ACK		0xa0
+/*
+ * The length of an answer is in the low nibble of its first byte: 83 43 04 p
+ * (a value), 92 40 00 (the status "done"), 93 40 01 10 (the status
+ * "refused"), 8A 41 50 ... (the three positions).
+ */
+#define HDX_JCCP_LEN_MASK	0x0f
 
 /*
  * The commands of the protocol.  A command is the pair of bytes that goes

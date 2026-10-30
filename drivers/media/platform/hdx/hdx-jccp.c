@@ -155,7 +155,16 @@ MODULE_PARM_DESC(info_timeout_ms,
 #define HDX_JCCP_PAN_MAX	0xffff
 #define HDX_JCCP_TILT_MAX	0xffff
 #define HDX_JCCP_ZOOM_MAX	0xffff
-#define HDX_JCCP_SPEED_MAX	255
+/*
+ * The speeds.  The controls go from 1 (the slowest) to 16 for the three
+ * axes; the camera takes 0x10..0x1f for the pan and the tilt and 0..3 for
+ * the zoom and refuses anything else with A0 93 40 01 10 (measured on the
+ * EagleEye of the HDX 7000, 2026-10-30; the firmware uses 17, 27 and 31
+ * for the pan, JvcCameraSetNextPanSpeed).
+ */
+#define HDX_JCCP_SPEED_MAX	16
+#define HDX_JCCP_SPEED_DEF	8
+#define HDX_JCCP_PT_SPEED_BASE	0x10
 
 /* The range of the focus position, the firmware refuses anything else. */
 #define HDX_JCCP_FOCUS_MAX	0x280
@@ -402,7 +411,7 @@ static int hdx_jccp_xfer(struct hdx_jccp *jccp, const u8 *tx, unsigned int txlen
 		/* a whole frame, behind the acknowledge if there is one */
 		if (rx[0] == HDX_JCCP_ACK) {
 			if (got >= 2 && (rx[1] & HDX_JCCP_FRAME_HDR) &&
-			    got >= (rx[1] & 0x7fu) + 2)
+			    got >= (rx[1] & HDX_JCCP_LEN_MASK) + 2)
 				break;
 		} else if ((rx[0] & HDX_JCCP_FRAME_HDR) &&
 			   got >= (rx[0] & 0x7fu) + 1) {
@@ -458,7 +467,7 @@ static int hdx_jccp_get_value(struct hdx_jccp *jccp, u16 cmd, int *value)
 		return ret;
 
 	if (ret >= 2 && rx[0] == HDX_JCCP_ACK) {
-		flen = (rx[1] & 0x7f) + 1;
+		flen = (rx[1] & HDX_JCCP_LEN_MASK) + 1;
 		if (!(rx[1] & HDX_JCCP_FRAME_HDR) || ret < flen + 1 || flen < 4)
 			return -EIO;
 		data = &rx[4];
@@ -865,22 +874,62 @@ static int hdx_jccp_goto(struct hdx_jccp *jccp, u16 cmd, s32 pos)
 	return ret;
 }
 
-/* Start or stop a continuous movement. */
+/*
+ * The status answer of a command that does not return a value: A0 92 40 00
+ * when the camera takes it, A0 93 40 01 <code> when it refuses it (a speed
+ * out of range...) and A0 F0 when the frame is malformed.  No answer at all
+ * (the emulator) is taken as success.
+ */
+static int hdx_jccp_status(const u8 *rx, int len)
+{
+	if (len < 2 || rx[0] != HDX_JCCP_ACK)
+		return 0;
+	if (rx[1] == 0x92)
+		return 0;
+	if (rx[1] == 0x93)
+		return -EINVAL;
+
+	return -EIO;
+}
+
+/*
+ * Start a continuous movement.  @speed is the one of the control (1..16);
+ * a stop has no speed and its frame carries no data (with a data byte the
+ * camera answers A0 F0 and keeps moving).
+ */
 static int hdx_jccp_move(struct hdx_jccp *jccp, u16 cmd, s32 speed)
 {
-	u8 data[1];
+	u8 data[1], rx[HDX_JCCP_FRAME_MAX];
+	unsigned int len = 0;
 	int ret;
 
-	if (speed < 0 || speed > HDX_JCCP_SPEED_MAX)
-		return -ERANGE;
-
-	data[0] = speed;
+	switch (cmd) {
+	case HDX_JCCP_CMD_PAN_STOP:
+	case HDX_JCCP_CMD_TILT_STOP:
+	case HDX_JCCP_CMD_ZOOM_STOP:
+		break;
+	case HDX_JCCP_CMD_ZOOM_START_TELE:
+	case HDX_JCCP_CMD_ZOOM_START_WIDE:
+		if (speed < 1 || speed > HDX_JCCP_SPEED_MAX)
+			return -ERANGE;
+		data[0] = (speed - 1) / 4;
+		len = 1;
+		break;
+	default:
+		if (speed < 1 || speed > HDX_JCCP_SPEED_MAX)
+			return -ERANGE;
+		data[0] = HDX_JCCP_PT_SPEED_BASE + speed - 1;
+		len = 1;
+		break;
+	}
 
 	mutex_lock(&jccp->lock);
-	ret = hdx_jccp_command(jccp, cmd, data, sizeof(data), NULL, 0);
+	ret = hdx_jccp_command(jccp, cmd, data, len, rx, sizeof(rx));
 	mutex_unlock(&jccp->lock);
+	if (ret < 0)
+		return ret;
 
-	return ret;
+	return hdx_jccp_status(rx, ret);
 }
 
 /*
@@ -1088,9 +1137,9 @@ static int hdx_jccp_ctrl_init(struct hdx_jccp *jccp)
 	if (pos)
 		pos->flags |= HDX_JCCP_CTRL_LIVE;
 	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_PAN_SPEED,
-			  1, HDX_JCCP_SPEED_MAX, 1, 1);
+			  1, HDX_JCCP_SPEED_MAX, 1, HDX_JCCP_SPEED_DEF);
 	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_TILT_SPEED,
-			  1, HDX_JCCP_SPEED_MAX, 1, 1);
+			  1, HDX_JCCP_SPEED_MAX, 1, HDX_JCCP_SPEED_DEF);
 
 	/* The relative movements: the sign of the value is the direction
 	 * and a value of zero stops the camera.
@@ -1113,7 +1162,7 @@ static int hdx_jccp_ctrl_init(struct hdx_jccp *jccp)
 	cfg.min = 1;
 	cfg.max = HDX_JCCP_SPEED_MAX;
 	cfg.step = 1;
-	cfg.def = 1;
+	cfg.def = HDX_JCCP_SPEED_DEF;
 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
 
 	/* The values of the protocol that V4L2 does not have a control
@@ -1265,15 +1314,39 @@ static long hdx_jccp_ioctl_preset(struct hdx_jccp *jccp, void *arg)
 					&jccp->presets[req->index]);
 		mutex_unlock(&jccp->lock);
 		break;
-	case HDX_JCCP_PRESET_OP_SET:
+	case HDX_JCCP_PRESET_OP_SET: {
+		int pan, tilt, zoom;
+
+		/*
+		 * The position is asked to the camera: it may have been moved
+		 * by a continuous movement or by its joystick, and the last
+		 * absolute position that the driver sent is not where it is.
+		 */
+		ret = hdx_jccp_get_value(jccp, HDX_JCCP_CMD_GET_PAN_POSITION,
+					 &pan);
+		if (!ret)
+			ret = hdx_jccp_get_value(jccp,
+						 HDX_JCCP_CMD_GET_TILT_POSITION,
+						 &tilt);
+		if (!ret)
+			ret = hdx_jccp_get_value(jccp,
+						 HDX_JCCP_CMD_GET_ZOOM_POSITION,
+						 &zoom);
+		if (ret)
+			return ret;
+
 		mutex_lock(&jccp->lock);
+		jccp->pan = pan;
+		jccp->tilt = tilt;
+		jccp->zoom = zoom;
 		jccp->presets[req->index].index = req->index;
-		jccp->presets[req->index].pan = jccp->pan;
-		jccp->presets[req->index].tilt = jccp->tilt;
-		jccp->presets[req->index].zoom = jccp->zoom;
+		jccp->presets[req->index].pan = pan;
+		jccp->presets[req->index].tilt = tilt;
+		jccp->presets[req->index].zoom = zoom;
 		jccp->presets[req->index].valid = true;
 		mutex_unlock(&jccp->lock);
 		break;
+	}
 	case HDX_JCCP_PRESET_OP_DELETE:
 		mutex_lock(&jccp->lock);
 		jccp->presets[req->index].valid = false;
@@ -1403,6 +1476,9 @@ static int hdx_jccp_probe(struct platform_device *pdev)
 		init_waitqueue_head(&jccp->detect_wait);
 		jccp->port = port;
 		jccp->index = i;
+		jccp->pan_speed = HDX_JCCP_SPEED_DEF;
+		jccp->tilt_speed = HDX_JCCP_SPEED_DEF;
+		jccp->zoom_speed = HDX_JCCP_SPEED_DEF;
 
 		/* The line of the camera: 9600 baud, 8 bits, even parity
 		 * and one stop bit, the settings that the firmware uses
