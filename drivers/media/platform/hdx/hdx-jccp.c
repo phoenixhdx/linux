@@ -399,9 +399,15 @@ static int hdx_jccp_xfer(struct hdx_jccp *jccp, const u8 *tx, unsigned int txlen
 		if (!ret)
 			break;
 		got += ret;
-		if ((rx[0] & HDX_JCCP_FRAME_HDR) &&
-		    got >= (rx[0] & 0x7fu) + 1)
+		/* a whole frame, behind the acknowledge if there is one */
+		if (rx[0] == HDX_JCCP_ACK) {
+			if (got >= 2 && (rx[1] & HDX_JCCP_FRAME_HDR) &&
+			    got >= (rx[1] & 0x7fu) + 2)
+				break;
+		} else if ((rx[0] & HDX_JCCP_FRAME_HDR) &&
+			   got >= (rx[0] & 0x7fu) + 1) {
 			break;
+		}
 	}
 
 	if (!want)
@@ -431,13 +437,19 @@ static int hdx_jccp_command(struct hdx_jccp *jccp, u16 cmd, const u8 *data,
 }
 
 /*
- * Read a value of the camera.  The answer of a command is a frame of the
- * protocol: the length byte, a status byte, the command and the value.
+ * Read a value of the camera.  The camera answers with an acknowledge
+ * (HDX_JCCP_ACK) and a frame of the protocol that repeats the command and
+ * carries the value: A0 83 43 04 p (the short form, seven bits) or
+ * A0 84 43 05 hi lo (the long form, seven bits in each byte, like the
+ * commands that set a position).  The emulator answers without the
+ * acknowledge, with a status byte after the length and with the long
+ * values in eight bit bytes (85 00 43 04 hi lo); that form is accepted too.
  */
-static int hdx_jccp_get_value(struct hdx_jccp *jccp, u16 cmd, u8 *value,
-			      unsigned int len)
+static int hdx_jccp_get_value(struct hdx_jccp *jccp, u16 cmd, int *value)
 {
 	u8 rx[HDX_JCCP_FRAME_MAX];
+	unsigned int flen, dlen, shift;
+	const u8 *data;
 	int ret;
 
 	memset(rx, 0, sizeof(rx));
@@ -445,14 +457,32 @@ static int hdx_jccp_get_value(struct hdx_jccp *jccp, u16 cmd, u8 *value,
 	if (ret < 0)
 		return ret;
 
-	/* The length byte, the status and the command are cuatro bytes:
-	 * the frame has to be long enough to hold the value, and so has
-	 * what really arrived.
-	 */
-	if ((unsigned int)ret < 4 + len || (rx[0] & 0x7f) + 1 < 4 + len)
-		return -EIO;
+	if (ret >= 2 && rx[0] == HDX_JCCP_ACK) {
+		flen = (rx[1] & 0x7f) + 1;
+		if (!(rx[1] & HDX_JCCP_FRAME_HDR) || ret < flen + 1 || flen < 4)
+			return -EIO;
+		data = &rx[4];
+		dlen = flen - 3;
+		shift = 7;
+	} else {
+		flen = (rx[0] & 0x7f) + 1;
+		if (!(rx[0] & HDX_JCCP_FRAME_HDR) || ret < flen || flen < 5)
+			return -EIO;
+		data = &rx[4];
+		dlen = flen - 4;
+		shift = 8;
+	}
 
-	memcpy(value, &rx[4], len);
+	switch (dlen) {
+	case 1:
+		*value = data[0];
+		break;
+	case 2:
+		*value = (data[0] << shift) | data[1];
+		break;
+	default:
+		return -EIO;
+	}
 
 	return 0;
 }
@@ -861,36 +891,35 @@ static int hdx_jccp_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct hdx_jccp *jccp = hdx_jccp_ctrl_to_jccp(ctrl);
 	const struct hdx_jccp_value_ctrl *vc;
-	u8 value[2];
-	int ret;
+	int ret, value;
 
 	vc = hdx_jccp_find_value_ctrl(ctrl->id);
 	if (vc) {
-		ret = hdx_jccp_get_value(jccp, vc->get_cmd, value, 1);
+		ret = hdx_jccp_get_value(jccp, vc->get_cmd, &value);
 		if (ret)
 			return ret;
-		ctrl->val = value[0];
+		ctrl->val = value;
 		return 0;
 	}
 
 	switch (ctrl->id) {
 	case V4L2_CID_PAN_ABSOLUTE:
 		ret = hdx_jccp_get_value(jccp, HDX_JCCP_CMD_GET_PAN_POSITION,
-					  value, 2);
+					  &value);
 		if (!ret)
-			jccp->pan = (value[0] << 8) | value[1];
+			jccp->pan = value;
 		break;
 	case V4L2_CID_TILT_ABSOLUTE:
 		ret = hdx_jccp_get_value(jccp, HDX_JCCP_CMD_GET_TILT_POSITION,
-					  value, 2);
+					  &value);
 		if (!ret)
-			jccp->tilt = (value[0] << 8) | value[1];
+			jccp->tilt = value;
 		break;
 	case V4L2_CID_ZOOM_ABSOLUTE:
 		ret = hdx_jccp_get_value(jccp, HDX_JCCP_CMD_GET_ZOOM_POSITION,
-					  value, 2);
+					  &value);
 		if (!ret)
-			jccp->zoom = (value[0] << 8) | value[1];
+			jccp->zoom = value;
 		break;
 	default:
 		/* The speeds and the relative movements are not read back

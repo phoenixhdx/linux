@@ -463,8 +463,10 @@ static int hdx_fpga_uart_startup(struct uart_port *port)
 	if (!p->mmio)
 		return -ENODEV;
 
+	mutex_lock(&p->claim_lock);
 	hdx_fpga_uart_set_enable(p, true);
 	WRITE_ONCE(p->opened, true);
+	mutex_unlock(&p->claim_lock);
 
 	return 0;
 }
@@ -473,8 +475,12 @@ static void hdx_fpga_uart_shutdown(struct uart_port *port)
 {
 	struct hdx_fpga_uart_port *p = container_of(port, struct hdx_fpga_uart_port, port);
 
+	/* the line stays on while somebody else has the port claimed */
+	mutex_lock(&p->claim_lock);
 	WRITE_ONCE(p->opened, false);
-	hdx_fpga_uart_set_enable(p, false);
+	if (!p->claimed)
+		hdx_fpga_uart_set_enable(p, false);
+	mutex_unlock(&p->claim_lock);
 }
 
 static unsigned int hdx_fpga_uart_get_mctrl(struct uart_port *port)
@@ -546,13 +552,14 @@ EXPORT_SYMBOL_GPL(hdx_fpga_uart_get_camera_port);
  * @port: the port
  *
  * From now on the bytes that arrive on the port go to its own buffer and
- * not to the tty.  The owner of the port must give it back with
- * hdx_fpga_uart_port_release().
+ * not to the tty, and the line is on (a close of the tty turns it off).
+ * The owner of the port must give it back with hdx_fpga_uart_port_release().
  */
 void hdx_fpga_uart_port_claim(struct hdx_fpga_uart_port *port)
 {
 	mutex_lock(&port->claim_lock);
 	port->claimed = true;
+	hdx_fpga_uart_set_enable(port, true);
 	mutex_unlock(&port->claim_lock);
 }
 EXPORT_SYMBOL_GPL(hdx_fpga_uart_port_claim);
@@ -564,6 +571,11 @@ EXPORT_SYMBOL_GPL(hdx_fpga_uart_port_claim);
 void hdx_fpga_uart_port_release(struct hdx_fpga_uart_port *port)
 {
 	mutex_lock(&port->claim_lock);
+	/*
+	 * The line stays on: switching it off between two commands would
+	 * lose the late bytes of an answer.  The next close of the tty turns
+	 * it off.
+	 */
 	port->claimed = false;
 	mutex_unlock(&port->claim_lock);
 }

@@ -41,6 +41,12 @@
  * terminator and no checksum.
  */
 #define HDX_JCCP_FRAME_HDR	0x80
+/*
+ * The real camera (EagleEye on the HDX 7000, measured 2026-10-30) puts this
+ * byte in front of every answer: A0 83 43 04 00 is the answer to the
+ * GetPanPosition 82 03 04, A0 8A 41 50 ... the one to GetPTZPosition.
+ */
+#define HDX_JCCP_ACK		0xa0
 
 /*
  * The commands of the protocol.  A command is the pair of bytes that goes
