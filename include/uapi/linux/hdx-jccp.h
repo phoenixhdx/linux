@@ -120,6 +120,7 @@ struct hdx_jccp_preset {
 #define HDX_JCCP_PRESET_OP_DELETE	2	/* forget one preset */
 #define HDX_JCCP_PRESET_OP_LIST		3	/* read all of them */
 #define HDX_JCCP_PRESET_OP_RECALL	4	/* put the camera there */
+#define HDX_JCCP_PRESET_OP_STORE	5	/* store the position in "preset" */
 
 struct hdx_jccp_preset_req {
 	__u32 op;		/* HDX_JCCP_PRESET_OP_* */

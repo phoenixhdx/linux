@@ -1318,7 +1318,7 @@ static long hdx_jccp_ioctl_preset(struct hdx_jccp *jccp, void *arg)
 	unsigned int i;
 	int ret;
 
-	if (req->op > HDX_JCCP_PRESET_OP_RECALL)
+	if (req->op > HDX_JCCP_PRESET_OP_STORE)
 		return -EINVAL;
 
 	if (req->op != HDX_JCCP_PRESET_OP_LIST &&
@@ -1365,6 +1365,26 @@ static long hdx_jccp_ioctl_preset(struct hdx_jccp *jccp, void *arg)
 		mutex_unlock(&jccp->lock);
 		break;
 	}
+	case HDX_JCCP_PRESET_OP_STORE:
+		/*
+		 * A position that somebody else keeps (the presets that the
+		 * API saves on disk and gives back after a reboot or a reload
+		 * of the module).
+		 */
+		if (req->preset.pan < 0 || req->preset.pan > HDX_JCCP_PAN_MAX ||
+		    req->preset.tilt < 0 ||
+		    req->preset.tilt > HDX_JCCP_TILT_MAX ||
+		    req->preset.zoom < HDX_JCCP_ZOOM_MIN ||
+		    req->preset.zoom > HDX_JCCP_ZOOM_MAX)
+			return -ERANGE;
+		mutex_lock(&jccp->lock);
+		jccp->presets[req->index].index = req->index;
+		jccp->presets[req->index].pan = req->preset.pan;
+		jccp->presets[req->index].tilt = req->preset.tilt;
+		jccp->presets[req->index].zoom = req->preset.zoom;
+		jccp->presets[req->index].valid = true;
+		mutex_unlock(&jccp->lock);
+		break;
 	case HDX_JCCP_PRESET_OP_DELETE:
 		mutex_lock(&jccp->lock);
 		jccp->presets[req->index].valid = false;
