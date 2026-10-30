@@ -98,6 +98,19 @@ MODULE_PARM_DESC(ti_kernel, "kernel image of the ti stack");
 static bool ti_console = true;
 module_param(ti_console, bool, 0644);
 
+/*
+ * The factory numbers every DSP of the HDX in one sequence (the order in
+ * which ipc.ko registers them: TriMedia, DM642, DM6467), and armavc uses
+ * those numbers: e.g. H26xCodecEncInit asks GetProcessorNum() == 6 and
+ * VideoGetProcessorNum() is GetProcessorNum() - (number of TriMedia + 1).
+ * With factory_numbering=0 the DM6467 is processor 1 of 2, as the first
+ * bring-up did.
+ */
+static bool factory_numbering = true;
+module_param(factory_numbering, bool, 0444);
+MODULE_PARM_DESC(factory_numbering,
+		 "number the DSPs as Polycom's ipc.ko (DM6467 = 6..8) instead of host + 1");
+
 static unsigned int rx_pool_kb = 2048;
 module_param(rx_pool_kb, uint, 0444);
 MODULE_PARM_DESC(rx_pool_kb, "KiB of host memory for the buffers the DaVinci sends to the host");
@@ -158,7 +171,8 @@ MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the hos
 
 #define MPROC_BYTES		0x1310		/* struct mproc_info */
 #define SEM_BYTES		0x65E0		/* struct Semaphore_struct (read by armipc) */
-#define DM_PROC			1		/* this DM6467's ProcessorNum; host = 0 */
+#define DM_PROC			1		/* ProcessorNum without factory_numbering */
+#define DM_MAX_PROCS		20		/* the processor table of ppc_info */
 
 #define RB_HDR			0x180
 #define RB_ENTRIES		64
@@ -250,6 +264,7 @@ struct dm6467 {
 	void __iomem *dctl, *ddata;	/* the DM6467's receive rings (BAR4) */
 	unsigned int dctl_wr, ddata_wr;
 	struct mutex tx_lock;
+	unsigned int proc;		/* its ProcessorNum (the host is 0) */
 
 	bool started;			/* it cannot be booted twice */
 	bool running;
@@ -404,6 +419,79 @@ static int dm6467_load_ti(struct dm6467 *d)
  * other images into the DDR (the UBL has brought it up by then) and, for
  * Polycom's stack, the ppc_info block that armipc.ko reads.
  */
+
+/*
+ * ppc_info as avload of the factory writes it (re/out/avc-dsp/dsp_ipc.c):
+ * +0x10 its ProcessorNum, +0x18 the number of processors (with the host),
+ * +0x1c/+0x20/+0x24 how many TriMedia, DM642 and DM6467, and a table of
+ * every processor (+0x44 type, +0x94 memory BAR, +0xe4 MMIO BAR, 4 bytes per
+ * processor): the host (type 0, its IMMR as the DM6467 sees it), then the
+ * DSPs in the order of ipc.ko's init_module (TriMedia 1131:5405/5406, DM642
+ * 104c:9065, DM6467 104c:b002), with ipc.ko's BARs (TriMedia and DM642:
+ * BAR0/BAR1; DM6467: BAR4/BAR2).
+ */
+static void dm6467_proc_table(struct dm6467 *d)
+{
+	static const struct {
+		u16 vendor, device;
+		u8 type, mem, mmio;
+	} kinds[] = {
+		{ PCI_VENDOR_ID_PHILIPS, 0x5405, 1, 0, 1 },
+		{ PCI_VENDOR_ID_PHILIPS, 0x5406, 1, 0, 1 },
+		{ PCI_VENDOR_ID_TI, 0x9065, 2, 0, 1 },
+		{ PCI_VENDOR_ID_TI, 0xb002, 3, 4, 2 },
+	};
+	unsigned int n = 1, cnt[4] = { };
+	unsigned int i;
+
+	iowrite32(0, d->ppc_info + 0x44);
+	iowrite32(0, d->ppc_info + 0x94);
+	iowrite32(HOST_MMIO_BASE, d->ppc_info + 0xe4);
+
+	if (!factory_numbering) {
+		d->proc = DM_PROC;
+		iowrite32(DM_PROC, d->ppc_info + 0x10);
+		iowrite32(2, d->ppc_info + 0x18);	/* host + this one */
+		iowrite32(1, d->ppc_info + 0x24);	/* DavinciHD count */
+		iowrite32(3, d->ppc_info + 0x44 + 4 * DM_PROC);
+		iowrite32((u32)pci_resource_start(d->pdev, 4), d->ppc_info + 0x94 + 4 * DM_PROC);
+		iowrite32((u32)pci_resource_start(d->pdev, 2), d->ppc_info + 0xe4 + 4 * DM_PROC);
+		return;
+	}
+
+	d->proc = 0;
+	for (i = 0; i < ARRAY_SIZE(kinds); i++) {
+		struct pci_dev *p = NULL;
+
+		while ((p = pci_get_device(kinds[i].vendor, kinds[i].device, p))) {
+			if (n >= DM_MAX_PROCS) {
+				pci_dev_put(p);
+				break;
+			}
+			iowrite32(kinds[i].type, d->ppc_info + 0x44 + 4 * n);
+			iowrite32((u32)pci_resource_start(p, kinds[i].mem),
+				  d->ppc_info + 0x94 + 4 * n);
+			iowrite32((u32)pci_resource_start(p, kinds[i].mmio),
+				  d->ppc_info + 0xe4 + 4 * n);
+			if (p == d->pdev)
+				d->proc = n;
+			cnt[kinds[i].type]++;
+			n++;
+		}
+	}
+	if (!d->proc) {		/* cannot happen: we are one of them */
+		d->proc = DM_PROC;
+		dev_warn(&d->pdev->dev, "not in the processor table\n");
+	}
+	iowrite32(d->proc, d->ppc_info + 0x10);
+	iowrite32(n, d->ppc_info + 0x18);
+	iowrite32(cnt[1], d->ppc_info + 0x1c);
+	iowrite32(cnt[2], d->ppc_info + 0x20);
+	iowrite32(cnt[3], d->ppc_info + 0x24);
+	dev_info(&d->pdev->dev, "processor %u of %u (%u TriMedia, %u DM642, %u DM6467)\n",
+		 d->proc, n, cnt[1], cnt[2], cnt[3]);
+}
+
 static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct dm6467 *d = rproc->priv;
@@ -441,25 +529,18 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	memset(d->hdata, 0, RB_BYTES(RB_DATA_SIZE));
 	d->hctl_rd = 0;
 	d->hdata_rd = 0;
-	*(__le32 *)(d->mproc + MPROC_CTL(0, DM_PROC)) = cpu_to_le32((u32)d->hctl_dma);
-	*(__le32 *)(d->mproc + MPROC_DATA(0, DM_PROC)) = cpu_to_le32((u32)d->hdata_dma);
-
 	memset_io(d->ppc_info, 0, DM_PPC_INFO_LEN);
+	dm6467_proc_table(d);
+	*(__le32 *)(d->mproc + MPROC_CTL(0, d->proc)) = cpu_to_le32((u32)d->hctl_dma);
+	*(__le32 *)(d->mproc + MPROC_DATA(0, d->proc)) = cpu_to_le32((u32)d->hdata_dma);
+
 	iowrite32(1, d->ppc_info + 0x00);			/* IPCVersion */
 	iowrite32(hwtype, d->ppc_info + 0x04);
-	iowrite32(DM_PROC, d->ppc_info + 0x10);			/* ProcessorNum */
-	iowrite32(2, d->ppc_info + 0x18);			/* host + this one */
-	iowrite32(1, d->ppc_info + 0x24);			/* DavinciHD count */
 	iowrite32((u32)d->pbuf_dma, d->ppc_info + 0x28);
 	iowrite32(PRINTF_WORDS, d->ppc_info + 0x2c);
 	iowrite32(1, d->ppc_info + 0x30);			/* startup_flag */
 	iowrite32((u32)d->mproc_dma, d->ppc_info + 0x34);
 	iowrite32((u32)d->sem_dma, d->ppc_info + 0x38);
-	iowrite32(0, d->ppc_info + 0x44);			/* proc 0: host */
-	iowrite32(HOST_MMIO_BASE, d->ppc_info + 0xe4);
-	iowrite32(3, d->ppc_info + 0x48);			/* proc 1: DM6467 */
-	iowrite32((u32)pci_resource_start(d->pdev, 4), d->ppc_info + 0x98);
-	iowrite32((u32)pci_resource_start(d->pdev, 2), d->ppc_info + 0xe8);
 	wmb();
 	return 0;
 }
@@ -695,8 +776,8 @@ static void dm6467_find_rings(struct dm6467 *d)
 
 	if (d->dctl)
 		return;
-	c = le32_to_cpu(READ_ONCE(*(__le32 *)(d->mproc + MPROC_CTL(DM_PROC, 0))));
-	x = le32_to_cpu(READ_ONCE(*(__le32 *)(d->mproc + MPROC_DATA(DM_PROC, 0))));
+	c = le32_to_cpu(READ_ONCE(*(__le32 *)(d->mproc + MPROC_CTL(d->proc, 0))));
+	x = le32_to_cpu(READ_ONCE(*(__le32 *)(d->mproc + MPROC_DATA(d->proc, 0))));
 	if (!c || !x)
 		return;
 	d->ddata = pci_iomap_range(d->pdev, 4, x & 0x0FFFFFFF, RB_BYTES(RB_DATA_SIZE));
@@ -1039,8 +1120,20 @@ static ssize_t ti_status_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(ti_status);
 
+/* The ProcessorNum that the DaVinci was given: AddOutput between its channels */
+static ssize_t ipc_proc_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dm6467 *d = dev_get_drvdata(dev);
+
+	if (!d->running || d->ti)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", d->proc);
+}
+static DEVICE_ATTR_RO(ipc_proc);
+
 static struct attribute *dm6467_attrs[] = {
 	&dev_attr_stack.attr,
+	&dev_attr_ipc_proc.attr,
 	&dev_attr_ti_status.attr,
 	NULL
 };
