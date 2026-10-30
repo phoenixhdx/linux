@@ -25,7 +25,14 @@
  * Until the rpmsg transport lands, the IPC control/data channels are exposed
  * as /dev/dhdN: write() sends one control message of Polycom's text RPC,
  * read()/poll() return the next one from the DaVinci, and DHD_IOC_INPUT
- * places a data buffer in the DaVinci's memory ("mode 2").
+ * places a data buffer in the DaVinci's memory ("mode 2").  The other way
+ * (a DaVinci channel whose output is on the host, e.g. the bitstream of its
+ * H.264 encoder) the DaVinci asks the host for a buffer with ProxyAllocMem,
+ * copies the data into it by DMA and leaves {address, length} in the host's
+ * data ring: the host's buffers come from a coherent pool that /dev/dhdN
+ * maps (mmap(), DHD_IOC_RXPOOL) and DHD_IOC_RXDATA returns the records
+ * (poll() says EPOLLPRI when there is one).  The DaVinci's printf output is
+ * kept in the "log" file of its remoteproc debugfs directory.
  *
  * A DM6467 can instead run TI's standard stack (the "ti" stack, selected
  * with stack=<polycom|ti>,... per DM6467 or with a firmware name under
@@ -90,6 +97,10 @@ MODULE_PARM_DESC(ti_kernel, "kernel image of the ti stack");
 
 static bool ti_console = true;
 module_param(ti_console, bool, 0644);
+
+static unsigned int rx_pool_kb = 2048;
+module_param(rx_pool_kb, uint, 0444);
+MODULE_PARM_DESC(rx_pool_kb, "KiB of host memory for the buffers the DaVinci sends to the host");
 MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the host's log");
 
 #define DM_FW_UBL		"polycom/ubl675.bin"
@@ -180,6 +191,23 @@ struct dhd_input {
 };
 #define DHD_IOC_INPUT	_IOW('D', 1, struct dhd_input)
 
+/* The host buffers for the DaVinci: what mmap() of /dev/dhdN maps */
+struct dhd_rxpool {
+	__u32 phys;		/* the address the DaVinci writes to */
+	__u32 size;
+};
+#define DHD_IOC_RXPOOL	_IOR('D', 2, struct dhd_rxpool)
+
+/* A record of the host's data ring: a buffer the DaVinci filled */
+struct dhd_rxrec {
+	__u32 phys;
+	__u32 len;
+};
+#define DHD_IOC_RXDATA	_IOR('D', 3, struct dhd_rxrec)
+
+#define RXDATA_LEN		256
+#define LOG_BYTES		SZ_64K
+
 struct dm6467 {
 	struct pci_dev *pdev;
 	struct rproc *rproc;
@@ -208,7 +236,16 @@ struct dm6467 {
 	dma_addr_t mproc_dma, sem_dma;
 	u8 *hctl, *hdata;		/* the host's receive rings */
 	dma_addr_t hctl_dma, hdata_dma;
-	unsigned int hctl_rd;
+	unsigned int hctl_rd, hdata_rd;
+	struct dhd_rxrec rxdata[RXDATA_LEN];	/* records of the data ring */
+	unsigned int rxdata_head, rxdata_tail;
+	void *rxpool;			/* the host buffers the DaVinci fills */
+	dma_addr_t rxpool_dma;
+	size_t rxpool_size;
+
+	char *log;			/* the last LOG_BYTES of its printf */
+	size_t log_head;
+	spinlock_t log_lock;
 
 	void __iomem *dctl, *ddata;	/* the DM6467's receive rings (BAR4) */
 	unsigned int dctl_wr, ddata_wr;
@@ -402,6 +439,8 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	memset(d->sem, 0, SEM_BYTES);
 	memset(d->hctl, 0, RB_BYTES(RB_CTL_SIZE));
 	memset(d->hdata, 0, RB_BYTES(RB_DATA_SIZE));
+	d->hctl_rd = 0;
+	d->hdata_rd = 0;
 	*(__le32 *)(d->mproc + MPROC_CTL(0, DM_PROC)) = cpu_to_le32((u32)d->hctl_dma);
 	*(__le32 *)(d->mproc + MPROC_DATA(0, DM_PROC)) = cpu_to_le32((u32)d->hdata_dma);
 
@@ -424,6 +463,51 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	wmb();
 	return 0;
 }
+
+/* One line of the DaVinci's printf into the log of debugfs */
+static void dm6467_log(struct dm6467 *d, const char *msg, size_t max)
+{
+	size_t len = strnlen(msg, max), i;
+	unsigned long flags;
+
+	if (!d->log)
+		return;
+	spin_lock_irqsave(&d->log_lock, flags);
+	for (i = 0; i < len; i++)
+		d->log[d->log_head++ % LOG_BYTES] = msg[i];
+	if (!len || msg[len - 1] != '\n')
+		d->log[d->log_head++ % LOG_BYTES] = '\n';
+	spin_unlock_irqrestore(&d->log_lock, flags);
+}
+
+static int dm6467_log_show(struct seq_file *m, void *unused)
+{
+	struct dm6467 *d = m->private;
+	size_t head, start, n;
+	unsigned long flags;
+	char *buf;
+
+	buf = kvmalloc(LOG_BYTES, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	spin_lock_irqsave(&d->log_lock, flags);
+	head = d->log_head;
+	n = min_t(size_t, head, LOG_BYTES);
+	start = head - n;
+	if (n && start % LOG_BYTES + n > LOG_BYTES) {
+		size_t first = LOG_BYTES - start % LOG_BYTES;
+
+		memcpy(buf, d->log + start % LOG_BYTES, first);
+		memcpy(buf + first, d->log, n - first);
+	} else if (n) {
+		memcpy(buf, d->log + start % LOG_BYTES, n);
+	}
+	spin_unlock_irqrestore(&d->log_lock, flags);
+	seq_write(m, buf, n);
+	kvfree(buf);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(dm6467_log);
 
 static void dm6467_drain_printf(struct dm6467 *d)
 {
@@ -449,6 +533,7 @@ static void dm6467_drain_printf(struct dm6467 *d)
 		}
 		dev_dbg(&d->pdev->dev, "%.*s\n", (int)((n - 1) * 4),
 			(const char *)&d->pbuf[d->prd + 5]);
+		dm6467_log(d, (const char *)&d->pbuf[d->prd + 5], (n - 1) * 4);
 		d->prd += n;
 		d->pbuf[0] = cpu_to_le32(d->prd);
 	}
@@ -654,6 +739,48 @@ static void dm6467_rx_ctl(struct dm6467 *d)
 	}
 }
 
+/*
+ * The host's data ring: in "mode 2" every slot is a record of 8 bytes, the
+ * address (in host memory, the one the host gave with ProxyAllocMem) and
+ * the length of what the DaVinci copied there.
+ */
+static void dm6467_rx_data(struct dm6467 *d)
+{
+	int guard = RB_ENTRIES;
+	bool any = false;
+
+	while (guard--) {
+		u8 *slot = d->hdata + RB_HDR + d->hdata_rd * RB_DATA_SIZE;
+		u32 len = le32_to_cpu(READ_ONCE(*(__le32 *)slot));
+		unsigned long flags;
+
+		if (!len)
+			break;
+		rmb();		/* the record after its length (written last) */
+		if (len == 8) {
+			spin_lock_irqsave(&d->rxq_lock, flags);
+			if (d->rxdata_head - d->rxdata_tail < RXDATA_LEN) {
+				struct dhd_rxrec *r = &d->rxdata[d->rxdata_head++ % RXDATA_LEN];
+
+				r->phys = le32_to_cpu(*(__le32 *)(slot + 4));
+				r->len = le32_to_cpu(*(__le32 *)(slot + 8));
+				any = true;
+			} else {
+				dev_warn_ratelimited(&d->pdev->dev,
+						     "nobody reads the data ring: dropping a record\n");
+			}
+			spin_unlock_irqrestore(&d->rxq_lock, flags);
+		} else {
+			dev_warn_ratelimited(&d->pdev->dev,
+					     "data ring: a slot of %u bytes (not mode 2)\n", len);
+		}
+		WRITE_ONCE(*(__le32 *)slot, 0);
+		d->hdata_rd = (d->hdata_rd + 1) % RB_ENTRIES;
+	}
+	if (any)
+		wake_up_interruptible(&d->rxq_wait);
+}
+
 /* The DM6467 -> host doorbell is not wired up yet: poll the rings. */
 static void dm6467_poll(struct work_struct *w)
 {
@@ -669,6 +796,7 @@ static void dm6467_poll(struct work_struct *w)
 	dm6467_drain_printf(d);
 	dm6467_find_rings(d);
 	dm6467_rx_ctl(d);
+	dm6467_rx_data(d);
 	schedule_delayed_work(&d->work, msecs_to_jiffies(20));
 }
 
@@ -772,7 +900,47 @@ static __poll_t dm6467_poll_fop(struct file *f, poll_table *wait)
 
 	poll_wait(f, &d->rxq_wait, wait);
 	return (READ_ONCE(c->head) != READ_ONCE(c->tail) ? EPOLLIN | EPOLLRDNORM : 0) |
+	       (READ_ONCE(d->rxdata_head) != READ_ONCE(d->rxdata_tail) ? EPOLLPRI : 0) |
 	       EPOLLOUT | EPOLLWRNORM;
+}
+
+static long dm6467_ioctl_rx(struct dm6467 *d, unsigned int cmd, void __user *arg)
+{
+	unsigned long flags;
+
+	if (cmd == DHD_IOC_RXPOOL) {
+		struct dhd_rxpool p = {
+			.phys = d->rxpool_dma,
+			.size = d->rxpool_size,
+		};
+
+		if (!d->rxpool)
+			return -ENOMEM;
+		return copy_to_user(arg, &p, sizeof(p)) ? -EFAULT : 0;
+	}
+	if (cmd == DHD_IOC_RXDATA) {
+		struct dhd_rxrec r;
+
+		spin_lock_irqsave(&d->rxq_lock, flags);
+		if (d->rxdata_head == d->rxdata_tail) {
+			spin_unlock_irqrestore(&d->rxq_lock, flags);
+			return -EAGAIN;
+		}
+		r = d->rxdata[d->rxdata_tail++ % RXDATA_LEN];
+		spin_unlock_irqrestore(&d->rxq_lock, flags);
+		return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
+	}
+	return -ENOTTY;
+}
+
+static int dm6467_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	struct dm6467 *d = dm_of_file(f);
+
+	if (!d->rxpool)
+		return -ENOMEM;
+	return dma_mmap_coherent(&d->pdev->dev, vma, d->rxpool, d->rxpool_dma,
+				 d->rxpool_size);
 }
 
 static long dm6467_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
@@ -785,6 +953,8 @@ static long dm6467_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	u32 off;
 	long ret = 0;
 
+	if (cmd == DHD_IOC_RXPOOL || cmd == DHD_IOC_RXDATA)
+		return dm6467_ioctl_rx(d, cmd, (void __user *)arg);
 	if (cmd != DHD_IOC_INPUT)
 		return -ENOTTY;
 	if (copy_from_user(&in, (void __user *)arg, sizeof(in)))
@@ -838,6 +1008,7 @@ static const struct file_operations dm6467_fops = {
 	.write = dm6467_write,
 	.poll = dm6467_poll_fop,
 	.unlocked_ioctl = dm6467_ioctl,
+	.mmap = dm6467_mmap,
 	.llseek = noop_llseek,
 };
 
@@ -926,6 +1097,7 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->idx = PCI_SLOT(pdev->devfn) - 1;
 	mutex_init(&d->tx_lock);
 	spin_lock_init(&d->rxq_lock);
+	spin_lock_init(&d->log_lock);
 	INIT_LIST_HEAD(&d->clients);
 	init_waitqueue_head(&d->rxq_wait);
 	INIT_DELAYED_WORK(&d->work, dm6467_poll);
@@ -950,6 +1122,20 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->con = dmam_alloc_coherent(dev, DM_CON_LEN, &d->con_dma, GFP_KERNEL);
 	if (!d->pbuf || !d->mproc || !d->sem || !d->hctl || !d->hdata || !d->con)
 		return -ENOMEM;
+	d->log = devm_kzalloc(dev, LOG_BYTES, GFP_KERNEL);
+
+	/*
+	 * The buffers of the DaVinci -> host direction: allocated now, while
+	 * the memory is not fragmented.  Without them only that direction is
+	 * missing.
+	 */
+	d->rxpool_size = PAGE_ALIGN((size_t)rx_pool_kb * SZ_1K);
+	if (d->rxpool_size)
+		d->rxpool = dmam_alloc_coherent(dev, d->rxpool_size, &d->rxpool_dma,
+						GFP_KERNEL);
+	if (d->rxpool_size && !d->rxpool)
+		dev_warn(dev, "no %zu KiB for the host buffers of the DaVinci\n",
+			 d->rxpool_size / SZ_1K);
 
 	pci_set_drvdata(pdev, d);
 
@@ -967,8 +1153,10 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		misc_deregister(&d->misc);
 		return ret;
 	}
-	if (rproc->dbg_dir)
+	if (rproc->dbg_dir) {
 		debugfs_create_file("ti_log", 0400, rproc->dbg_dir, d, &dm6467_ti_log_fops);
+		debugfs_create_file("log", 0400, rproc->dbg_dir, d, &dm6467_log_fops);
+	}
 	return 0;
 }
 
