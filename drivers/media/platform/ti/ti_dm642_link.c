@@ -133,6 +133,7 @@
 #include <linux/swab.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#include <linux/remoteproc/hdx-dsp-dma.h>
 
 #include <uapi/linux/hdx_media.h>
 #include <uapi/linux/ti_dm642_link.h>
@@ -1393,6 +1394,12 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 	 * register of the handshake and the buffer that the processor reads
 	 * [re/out/ipc.c:47-51, 171-175].
 	 */
+	{
+		char rn[16];
+
+		snprintf(rn, sizeof(rn), "dm642-%d", ti_dm642_link_instances_count);
+		hdx_dsp_dma_attach(dev, rn);
+	}
 	ln->mailbox = dma_alloc_coherent(dev, TI_DM642_LINK_MEM_WINDOW,
 					 &ln->mailbox_dma, GFP_KERNEL);
 	if (!ln->mailbox)

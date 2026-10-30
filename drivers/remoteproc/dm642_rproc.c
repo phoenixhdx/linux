@@ -54,6 +54,7 @@
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/remoteproc/hdx-dsp-dma.h>
 
 #include "../media/platform/ti/ti_dm642_link.h"
 
@@ -670,6 +671,13 @@ static void dm642_add(struct ti_dm642_link *ln)
 	INIT_LIST_HEAD(&d->clients);
 	init_waitqueue_head(&d->rxq_wait);
 	INIT_DELAYED_WORK(&d->work, dm642_poll);
+
+	{
+		char rn[16];
+
+		snprintf(rn, sizeof(rn), "dm642-%d", d->idx);
+		hdx_dsp_dma_attach(dev, rn);
+	}
 
 	d->pbuf = dma_alloc_coherent(dev, PRINTF_BYTES, &d->pbuf_dma, GFP_KERNEL);
 	d->mproc = dma_alloc_coherent(dev, MPROC_BYTES, &d->mproc_dma, GFP_KERNEL);

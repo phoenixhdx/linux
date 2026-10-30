@@ -54,6 +54,7 @@
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+#include <linux/remoteproc/hdx-dsp-dma.h>
 
 static int hwtype = 21;		/* kChurchill (HDX 7000) */
 module_param(hwtype, int, 0444);
@@ -1779,6 +1780,8 @@ static int tm1700_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	tm->ppc_info = pcim_iomap_range(pdev, 0, TM_PPC_INFO, TM_PPC_INFO_LEN);
 	if (IS_ERR(tm->regs) || IS_ERR(tm->ppc_info))
 		return -ENOMEM;
+
+	hdx_dsp_dma_attach(dev, "tm1700");
 
 	/* the TriMedia reaches host RAM 1:1 through the PCI */
 	tm->pbuf = dmam_alloc_coherent(dev, PRINTF_BYTES, &tm->pbuf_dma, GFP_KERNEL);

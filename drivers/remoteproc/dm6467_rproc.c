@@ -76,6 +76,7 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/remoteproc/hdx-dsp-dma.h>
 
 static int hwtype = 21;		/* kChurchill (HDX 7000); kIke = 18, kJfk = 22 */
 module_param(hwtype, int, 0444);
@@ -1206,6 +1207,12 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 	d->pcistatset = d->pci_regs + (DM_PCISTATSET & 0xfff);
 
+	{
+		char rn[16];
+
+		snprintf(rn, sizeof(rn), "dm6467-%d", d->idx);
+		hdx_dsp_dma_attach(dev, rn);
+	}
 	/* the DM6467 sees host RAM 1:1 through its PCI windows */
 	d->pbuf = dmam_alloc_coherent(dev, PRINTF_BYTES, &d->pbuf_dma, GFP_KERNEL);
 	d->mproc = dmam_alloc_coherent(dev, MPROC_BYTES, &d->mproc_dma, GFP_KERNEL);
