@@ -152,9 +152,17 @@ MODULE_PARM_DESC(info_timeout_ms,
 #define HDX_JCCP_READ_SLICE	100
 
 /* The ranges of the position controls, in the units of the protocol. */
-#define HDX_JCCP_PAN_MAX	0xffff
-#define HDX_JCCP_TILT_MAX	0xffff
-#define HDX_JCCP_ZOOM_MAX	0xffff
+/*
+ * Pan and tilt: the mechanical limits of the EagleEye, measured on the
+ * HDX 7000 (2026-10-30): pan 0 (left) .. 2000 (right), tilt 0 (down) .. 500
+ * (up), so the center is 1000/250.  The zoom reads 64 at the wide end; its
+ * tele end is not measured, so it goes up to the end of the long form.
+ */
+#define HDX_JCCP_PAN_MAX	2000
+#define HDX_JCCP_TILT_MAX	500
+#define HDX_JCCP_ZOOM_MIN	64	/* the wide end, measured */
+#define HDX_JCCP_ZOOM_MAX	0x3fff
+#define HDX_JCCP_POS_MAX	0x3fff	/* the long form: two bytes of 7 bits */
 /*
  * The speeds.  The controls go from 1 (the slowest) to 16 for the three
  * axes; the camera takes 0x10..0x1f for the pan and the tilt and 0..3 for
@@ -166,8 +174,8 @@ MODULE_PARM_DESC(info_timeout_ms,
 #define HDX_JCCP_SPEED_DEF	8
 #define HDX_JCCP_PT_SPEED_BASE	0x10
 
-/* The range of the focus position, the firmware refuses anything else. */
-#define HDX_JCCP_FOCUS_MAX	0x280
+/* The range of the focus position (the camera reads 768, measured). */
+#define HDX_JCCP_FOCUS_MAX	0x3ff
 
 /* The sentinel of the GoToPTZPosition: the coordinate does not move. */
 #define HDX_JCCP_NO_MOVE	0x7f7f
@@ -804,26 +812,32 @@ static struct hdx_jccp *hdx_jccp_ctrl_to_jccp(struct v4l2_ctrl *ctrl)
  * would be in a read only section, which the 32 bit PowerPC can not
  * relocate when it loads a module.
  */
+/*
+ * The ranges are the ones that the EagleEye of the HDX 7000 accepts
+ * (measured 2026-10-30 with the Set of every value: it answers 92 40 00 or
+ * refuses with 93 40 01 10).  The ones that were not measured (they change
+ * the video output or the power of the camera) keep the range of a byte.
+ */
 static struct hdx_jccp_value_ctrl hdx_jccp_value_ctrls[] = {
 	{ HDX_JCCP_CID_FOCUS_POS, "Focus Position", 0, HDX_JCCP_FOCUS_MAX, 0,
 	  HDX_JCCP_CMD_GET_FOCUS_POS, HDX_JCCP_CMD_SET_FOCUS_POS },
 	{ HDX_JCCP_CID_FOCUS_MODE, "Focus Mode", 0, 1, 0,
 	  HDX_JCCP_CMD_GET_FOCUS_MODE, HDX_JCCP_CMD_SET_FOCUS_MODE },
-	{ HDX_JCCP_CID_IRIS, "Auto Iris Level", 0, 255, 128,
+	{ HDX_JCCP_CID_IRIS, "Auto Iris Level", 118, 138, 128,
 	  HDX_JCCP_CMD_GET_AUTO_IRIS, HDX_JCCP_CMD_SET_AUTO_IRIS },
-	{ HDX_JCCP_CID_MASTER_BLACK, "Master Black Level", 0, 255, 0,
+	{ HDX_JCCP_CID_MASTER_BLACK, "Master Black Level", 118, 138, 128,
 	  HDX_JCCP_CMD_GET_MASTER_BLACK, HDX_JCCP_CMD_SET_MASTER_BLACK },
-	{ HDX_JCCP_CID_COLOR, "Color Level", 0, 255, 0,
+	{ HDX_JCCP_CID_COLOR, "Color Level", 123, 133, 128,
 	  HDX_JCCP_CMD_GET_COLOR, HDX_JCCP_CMD_SET_COLOR },
-	{ HDX_JCCP_CID_ENHANCE, "Enhance Level", 0, 255, 0,
+	{ HDX_JCCP_CID_ENHANCE, "Enhance Level", 123, 133, 128,
 	  HDX_JCCP_CMD_GET_ENHANCE, HDX_JCCP_CMD_SET_ENHANCE },
-	{ HDX_JCCP_CID_WHITE_BALANCE, "White Balance Mode", 0, 255, 0,
+	{ HDX_JCCP_CID_WHITE_BALANCE, "White Balance Mode", 0, 10, 1,
 	  HDX_JCCP_CMD_GET_WB_MODE, HDX_JCCP_CMD_SET_WB_MODE },
-	{ HDX_JCCP_CID_GAIN, "Gain Mode", 0, 255, 0,
+	{ HDX_JCCP_CID_GAIN, "Gain Mode", 0, 5, 5,
 	  HDX_JCCP_CMD_GET_GAIN, HDX_JCCP_CMD_SET_GAIN },
 	{ HDX_JCCP_CID_EXPOSURE, "Exposure Level", 0, 255, 0,
 	  HDX_JCCP_CMD_GET_EXPOSURE, HDX_JCCP_CMD_SET_EXPOSURE },
-	{ HDX_JCCP_CID_BACKLIGHT, "Backlight", 0, 255, 0,
+	{ HDX_JCCP_CID_BACKLIGHT, "Backlight", 0, 4, 0,
 	  HDX_JCCP_CMD_GET_BACKLIGHT, HDX_JCCP_CMD_SET_BACKLIGHT },
 	{ HDX_JCCP_CID_VIDEO_OUTPUT_MODE, "Video Output Mode", 0, 255, 0,
 	  HDX_JCCP_CMD_GET_VIDEO_MODE, HDX_JCCP_CMD_SET_VIDEO_MODE },
@@ -841,7 +855,7 @@ static struct hdx_jccp_value_ctrl hdx_jccp_value_ctrls[] = {
 	  HDX_JCCP_CMD_GET_AUTO_POWER_OFF, HDX_JCCP_CMD_SET_AUTO_POWER_OFF },
 	{ HDX_JCCP_CID_PIXEL_COMP, "Pixel Compensation", 0, 255, 0,
 	  HDX_JCCP_CMD_GET_PIXEL_COMP, HDX_JCCP_CMD_SET_PIXEL_COMP },
-	{ HDX_JCCP_CID_SHUTTER_SPEED, "Manual Shutter Speed", 0, 255, 0,
+	{ HDX_JCCP_CID_SHUTTER_SPEED, "Manual Shutter Speed", 0, 8, 0,
 	  HDX_JCCP_CMD_GET_SHUTTER_SPEED, HDX_JCCP_CMD_SET_SHUTTER_SPEED },
 };
 
@@ -858,22 +872,6 @@ hdx_jccp_find_value_ctrl(u32 id)
 }
 
 /* Move the camera to an absolute position. */
-static int hdx_jccp_goto(struct hdx_jccp *jccp, u16 cmd, s32 pos)
-{
-	u8 buf[HDX_JCCP_FRAME_MAX];
-	unsigned int len;
-	int ret;
-
-	if (pos < 0 || pos > HDX_JCCP_PAN_MAX)
-		return -ERANGE;
-
-	len = hdx_jccp_build_pos(buf, cmd, pos);
-
-	ret = hdx_jccp_command(jccp, cmd, &buf[3], len - 3, NULL, 0);
-
-	return ret;
-}
-
 /*
  * The status answer of a command that does not return a value: A0 92 40 00
  * when the camera takes it, A0 93 40 01 <code> when it refuses it (a speed
@@ -890,6 +888,24 @@ static int hdx_jccp_status(const u8 *rx, int len)
 		return -EINVAL;
 
 	return -EIO;
+}
+
+static int hdx_jccp_goto(struct hdx_jccp *jccp, u16 cmd, s32 pos)
+{
+	u8 buf[HDX_JCCP_FRAME_MAX], rx[HDX_JCCP_FRAME_MAX];
+	unsigned int len;
+	int ret;
+
+	if (pos < 0 || pos > HDX_JCCP_POS_MAX)
+		return -ERANGE;
+
+	len = hdx_jccp_build_pos(buf, cmd, pos);
+
+	ret = hdx_jccp_command(jccp, cmd, &buf[3], len - 3, rx, sizeof(rx));
+	if (ret < 0)
+		return ret;
+
+	return hdx_jccp_status(rx, ret);
 }
 
 /*
@@ -1004,22 +1020,23 @@ static int hdx_jccp_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct hdx_jccp *jccp = hdx_jccp_ctrl_to_jccp(ctrl);
 	const struct hdx_jccp_value_ctrl *vc;
-	u8 data[1];
 	int ret;
 
+	/*
+	 * A value goes in the short form (one byte of seven bits) or in the
+	 * long one (two), like a position: 83 41 33 v / 84 41 33 01 v.  A
+	 * byte with the bit 7 set would be the start of a frame.
+	 */
 	vc = hdx_jccp_find_value_ctrl(ctrl->id);
-	if (vc) {
-		if (ctrl->id == HDX_JCCP_CID_FOCUS_POS) {
-			ret = hdx_jccp_goto(jccp, vc->set_cmd, ctrl->val);
-			return ret;
-		}
+	if (vc)
+		return hdx_jccp_goto(jccp, vc->set_cmd, ctrl->val);
 
-		data[0] = ctrl->val;
+	if (ctrl->id == HDX_JCCP_CID_ONE_PUSH_WB) {
+		u8 rx[HDX_JCCP_FRAME_MAX];
 
-		ret = hdx_jccp_command(jccp, vc->set_cmd, data, sizeof(data),
-					NULL, 0);
-
-		return ret;
+		ret = hdx_jccp_command(jccp, HDX_JCCP_CMD_ONE_PUSH_WB, NULL, 0,
+				       rx, sizeof(rx));
+		return ret < 0 ? ret : hdx_jccp_status(rx, ret);
 	}
 
 	switch (ctrl->id) {
@@ -1133,7 +1150,8 @@ static int hdx_jccp_ctrl_init(struct hdx_jccp *jccp)
 	if (pos)
 		pos->flags |= HDX_JCCP_CTRL_LIVE;
 	pos = v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_ZOOM_ABSOLUTE,
-				0, HDX_JCCP_ZOOM_MAX, 1, 0);
+				HDX_JCCP_ZOOM_MIN, HDX_JCCP_ZOOM_MAX, 1,
+				HDX_JCCP_ZOOM_MIN);
 	if (pos)
 		pos->flags |= HDX_JCCP_CTRL_LIVE;
 	v4l2_ctrl_new_std(hdl, &hdx_jccp_ctrl_ops, V4L2_CID_PAN_SPEED,
