@@ -179,7 +179,7 @@ static int hdx_knute_get_count(struct hdx_knute *knute, unsigned int channel)
  */
 struct hdx_knute_timing {
 	unsigned int hdelay;	/* sync + back porch, in pixels */
-	unsigned int hactive;	/* 0: the maximum (see below) */
+	unsigned int hactive;	/* pixels (must be set, see below) */
 	unsigned int vdelay;	/* sync + back porch, in lines (both fields) */
 	unsigned int vactive;	/* lines (both fields) */
 	bool hsync_pos;
@@ -187,15 +187,24 @@ struct hdx_knute_timing {
 };
 
 /*
- * The output mode that the PixelWorks are given (1280x720 at 60 Hz) as the
- * factory routes it: hdelay = 80 + 220 and vdelay = 5 + 20 of
- * timingHD_1280x720_59hz in jkpAllVidModeDesc, both polarities of the
- * arguments 0.  The firmware does not set the active width (the field of
- * its arguments stays 0, so it writes 0 - 2): the line ends with the data
- * enable of the digitizer.
+ * The PixelWorks output (1280x720) as the Knute has to window it.  Measured
+ * on the HDX on 2026-11-03 with the camera captured by the DM6467 #0:
+ *
+ *  - the active width must be programmed (1280).  Reading the decompiled
+ *    cfgPixelWorksInput as "the firmware leaves it 0" (0 - 2 = 0xffe) was
+ *    wrong: with 0xffe the Knute never sends a frame to the HDAM, the VPIF
+ *    capture stays without interrupts and its buffers unwritten (that was
+ *    the "no clock from any PixelWorks" of 2026-10-30..11-03).  The FPGA's
+ *    own reset values are 1280/720 too.
+ *  - hdelay = 220, not 80 + 220 = 300 from jkpAllVidModeDesc: with 300 the
+ *    picture starts 80 pixels late (black band on the right).
+ *
+ * The same at 30 Hz (what the factory gives the PixelWorks for the encoder,
+ * 3300x750) and at 60 Hz (1650x750): only the front porch differs.
  */
 static const struct hdx_knute_timing hdx_knute_pxw_720p = {
-	.hdelay = 300,
+	.hdelay = 220,
+	.hactive = 1280,
 	.vdelay = 25,
 	.vactive = 720,
 };
@@ -514,6 +523,7 @@ static int hdx_knute_s_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
 	t.hdelay = dv_timings->bt.hsync + dv_timings->bt.hbackporch;
 	t.vdelay = dv_timings->bt.vsync + dv_timings->bt.vbackporch +
 		   dv_timings->bt.il_vsync + dv_timings->bt.il_vbackporch;
+	t.hactive = dv_timings->bt.width;
 	t.vactive = dv_timings->bt.height;
 	t.hsync_pos = dv_timings->bt.polarities & V4L2_DV_HSYNC_POS_POL;
 	t.vsync_pos = dv_timings->bt.polarities & V4L2_DV_VSYNC_POS_POL;
