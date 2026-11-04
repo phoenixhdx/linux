@@ -462,22 +462,42 @@ static void dm6467_proc_table(struct dm6467 *d)
 
 	d->proc = 0;
 	for (i = 0; i < ARRAY_SIZE(kinds); i++) {
-		struct pci_dev *p = NULL;
+		struct pci_dev *p = NULL, *devs[DM_MAX_PROCS];
+		unsigned int k, m = 0;
 
+		/*
+		 * In bus/slot order, not in the order of the PCI device list: a
+		 * DM6467 reset with dm6467-reset.sh (remove + rescan) goes to the
+		 * end of that list and would get another ProcessorNum.
+		 */
 		while ((p = pci_get_device(kinds[i].vendor, kinds[i].device, p))) {
-			if (n >= DM_MAX_PROCS) {
-				pci_dev_put(p);
-				break;
+			if (m < ARRAY_SIZE(devs))
+				devs[m++] = pci_dev_get(p);
+		}
+		for (k = 1; k < m; k++) {
+			struct pci_dev *t = devs[k];
+			unsigned int j = k;
+
+			while (j && pci_dev_id(devs[j - 1]) > pci_dev_id(t)) {
+				devs[j] = devs[j - 1];
+				j--;
 			}
-			iowrite32(kinds[i].type, d->ppc_info + 0x44 + 4 * n);
-			iowrite32((u32)pci_resource_start(p, kinds[i].mem),
-				  d->ppc_info + 0x94 + 4 * n);
-			iowrite32((u32)pci_resource_start(p, kinds[i].mmio),
-				  d->ppc_info + 0xe4 + 4 * n);
-			if (p == d->pdev)
-				d->proc = n;
-			cnt[kinds[i].type]++;
-			n++;
+			devs[j] = t;
+		}
+		for (k = 0; k < m; k++) {
+			p = devs[k];
+			if (n < DM_MAX_PROCS) {
+				iowrite32(kinds[i].type, d->ppc_info + 0x44 + 4 * n);
+				iowrite32((u32)pci_resource_start(p, kinds[i].mem),
+					  d->ppc_info + 0x94 + 4 * n);
+				iowrite32((u32)pci_resource_start(p, kinds[i].mmio),
+					  d->ppc_info + 0xe4 + 4 * n);
+				if (p == d->pdev)
+					d->proc = n;
+				cnt[kinds[i].type]++;
+				n++;
+			}
+			pci_dev_put(p);
 		}
 	}
 	if (!d->proc) {		/* cannot happen: we are one of them */
