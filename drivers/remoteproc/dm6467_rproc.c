@@ -611,6 +611,78 @@ static int dm6467_log_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(dm6467_log);
 
+/*
+ * "ipc" in debugfs: what the host shares with the DaVinci for Polycom's IPC
+ * (ppc_info in its DDR, mproc_info and the host's rings in host RAM), to see
+ * what the DaVinci reads when its ipcc_write() fails (e.g. after a reset by
+ * dm6467-reset.sh: "ipc0: write … Operation not permitted" = the host's ring
+ * in mproc_info reads 0, or rb_write() failed).
+ */
+static void dm6467_ring_show(struct seq_file *m, const char *name, const u8 *rb,
+			     dma_addr_t dma, unsigned int rd, unsigned int size)
+{
+	unsigned int i;
+
+	seq_printf(m, "%s ring @ %pad (rd %u, %u x 0x%x):\n  header:", name, &dma, rd,
+		   RB_ENTRIES, size);
+	if (!rb) {
+		seq_puts(m, " (none)\n");
+		return;
+	}
+	for (i = 0; i < 16; i++)
+		seq_printf(m, " %08x", le32_to_cpu(((const __le32 *)rb)[i]));
+	seq_puts(m, "\n  slot lengths:");
+	for (i = 0; i < 8; i++)
+		seq_printf(m, " %u", le32_to_cpu(*(const __le32 *)(rb + RB_HDR + i * size)));
+	seq_puts(m, "\n");
+}
+
+static int dm6467_ipc_show(struct seq_file *m, void *unused)
+{
+	struct dm6467 *d = m->private;
+	unsigned int i, n;
+
+	seq_printf(m, "proc %u, pbuf %pad, mproc %pad, sem %pad\n",
+		   d->proc, &d->pbuf_dma, &d->mproc_dma, &d->sem_dma);
+	if (d->ppc_info) {
+		seq_puts(m, "ppc_info:");
+		for (i = 0; i < 0x44; i += 4)
+			seq_printf(m, "%s%08x", i % 32 ? " " : "\n  ", ioread32(d->ppc_info + i));
+		n = ioread32(d->ppc_info + 0x18);
+		seq_puts(m, "\n  processors (type mem mmio):");
+		for (i = 0; i < n && i < DM_MAX_PROCS; i++)
+			seq_printf(m, "\n    %2u: %u %08x %08x", i, ioread32(d->ppc_info + 0x44 + 4 * i),
+				   ioread32(d->ppc_info + 0x94 + 4 * i),
+				   ioread32(d->ppc_info + 0xe4 + 4 * i));
+		seq_puts(m, "\n");
+	}
+	if (d->mproc) {
+		seq_puts(m, "mproc_info (non-zero):\n");
+		for (i = 0; i < MPROC_BYTES; i += 4) {
+			u32 v = le32_to_cpu(*(__le32 *)(d->mproc + i));
+			unsigned int row, col;
+
+			if (!v)
+				continue;
+			if (i < 0x50) {
+				seq_printf(m, "  +%03x = %08x\n", i, v);
+				continue;
+			}
+			row = (i - 0x50) / 0xF0;
+			col = ((i - 0x50) % 0xF0) / 4;
+			seq_printf(m, "  +%03x = %08x  %s(%u, %u)\n", i, v,
+				   col < 20 ? "CTL" : col < 40 ? "DATA" : "?", row, col % 20);
+		}
+	}
+	dm6467_ring_show(m, "host control", d->hctl, d->hctl_dma, d->hctl_rd, RB_CTL_SIZE);
+	dm6467_ring_show(m, "host data", d->hdata, d->hdata_dma, d->hdata_rd, RB_DATA_SIZE);
+	seq_printf(m, "DaVinci rings: control %s (wr %u), data %s (wr %u)\n",
+		   d->dctl ? "mapped" : "-", d->dctl_wr, d->ddata ? "mapped" : "-", d->ddata_wr);
+	return 0;
+}
+
+DEFINE_SHOW_ATTRIBUTE(dm6467_ipc);
+
 static void dm6467_drain_printf(struct dm6467 *d)
 {
 	u32 wr = le32_to_cpu(READ_ONCE(d->pbuf[2]));
@@ -1276,6 +1348,7 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (rproc->dbg_dir) {
 		debugfs_create_file("ti_log", 0400, rproc->dbg_dir, d, &dm6467_ti_log_fops);
 		debugfs_create_file("log", 0400, rproc->dbg_dir, d, &dm6467_log_fops);
+		debugfs_create_file("ipc", 0400, rproc->dbg_dir, d, &dm6467_ipc_fops);
 	}
 	return 0;
 }
