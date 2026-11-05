@@ -77,7 +77,7 @@ module_param(dsp_printk, bool, 0644);
 MODULE_PARM_DESC(dsp_printk, "copy the printf of the DSP to the kernel log");
 
 #define TM_FW			"polycom/a0.image"
-#define TM_FW_CONFIG		"polycom/tm1700-config.txt"
+#define TM_FW_CONFIG		"hdx/tm1700-config.txt"	/* ours: polycom/ is only the factory files */
 
 /* BAR1: the MMIO window [re/out/avc-dsp/dsp_ipc.c:85, 304, 1232-1257] */
 #define TM_MMIO_REGS		0x100000

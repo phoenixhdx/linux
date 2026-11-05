@@ -92,6 +92,16 @@ static char *stack[DM_MAX];
 module_param_array(stack, charp, NULL, 0444);
 MODULE_PARM_DESC(stack, "software stack of each DM6467: polycom (default) or ti");
 
+/*
+ * The root filesystem of the Polycom stack.  The factory one by default (the
+ * files under polycom/ are kept as they came from the factory); a variant of
+ * our own lives under hdx/, e.g. rootfs=hdx/dhd_filesys-dvterm (the same image
+ * plus dvtermd, tools/davinci/dvtermd/build.sh).
+ */
+static char *rootfs = DM_FW_ROOTFS;
+module_param(rootfs, charp, 0444);
+MODULE_PARM_DESC(rootfs, "root filesystem image of the Polycom stack (default: the factory one)");
+
 static char *ti_kernel = "ti-dm6467/uImage-dm6467-hdx";
 module_param(ti_kernel, charp, 0444);
 MODULE_PARM_DESC(ti_kernel, "kernel image of the ti stack");
@@ -563,7 +573,7 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	if (!ret)
 		ret = dm_load_image(d, DM_FW_KERNEL, DM_ADDR_KERNEL);
 	if (!ret)
-		ret = dm_load_image(d, DM_FW_ROOTFS, DM_ADDR_ROOTFS);
+		ret = dm_load_image(d, rootfs, DM_ADDR_ROOTFS);
 	if (ret)
 		return ret;
 
