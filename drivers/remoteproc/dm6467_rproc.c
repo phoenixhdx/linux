@@ -165,6 +165,29 @@ MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the hos
 #define DM_CON_LEN		(DM_CON_DATA + DM_CON_SIZE)
 
 #define PRINTF_BYTES		0x8000
+/*
+ * The terminal (dvterm): a pair of rings in host memory, right after the
+ * printf ring and in the same allocation, so the DaVinci reaches it through
+ * the PCI window armipc already opens for printf.  A daemon on the DaVinci
+ * (dvtermd, the same for the Polycom and the TI stack) runs a shell on it;
+ * on the host it is /dev/dvtermN.  All words little-endian, free-running
+ * indices:
+ *   0x00 magic "DVT1"  0x04 cmd_wr (host)  0x08 cmd_rd (DaVinci)
+ *   0x0c out_wr (DaVinci)  0x10 out_rd (host)  0x14 heartbeat (DaVinci)
+ *   0x18 cmd size  0x1c out size  0x40 cmd ring  0x40 + cmd size: out ring
+ * The DaVinci learns the address from a descriptor {"DVTD", address, size,
+ * ~address} the host writes in its DDR: at the end of ppc_info (Polycom) or
+ * of the ti status mailbox (TI, whose CMEM covers 0x87FF0000).
+ */
+#define DVT_BYTES		0x10000
+#define DVT_MAGIC		0x31545644u	/* "DVT1" */
+#define DVTD_MAGIC		0x44545644u	/* "DVTD" */
+#define DVT_CMD			0x40
+#define DVT_CMD_SIZE		0x1000
+#define DVT_OUT			(DVT_CMD + DVT_CMD_SIZE)
+#define DVT_OUT_SIZE		(DVT_BYTES - DVT_OUT)
+#define DVT_DESC_POLYCOM	0x1f0		/* in ppc_info */
+#define DVT_DESC_TI		0xff00		/* in the ti mailbox */
 #define PRINTF_WORDS		((0x7fbc - 0x14) / 4)
 #define HS_HELLO		0x04050504
 #define HS_READY		0x01020201
@@ -276,7 +299,17 @@ struct dm6467 {
 	wait_queue_head_t rxq_wait;
 	struct miscdevice misc;
 	char name[8];
+
+	/* the terminal (dvterm) */
+	u8 *dvt;
+	dma_addr_t dvt_dma;
+	wait_queue_head_t dvt_wait;
+	struct mutex dvt_lock;
+	struct miscdevice dvt_misc;
+	char dvt_name[12];
 };
+
+static void dm6467_dvt_publish(struct dm6467 *d, void __iomem *desc);
 
 /* -------------------------------------------------------------------- */
 /* boot                                                                  */
@@ -563,7 +596,35 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	iowrite32((u32)d->mproc_dma, d->ppc_info + 0x34);
 	iowrite32((u32)d->sem_dma, d->ppc_info + 0x38);
 	wmb();
+	dm6467_dvt_publish(d, d->ppc_info + DVT_DESC_POLYCOM);
 	return 0;
+}
+
+static u32 dvt_get(struct dm6467 *d, unsigned int off)
+{
+	return le32_to_cpu(READ_ONCE(*(__le32 *)(d->dvt + off)));
+}
+
+static void dvt_set(struct dm6467 *d, unsigned int off, u32 v)
+{
+	WRITE_ONCE(*(__le32 *)(d->dvt + off), cpu_to_le32(v));
+}
+
+/* Empty rings and the descriptor where the DaVinci looks for them */
+static void dm6467_dvt_publish(struct dm6467 *d, void __iomem *desc)
+{
+	if (!d->dvt)
+		return;
+	memset(d->dvt, 0, DVT_BYTES);
+	dvt_set(d, 0x18, DVT_CMD_SIZE);
+	dvt_set(d, 0x1c, DVT_OUT_SIZE);
+	wmb();
+	dvt_set(d, 0x00, DVT_MAGIC);
+	iowrite32((u32)d->dvt_dma, desc + 4);
+	iowrite32(DVT_BYTES, desc + 8);
+	iowrite32(~(u32)d->dvt_dma, desc + 12);
+	wmb();
+	iowrite32(DVTD_MAGIC, desc);
 }
 
 /* One line of the DaVinci's printf into the log of debugfs */
@@ -807,6 +868,7 @@ static int dm6467_start_ti(struct dm6467 *d)
 		dev_err(&d->pdev->dev, "no 'HDXT' from the ti stack in 60 s\n");
 		return -ETIMEDOUT;
 	}
+	dm6467_dvt_publish(d, d->mbox + DVT_DESC_TI);
 	d->running = true;
 	schedule_delayed_work(&d->work, 0);
 	dev_info(&d->pdev->dev, "ti stack up after %d.%d s (stage %u)\n", i / 10, i % 10,
@@ -962,6 +1024,8 @@ static void dm6467_poll(struct work_struct *w)
 
 	if (!d->running)
 		return;
+	if (d->dvt && dvt_get(d, 0x0c) != dvt_get(d, 0x10))
+		wake_up_interruptible(&d->dvt_wait);
 	if (d->ti) {
 		dm6467_ti_console(d);
 		schedule_delayed_work(&d->work, msecs_to_jiffies(100));
@@ -1174,6 +1238,91 @@ out:
 	return ret;
 }
 
+/* /dev/dvtermN: the terminal of the DaVinci */
+static ssize_t dvt_read(struct file *f, char __user *buf, size_t count, loff_t *ppos)
+{
+	struct dm6467 *d = container_of(f->private_data, struct dm6467, dvt_misc);
+	u32 wr, rd, pos, n;
+	int ret;
+
+	if (!d->dvt)
+		return -ENODEV;
+	for (;;) {
+		wr = dvt_get(d, 0x0c);
+		rd = dvt_get(d, 0x10);
+		if (wr != rd)
+			break;
+		if (f->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible_timeout(d->dvt_wait,
+				dvt_get(d, 0x0c) != dvt_get(d, 0x10), HZ / 5);
+		if (ret < 0)
+			return ret;
+	}
+	if (wr - rd > DVT_OUT_SIZE)	/* the DaVinci lapped us: skip ahead */
+		rd = wr - DVT_OUT_SIZE;
+	rmb();
+	pos = rd % DVT_OUT_SIZE;
+	n = min3((u32)count, wr - rd, (u32)DVT_OUT_SIZE - pos);
+	if (copy_to_user(buf, d->dvt + DVT_OUT + pos, n))
+		return -EFAULT;
+	mb();
+	dvt_set(d, 0x10, rd + n);
+	return n;
+}
+
+static ssize_t dvt_write(struct file *f, const char __user *buf, size_t count, loff_t *ppos)
+{
+	struct dm6467 *d = container_of(f->private_data, struct dm6467, dvt_misc);
+	u32 wr, rd, pos, n;
+	int tries = 50;
+
+	if (!d->dvt)
+		return -ENODEV;
+	mutex_lock(&d->dvt_lock);
+	for (;;) {
+		wr = dvt_get(d, 0x04);
+		rd = dvt_get(d, 0x08);
+		if (wr - rd < DVT_CMD_SIZE)
+			break;
+		mutex_unlock(&d->dvt_lock);
+		if ((f->f_flags & O_NONBLOCK) || !tries--)
+			return -EAGAIN;	/* nobody reads it: no dvtermd on the DaVinci */
+		if (msleep_interruptible(20))
+			return -ERESTARTSYS;
+		mutex_lock(&d->dvt_lock);
+	}
+	pos = wr % DVT_CMD_SIZE;
+	n = min3((u32)count, DVT_CMD_SIZE - (wr - rd), (u32)DVT_CMD_SIZE - pos);
+	if (copy_from_user(d->dvt + DVT_CMD + pos, buf, n)) {
+		mutex_unlock(&d->dvt_lock);
+		return -EFAULT;
+	}
+	wmb();
+	dvt_set(d, 0x04, wr + n);
+	mutex_unlock(&d->dvt_lock);
+	return n;
+}
+
+static __poll_t dvt_poll(struct file *f, poll_table *wait)
+{
+	struct dm6467 *d = container_of(f->private_data, struct dm6467, dvt_misc);
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
+
+	poll_wait(f, &d->dvt_wait, wait);
+	if (d->dvt && dvt_get(d, 0x0c) != dvt_get(d, 0x10))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
+static const struct file_operations dvt_fops = {
+	.owner = THIS_MODULE,
+	.read = dvt_read,
+	.write = dvt_write,
+	.poll = dvt_poll,
+	.llseek = noop_llseek,
+};
+
 static const struct file_operations dm6467_fops = {
 	.owner = THIS_MODULE,
 	.open = dm6467_open,
@@ -1286,6 +1435,8 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&d->log_lock);
 	INIT_LIST_HEAD(&d->clients);
 	init_waitqueue_head(&d->rxq_wait);
+	init_waitqueue_head(&d->dvt_wait);
+	mutex_init(&d->dvt_lock);
 	INIT_DELAYED_WORK(&d->work, dm6467_poll);
 
 	d->bar0 = pcim_iomap_range(pdev, 0, 0, 0x8000);
@@ -1306,7 +1457,11 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		hdx_dsp_dma_attach(dev, rn);
 	}
 	/* the DM6467 sees host RAM 1:1 through its PCI windows */
-	d->pbuf = dmam_alloc_coherent(dev, PRINTF_BYTES, &d->pbuf_dma, GFP_KERNEL);
+	d->pbuf = dmam_alloc_coherent(dev, PRINTF_BYTES + DVT_BYTES, &d->pbuf_dma, GFP_KERNEL);
+	if (d->pbuf) {
+		d->dvt = (u8 *)d->pbuf + PRINTF_BYTES;
+		d->dvt_dma = d->pbuf_dma + PRINTF_BYTES;
+	}
 	d->mproc = dmam_alloc_coherent(dev, MPROC_BYTES, &d->mproc_dma, GFP_KERNEL);
 	d->sem = dmam_alloc_coherent(dev, SEM_BYTES, &d->sem_dma, GFP_KERNEL);
 	d->hctl = dmam_alloc_coherent(dev, RB_BYTES(RB_CTL_SIZE), &d->hctl_dma, GFP_KERNEL);
@@ -1339,9 +1494,20 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = misc_register(&d->misc);
 	if (ret)
 		return ret;
+	snprintf(d->dvt_name, sizeof(d->dvt_name), "dvterm%d", d->idx);
+	d->dvt_misc.minor = MISC_DYNAMIC_MINOR;
+	d->dvt_misc.name = d->dvt_name;
+	d->dvt_misc.fops = &dvt_fops;
+	d->dvt_misc.parent = dev;
+	ret = misc_register(&d->dvt_misc);
+	if (ret) {
+		misc_deregister(&d->misc);
+		return ret;
+	}
 
 	ret = devm_rproc_add(dev, rproc);
 	if (ret) {
+		misc_deregister(&d->dvt_misc);
 		misc_deregister(&d->misc);
 		return ret;
 	}
@@ -1358,6 +1524,7 @@ static void dm6467_remove(struct pci_dev *pdev)
 	struct dm6467 *d = pci_get_drvdata(pdev);
 
 	dm6467_del_link(d);
+	misc_deregister(&d->dvt_misc);
 	misc_deregister(&d->misc);
 	d->running = false;
 	cancel_delayed_work_sync(&d->work);
