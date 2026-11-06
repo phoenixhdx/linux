@@ -33,6 +33,8 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/videodev2.h>
 #include <linux/workqueue.h>
 #include <media/i2c/hdx-video.h>
@@ -207,6 +209,18 @@ static const struct hdx_knute_timing hdx_knute_pxw_720p = {
 	.hactive = 1280,
 	.vdelay = 25,
 	.vactive = 720,
+};
+
+/*
+ * 1920x1080 from the PixelWorks (2200x1125 in total at 30 Hz): the values of
+ * jkpAllVidModeDesc (back porch 148; vertical 5 + 36), measured with the
+ * DM6467 on 2026-11-05 (catálogo 21 §8.26).
+ */
+static const struct hdx_knute_timing hdx_knute_pxw_1080p = {
+	.hdelay = 148,
+	.hactive = 1920,
+	.vdelay = 41,
+	.vactive = 1080,
 };
 
 static const u8 hdx_knute_timing_consts[] = {
@@ -467,6 +481,180 @@ reschedule:
 				   msecs_to_jiffies(250));
 	mutex_unlock(&knute->lock);
 }
+
+/* ------------------------------------------------------------------ */
+/* The control surface in sysfs                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The crossbar by sysfs, for the services and the API (one file per
+ * concept, text in and out):
+ *
+ *   routes	"dsp0 <- pxw0" per output (6 lines); write "<output> <input|off>",
+ *		output = dsp0..dsp3 | hdam | nepv | 0..5, input = pxw0..pxw2 |
+ *		nepv | 0..3
+ *   input0..2	the timing generator of a PixelWorks input:
+ *		"hdelay hactive vdelay vactive ctrl"; write "720p", "1080p" or
+ *		"hdelay hactive vdelay vactive"
+ *
+ * There is no "signal" file: no register of the Knute changes with the video
+ * (two i2cdump of 0x00..0xbf 300 ms apart with the camera running are equal,
+ * 2026-11-06).  0x29/0x2a is the line at which the Knute signals each frame
+ * (200), most likely an interrupt / the hardware frame counter of the DSPs,
+ * not a counter that can be read: the detection by sampling it (the work
+ * below) never saw a change.  To do: find that interrupt in the FPGA.
+ */
+static const char * const hdx_knute_out_names[HDX_KNUTE_NUM_OUTPUTS] = {
+	"dsp0", "dsp1", "dsp2", "dsp3", "hdam", "nepv",
+};
+
+static const char * const hdx_knute_in_names[HDX_KNUTE_NUM_CHANNELS] = {
+	"pxw0", "pxw1", "pxw2", "nepv",
+};
+
+static int hdx_knute_parse(const char *tok, const char * const *names,
+			   unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		if (sysfs_streq(tok, names[i]))
+			return i;
+	if (!kstrtouint(tok, 0, &i) && i < n)
+		return i;
+
+	return -EINVAL;
+}
+
+static ssize_t routes_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct hdx_knute *knute = to_knute(i2c_get_clientdata(to_i2c_client(dev)));
+	unsigned int o;
+	int len = 0, v;
+
+	mutex_lock(&knute->lock);
+	for (o = 0; o < HDX_KNUTE_NUM_OUTPUTS; o++) {
+		v = hdx_knute_read(knute, HDX_KNUTE_OUT_SELECT + o);
+		if (v < 0)
+			len += sysfs_emit_at(buf, len, "%s <- ?\n", hdx_knute_out_names[o]);
+		else if (!(v & 0x80))
+			len += sysfs_emit_at(buf, len, "%s <- off\n", hdx_knute_out_names[o]);
+		else
+			len += sysfs_emit_at(buf, len, "%s <- %s\n", hdx_knute_out_names[o],
+					     hdx_knute_in_names[v & 3]);
+	}
+	mutex_unlock(&knute->lock);
+
+	return len;
+}
+
+static ssize_t routes_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct hdx_knute *knute = to_knute(i2c_get_clientdata(to_i2c_client(dev)));
+	char out[16], in[16];
+	int o, i, ret;
+
+	if (sscanf(buf, "%15s %15s", out, in) != 2)
+		return -EINVAL;
+	o = hdx_knute_parse(out, hdx_knute_out_names, HDX_KNUTE_NUM_OUTPUTS);
+	if (o < 0)
+		return o;
+
+	mutex_lock(&knute->lock);
+	if (sysfs_streq(in, "off")) {
+		ret = hdx_knute_write(knute, HDX_KNUTE_OUT_SELECT + o, 0);
+	} else {
+		i = hdx_knute_parse(in, hdx_knute_in_names, HDX_KNUTE_NUM_CHANNELS);
+		ret = i < 0 ? i : hdx_knute_set_route(knute, o, i);
+	}
+	mutex_unlock(&knute->lock);
+	if (!ret)
+		dev_info(dev, "output %s <- %s\n", hdx_knute_out_names[o], in);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(routes);
+
+static int hdx_knute_read16p2(struct hdx_knute *knute, u8 reg)
+{
+	int lo = hdx_knute_read(knute, reg), hi = hdx_knute_read(knute, reg + 1);
+
+	if (lo < 0 || hi < 0)
+		return -EIO;
+
+	return ((hi << 8 | lo) + 2) & 0xffff;
+}
+
+static ssize_t hdx_knute_input_show(struct device *dev, char *buf, unsigned int ch)
+{
+	struct hdx_knute *knute = to_knute(i2c_get_clientdata(to_i2c_client(dev)));
+	u8 reg = ch * HDX_KNUTE_CHANNEL_SIZE;
+	int hd, ha, vd, va, ctrl;
+
+	mutex_lock(&knute->lock);
+	hd = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_HSYNC);
+	ha = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_HACTIVE);
+	vd = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_VDELAY);
+	va = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_VACTIVE);
+	ctrl = hdx_knute_read(knute, reg + HDX_KNUTE_TIMING_CTRL);
+	mutex_unlock(&knute->lock);
+	if (hd < 0 || ha < 0 || vd < 0 || va < 0 || ctrl < 0)
+		return -EIO;
+
+	return sysfs_emit(buf, "%d %d %d %d 0x%02x\n", hd, ha, vd, va, ctrl);
+}
+
+static ssize_t hdx_knute_input_store(struct device *dev, const char *buf,
+				     size_t count, unsigned int ch)
+{
+	struct hdx_knute *knute = to_knute(i2c_get_clientdata(to_i2c_client(dev)));
+	struct hdx_knute_timing t = { };
+	int ret;
+
+	if (sysfs_streq(buf, "720p"))
+		t = hdx_knute_pxw_720p;
+	else if (sysfs_streq(buf, "1080p"))
+		t = hdx_knute_pxw_1080p;
+	else if (sscanf(buf, "%u %u %u %u", &t.hdelay, &t.hactive, &t.vdelay,
+			&t.vactive) != 4 || t.hdelay < 2 || t.hactive < 2 ||
+		 t.vdelay < 2 || t.vactive < 2 || t.hactive > 4096 || t.vactive > 4096)
+		return -EINVAL;
+
+	mutex_lock(&knute->lock);
+	ret = hdx_knute_set_timings(knute, ch, &t);
+	if (!ret)
+		ret = hdx_knute_set_count(knute, ch, HDX_KNUTE_COUNT_LINES);
+	mutex_unlock(&knute->lock);
+	if (!ret)
+		dev_info(dev, "input %u: %ux%u (hdelay %u, vdelay %u)\n", ch,
+			 t.hactive, t.vactive, t.hdelay, t.vdelay);
+
+	return ret ? ret : count;
+}
+
+#define HDX_KNUTE_INPUT_ATTR(n)							\
+static ssize_t input##n##_show(struct device *d, struct device_attribute *a, char *b) \
+{ return hdx_knute_input_show(d, b, n); }					\
+static ssize_t input##n##_store(struct device *d, struct device_attribute *a,	\
+				const char *b, size_t c)			\
+{ return hdx_knute_input_store(d, b, c, n); }					\
+static DEVICE_ATTR_RW(input##n)
+
+HDX_KNUTE_INPUT_ATTR(0);
+HDX_KNUTE_INPUT_ATTR(1);
+HDX_KNUTE_INPUT_ATTR(2);
+
+
+static struct attribute *hdx_knute_attrs[] = {
+	&dev_attr_routes.attr,
+	&dev_attr_input0.attr,
+	&dev_attr_input1.attr,
+	&dev_attr_input2.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(hdx_knute);
 
 /* ------------------------------------------------------------------ */
 /* The subdev                                                          */
@@ -760,6 +948,7 @@ MODULE_DEVICE_TABLE(i2c, hdx_knute_id);
 static struct i2c_driver hdx_knute_driver = {
 	.driver = {
 		.name = HDX_KNUTE_DRIVER_NAME,
+		.dev_groups = hdx_knute_groups,
 	},
 	.probe = hdx_knute_probe,
 	.remove = hdx_knute_remove,
