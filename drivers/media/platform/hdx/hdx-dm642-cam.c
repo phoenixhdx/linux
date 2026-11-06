@@ -212,7 +212,12 @@ static void hdxcam_fill_pix(struct hdxcam_dev *cam, struct v4l2_pix_format *p)
 	p->field = V4L2_FIELD_NONE;
 	if (f->compressed) {
 		p->bytesperline = 0;
-		p->sizeimage = p->width * p->height * 2;	/* worst case of q100 4:2:2 */
+		/*
+		 * One byte per pixel: a q75 720p frame is ~90 KB, q100 4:2:2 stays
+		 * under it; the CMA is small (64 MiB shared with the mixer and the
+		 * DSP pools) and 2 bytes per pixel ran it out with three streams.
+		 */
+		p->sizeimage = p->width * p->height;
 		p->colorspace = V4L2_COLORSPACE_JPEG;
 		p->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 	} else {
@@ -790,7 +795,7 @@ static int hdxcam_add_node(unsigned int n)
 					      V4L2_CID_JPEG_COMPRESSION_QUALITY, 1, 100, 1, 75);
 	cam->ctrl_chroma = v4l2_ctrl_new_std_menu(&cam->ctrls, NULL,
 				V4L2_CID_JPEG_CHROMA_SUBSAMPLING,
-				V4L2_JPEG_CHROMA_SUBSAMPLING_422,
+				V4L2_JPEG_CHROMA_SUBSAMPLING_420,	/* 444 = 0, 422 = 1, 420 = 2 */
 				~(BIT(V4L2_JPEG_CHROMA_SUBSAMPLING_420) |
 				  BIT(V4L2_JPEG_CHROMA_SUBSAMPLING_422)),
 				V4L2_JPEG_CHROMA_SUBSAMPLING_420);
@@ -889,11 +894,13 @@ static int __init hdxcam_init(void)
 		return -ENODEV;
 	}
 
-	hdxcam_pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
+	hdxcam_pdev = platform_device_register_simple(DRV_NAME, PLATFORM_DEVID_AUTO, NULL, 0);
 	if (IS_ERR(hdxcam_pdev)) {
 		ret = PTR_ERR(hdxcam_pdev);
 		goto err_units;
 	}
+	/* the platform device has no driver: the name can not come from it */
+	strscpy(hdxcam_v4l2.name, DRV_NAME, sizeof(hdxcam_v4l2.name));
 	ret = v4l2_device_register(&hdxcam_pdev->dev, &hdxcam_v4l2);
 	if (ret)
 		goto err_pdev;
