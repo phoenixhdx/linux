@@ -406,6 +406,8 @@ static int hdxcam_unit_start(struct hdxcam_dev *cam, struct hdxcam_unit *u)
 	cam->last_sequence = 0;
 	ret = ctl_wr(u, HDXCAM_OFF(q_head), 0);
 	ret |= ctl_wr(u, HDXCAM_OFF(d_tail), 0);
+	ret |= ctl_wr(u, HDXCAM_OFF(cfg_src_width), sw);	/* v1.1: the Knute knows the active size */
+	ret |= ctl_wr(u, HDXCAM_OFF(cfg_src_height), sh);
 	ret |= ctl_wr(u, HDXCAM_OFF(cfg_format), cam->pix.pixelformat);
 	ret |= ctl_wr(u, HDXCAM_OFF(cfg_width), cam->pix.width);
 	ret |= ctl_wr(u, HDXCAM_OFF(cfg_height), cam->pix.height);

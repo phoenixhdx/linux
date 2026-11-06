@@ -31,6 +31,26 @@
  *      acks and goes IDLE; the buffers still queued are the host's again.
  *
  * Indices are free-running counters (the slot is index % ring size).
+ *
+ * v1.1, what the firmware (tools/dm642/cam/) does on the edges:
+ *  - STOP sets q_tail = q_head (the queued buffers are dropped: the host
+ *    owns them again); d_head/d_tail are not touched.  START when already
+ *    streaming restarts with the new cfg_*.
+ *  - The source is classified by its timing (src_vtotal: 750 = 1280x720,
+ *    1125 = 1920x1080); cfg_src_width/height override it.  While streaming,
+ *    if the frames stop (>= 250 ms) or the line period changes, the DSP
+ *    stops capturing, sets err = NOSIGNAL and src_* = 0 but stays in
+ *    STREAMING; it resumes by itself (err = NONE) when the same size comes
+ *    back, or goes to ERROR with err = FORMAT if the size changed.
+ *  - A transfer error posts the frame with HDXCAM_DONE_ERROR, counts
+ *    st_xfer_err and (PCI) sets err = PCI; the state does not change.
+ *  - Test mode: a q[].addr in the SDRAM of the DSP is filled locally (QDMA);
+ *    only 0x84000000..0x86FFFFFF is free for that (below are the buffers of
+ *    the firmware: such an entry is posted with HDXCAM_DONE_ERROR).
+ *  - q[].length should be a multiple of 4 (the master moves words).
+ *  - The interrupt: RSTSRC.INTREQ 0 -> 1 after every post.  With HSR.INTAM
+ *    set (the mask, as ti_dm642_link leaves it) the HSR shows nothing
+ *    [measured 2026-11-06]: poll d_head.
  */
 #ifndef _HDX_DM642_CAM_PROTO_H
 #define _HDX_DM642_CAM_PROTO_H
@@ -39,6 +59,7 @@
 #define HDXCAM_CTL_SIZE		0x1000u
 #define HDXCAM_MAGIC		0x4d414348u	/* "HCAM" */
 #define HDXCAM_VERSION		1u
+#define HDXCAM_VERSION_MINOR	1u	/* v1.1: the fields marked "v1.1" (see proto_minor) */
 
 #define HDXCAM_NQ		16		/* buffer ring (host -> DSP) */
 #define HDXCAM_ND		16		/* done ring (DSP -> host) */
@@ -107,7 +128,10 @@ struct hdxcam_ctl {
 	unsigned int src_fps_x1000;	/* measured */
 	unsigned int dsp_mhz;
 	unsigned int fw_build;		/* build number/date of the firmware */
-	unsigned int rsvd0[6];
+	unsigned int proto_minor;	/* v1.1: HDXCAM_VERSION_MINOR (0 in a v1.0 firmware) */
+	unsigned int src_vtotal;	/* v1.1: lines per frame, blanking included (0: no signal) */
+	unsigned int src_line_ns;	/* v1.1: the measured line period, in nanoseconds */
+	unsigned int rsvd0[3];
 
 	/* 0x040: written by the host */
 	unsigned int cmd;
@@ -120,7 +144,16 @@ struct hdxcam_ctl {
 	unsigned int cfg_decimation;	/* 1 = every frame, N = one of every N */
 	unsigned int cfg_quality;	/* JPEG 1..100 */
 	unsigned int cfg_flags;		/* HDXCAM_CFG_* */
-	unsigned int rsvd1[6];
+	/*
+	 * v1.1: the active size of the source, if the host knows it better than
+	 * the DSP (0 = what the DSP detects).  The DSP classifies the source by its
+	 * measured timing (lines per frame and frame rate: 750 lines = 1280x720,
+	 * 1125 = 1920x1080); the video port cannot see the active width by
+	 * itself.  Read at START.
+	 */
+	unsigned int cfg_src_width;
+	unsigned int cfg_src_height;
+	unsigned int rsvd1[4];
 
 	/* 0x080: the buffer ring */
 	unsigned int q_head;		/* host: entries queued (free-running) */
@@ -143,6 +176,12 @@ struct hdxcam_ctl {
 	unsigned int st_last_proc_us;	/* last conversion/encoding time */
 	unsigned int st_last_xfer_us;	/* last PCI transfer time */
 	unsigned int st_heartbeat;	/* increments in the main loop */
+
+	/* 0x3c0: v1.1, statistics (DSP) */
+	unsigned int st_late;		/* dropped: the DSP was still busy with an older frame */
+	unsigned int st_xfer_err;	/* frames posted with HDXCAM_DONE_ERROR by a transfer error */
+	unsigned int st_restarts;	/* the capture was re-armed (overrun, signal lost/changed) */
+	unsigned int rsvd4[5];
 };
 
 #define HDXCAM_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxcam_ctl, f))
