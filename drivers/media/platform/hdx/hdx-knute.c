@@ -500,9 +500,12 @@ reschedule:
  * There is no "signal" file: no register of the Knute changes with the video
  * (two i2cdump of 0x00..0xbf 300 ms apart with the camera running are equal,
  * 2026-11-06).  0x29/0x2a is the line at which the Knute signals each frame
- * (200), most likely an interrupt / the hardware frame counter of the DSPs,
- * not a counter that can be read: the detection by sampling it (the work
- * below) never saw a change.  To do: find that interrupt in the FPGA.
+ * (200): the factory only WRITES it (KNUTE_ioctl cmd 3, "frameCountLine",
+ * -1 = off), it is the line of a per-frame pulse, most likely the hardware
+ * frame counter of the DaVinci (SetHwFrameCounterPresent), not a counter the
+ * host reads.  No hdx-fpga interrupt moves with the video either.  The
+ * detection by sampling it (the work below) never saw a change: the signal
+ * of an input is known from its PixelWorks (hdx-pixelworks status).
  */
 static const char * const hdx_knute_out_names[HDX_KNUTE_NUM_OUTPUTS] = {
 	"dsp0", "dsp1", "dsp2", "dsp3", "hdam", "nepv",
