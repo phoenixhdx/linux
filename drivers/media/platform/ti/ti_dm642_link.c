@@ -692,8 +692,27 @@ static bool ti_dm642_service(struct ti_dm642_link *ln)
 
 	wake_up(&ln->wait);
 
+	{
+		void (*cb)(void *) = READ_ONCE(ln->client_cb);
+
+		if (cb)
+			cb(READ_ONCE(ln->client_data));
+	}
+
 	return true;
 }
+
+void ti_dm642_link_set_client(struct ti_dm642_link *ln, void (*cb)(void *data),
+			      void *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ln->lock, flags);
+	WRITE_ONCE(ln->client_data, data);
+	WRITE_ONCE(ln->client_cb, cb);
+	spin_unlock_irqrestore(&ln->lock, flags);
+}
+EXPORT_SYMBOL_GPL(ti_dm642_link_set_client);
 
 static irqreturn_t ti_dm642_irq(int irq, void *data)
 {

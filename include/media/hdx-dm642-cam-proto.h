@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: (GPL-2.0 OR MIT) */
+/*
+ * The protocol between the camera firmware of a DM642 of the Polycom HDX
+ * (hdx/dm642-cam.out, tools/dm642/cam/) and its V4L2 driver (hdx-dm642-cam).
+ * The same file is compiled by the kernel (big-endian PowerPC) and by the
+ * DSP (little-endian C64x): every field is a little-endian 32-bit word in
+ * the memory of the DSP; the host uses ioread32/iowrite32 (which swap) on
+ * the BAR0 window, so the structure is never accessed with plain loads.
+ *
+ * Where: the control block is in the SDRAM of the DSP at HDXCAM_CTL_ADDR,
+ * in the same 4 MiB page as ppc_info (DSPP page 0x21F), so the host keeps
+ * the BAR0 window on that page while streaming.  The DSP keeps the 16 MiB
+ * region 0x87000000.. uncached (MAR 135 = 0), so neither side needs cache
+ * maintenance on it.
+ *
+ * The frames: the host gives buffers of its own memory (bus addresses,
+ * which the DSP reaches 1:1 with its PCI master) in a ring of HDXCAM_NQ
+ * entries; the DSP fills one per frame with its PCI master and posts it in
+ * the done ring, then requests a host interrupt (RSTSRC.INTREQ).  The host
+ * also polls the done ring (the interrupt is only a hint).
+ *
+ * Sequence:
+ *   1. the host boots the firmware (remoteproc), the DSP writes magic,
+ *      version and state = IDLE and fills src_* when it sees video;
+ *   2. the host writes cfg_*, queues buffers (q[], q_head) and writes
+ *      cmd = START, cmd_seq++; the DSP answers cmd_ack = cmd_seq and
+ *      state = STREAMING (or ERROR with err);
+ *   3. while streaming, the host may queue more buffers at any time and
+ *      consume done entries (d_tail);
+ *   4. cmd = STOP: the DSP finishes the frame in flight, posts nothing more,
+ *      acks and goes IDLE; the buffers still queued are the host's again.
+ *
+ * Indices are free-running counters (the slot is index % ring size).
+ */
+#ifndef _HDX_DM642_CAM_PROTO_H
+#define _HDX_DM642_CAM_PROTO_H
+
+#define HDXCAM_CTL_ADDR		0x87FE0000u	/* DSP address of the block */
+#define HDXCAM_CTL_SIZE		0x1000u
+#define HDXCAM_MAGIC		0x4d414348u	/* "HCAM" */
+#define HDXCAM_VERSION		1u
+
+#define HDXCAM_NQ		16		/* buffer ring (host -> DSP) */
+#define HDXCAM_ND		16		/* done ring (DSP -> host) */
+
+/* state */
+#define HDXCAM_ST_BOOT		0
+#define HDXCAM_ST_IDLE		1
+#define HDXCAM_ST_STREAMING	2
+#define HDXCAM_ST_ERROR		3
+
+/* cmd */
+#define HDXCAM_CMD_NONE		0
+#define HDXCAM_CMD_START	1
+#define HDXCAM_CMD_STOP		2
+
+/* cfg_format: the V4L2 fourccs (the DSP only compares them) */
+#define HDXCAM_FMT_MJPEG	0x47504a4du	/* 'MJPG' */
+#define HDXCAM_FMT_YUYV		0x56595559u	/* 'YUYV' */
+#define HDXCAM_FMT_UYVY		0x59565955u	/* 'UYVY' */
+#define HDXCAM_FMT_NV12		0x3231564eu	/* 'NV12' */
+#define HDXCAM_FMT_NV16		0x3631564eu	/* 'NV16' */
+#define HDXCAM_FMT_YUV420	0x32315559u	/* 'YU12' (I420) */
+#define HDXCAM_FMT_YUV422P	0x50323234u	/* '422P' */
+
+/* cfg_flags */
+#define HDXCAM_CFG_FULLRANGE	(1u << 0)	/* expand 16..235 to 0..255 (JPEG: always) */
+#define HDXCAM_CFG_JPEG422	(1u << 1)	/* MJPEG with 4:2:2 chroma (default 4:2:0) */
+
+/* done flags */
+#define HDXCAM_DONE_ERROR	(1u << 0)	/* the frame is not valid (bytesused may be 0) */
+#define HDXCAM_DONE_TRUNC	(1u << 1)	/* did not fit in the buffer */
+
+/* err */
+#define HDXCAM_ERR_NONE		0
+#define HDXCAM_ERR_FORMAT	1		/* format/size not supported */
+#define HDXCAM_ERR_NOSIGNAL	2		/* no video on the port */
+#define HDXCAM_ERR_VP		3		/* the video port failed */
+#define HDXCAM_ERR_PCI		4		/* a PCI master transfer failed */
+
+struct hdxcam_qent {
+	unsigned int addr;		/* bus address of the host buffer */
+	unsigned int length;		/* its size in bytes */
+	unsigned int cookie;		/* the host's index of the buffer */
+	unsigned int rsvd;
+};
+
+struct hdxcam_dent {
+	unsigned int cookie;		/* from the queue entry */
+	unsigned int bytesused;
+	unsigned int sequence;		/* frame number of the port (counts skipped frames) */
+	unsigned int flags;		/* HDXCAM_DONE_* */
+	unsigned int capture_us;	/* DSP time of the start of the frame, microseconds */
+	unsigned int done_us;		/* DSP time when the buffer was complete */
+	unsigned int rsvd[2];
+};
+
+struct hdxcam_ctl {
+	/* 0x000: written by the DSP */
+	unsigned int magic;
+	unsigned int version;
+	unsigned int state;
+	unsigned int err;
+	unsigned int cmd_ack;		/* the last cmd_seq it executed */
+	unsigned int src_width;		/* what the video port sees (0: no signal) */
+	unsigned int src_height;
+	unsigned int src_fps_x1000;	/* measured */
+	unsigned int dsp_mhz;
+	unsigned int fw_build;		/* build number/date of the firmware */
+	unsigned int rsvd0[6];
+
+	/* 0x040: written by the host */
+	unsigned int cmd;
+	unsigned int cmd_seq;
+	unsigned int cfg_format;	/* HDXCAM_FMT_* */
+	unsigned int cfg_width;		/* output size: the source or source / 2 */
+	unsigned int cfg_height;
+	unsigned int cfg_bytesperline;	/* luma line (raw); 0 for MJPEG */
+	unsigned int cfg_sizeimage;
+	unsigned int cfg_decimation;	/* 1 = every frame, N = one of every N */
+	unsigned int cfg_quality;	/* JPEG 1..100 */
+	unsigned int cfg_flags;		/* HDXCAM_CFG_* */
+	unsigned int rsvd1[6];
+
+	/* 0x080: the buffer ring */
+	unsigned int q_head;		/* host: entries queued (free-running) */
+	unsigned int q_tail;		/* DSP: entries taken */
+	unsigned int rsvd2[2];
+	struct hdxcam_qent q[HDXCAM_NQ];	/* 0x090..0x18f */
+
+	/* 0x190: the done ring */
+	unsigned int d_head;		/* DSP: entries posted */
+	unsigned int d_tail;		/* host: entries consumed */
+	unsigned int rsvd3[2];
+	struct hdxcam_dent d[HDXCAM_ND];	/* 0x1a0..0x39f */
+
+	/* 0x3a0: statistics (DSP) */
+	unsigned int st_frames;		/* frames seen by the port */
+	unsigned int st_posted;		/* frames delivered */
+	unsigned int st_nobuf;		/* dropped: no host buffer */
+	unsigned int st_skipped;	/* dropped by the decimation */
+	unsigned int st_vp_err;		/* port overruns / sync errors */
+	unsigned int st_last_proc_us;	/* last conversion/encoding time */
+	unsigned int st_last_xfer_us;	/* last PCI transfer time */
+	unsigned int st_heartbeat;	/* increments in the main loop */
+};
+
+#define HDXCAM_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxcam_ctl, f))
+
+#endif /* _HDX_DM642_CAM_PROTO_H */

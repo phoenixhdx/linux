@@ -102,6 +102,10 @@ struct hdx_knute {
 	bool stop;
 };
 
+/* the Knute of the board (there is one), for the other drivers */
+static struct hdx_knute *hdx_knute_the;
+static DEFINE_MUTEX(hdx_knute_the_lock);
+
 static inline struct hdx_knute *to_knute(struct v4l2_subdev *sd)
 {
 	return container_of(sd, struct hdx_knute, sd);
@@ -580,6 +584,94 @@ static ssize_t routes_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(routes);
 
+static int hdx_knute_read16p2(struct hdx_knute *knute, u8 reg);
+
+/**
+ * hdx_knute_route - route an input to an output of the Knute
+ * @output: 0..3 the DM642 #0..#3, 4 the HDAM, 5 the NEPV
+ * @input: 0..3 (PixelWorks 0..2, NEPV), or a negative number to disable
+ *
+ * For the drivers of the DSPs that capture (hdx-dm642-cam): -ENODEV if the
+ * Knute is not there (yet).
+ */
+int hdx_knute_route(unsigned int output, int input)
+{
+	struct hdx_knute *knute;
+	int ret = -ENODEV;
+
+	if (output >= HDX_KNUTE_NUM_OUTPUTS || input >= HDX_KNUTE_NUM_CHANNELS)
+		return -EINVAL;
+	mutex_lock(&hdx_knute_the_lock);
+	knute = hdx_knute_the;
+	if (knute) {
+		mutex_lock(&knute->lock);
+		ret = input < 0 ? hdx_knute_write(knute, HDX_KNUTE_OUT_SELECT + output, 0) :
+				  hdx_knute_set_route(knute, output, input);
+		mutex_unlock(&knute->lock);
+	}
+	mutex_unlock(&hdx_knute_the_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(hdx_knute_route);
+
+/**
+ * hdx_knute_get_route - the input of an output (negative: off or error)
+ * @output: as in hdx_knute_route()
+ */
+int hdx_knute_get_route(unsigned int output)
+{
+	struct hdx_knute *knute;
+	int v = -ENODEV;
+
+	if (output >= HDX_KNUTE_NUM_OUTPUTS)
+		return -EINVAL;
+	mutex_lock(&hdx_knute_the_lock);
+	knute = hdx_knute_the;
+	if (knute) {
+		mutex_lock(&knute->lock);
+		v = hdx_knute_read(knute, HDX_KNUTE_OUT_SELECT + output);
+		mutex_unlock(&knute->lock);
+		if (v >= 0)
+			v = (v & 0x80) ? (v & 3) : -ENOLINK;
+	}
+	mutex_unlock(&hdx_knute_the_lock);
+	return v;
+}
+EXPORT_SYMBOL_GPL(hdx_knute_get_route);
+
+/**
+ * hdx_knute_get_input_size - the active size of an input (its timing generator)
+ * @input: 0..2 (PixelWorks 0..2)
+ * @width: the active width
+ * @height: the active height
+ */
+int hdx_knute_get_input_size(unsigned int input, unsigned int *width,
+			     unsigned int *height)
+{
+	struct hdx_knute *knute;
+	int w = -ENODEV, h = -ENODEV;
+
+	if (input >= HDX_KNUTE_NUM_PXW)
+		return -EINVAL;
+	mutex_lock(&hdx_knute_the_lock);
+	knute = hdx_knute_the;
+	if (knute) {
+		u8 reg = input * HDX_KNUTE_CHANNEL_SIZE;
+
+		mutex_lock(&knute->lock);
+		w = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_HACTIVE);
+		h = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_VACTIVE);
+		mutex_unlock(&knute->lock);
+	}
+	mutex_unlock(&hdx_knute_the_lock);
+	if (w < 0 || h < 0)
+		return w < 0 ? w : h;
+	*width = w;
+	*height = h;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(hdx_knute_get_input_size);
+
 static int hdx_knute_read16p2(struct hdx_knute *knute, u8 reg)
 {
 	int lo = hdx_knute_read(knute, reg), hi = hdx_knute_read(knute, reg + 1);
@@ -907,6 +999,10 @@ static int hdx_knute_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&knute->work, hdx_knute_detect_work);
 	queue_delayed_work(knute->wq, &knute->work, msecs_to_jiffies(500));
 
+	mutex_lock(&hdx_knute_the_lock);
+	hdx_knute_the = knute;
+	mutex_unlock(&hdx_knute_the_lock);
+
 	dev_info(&client->dev, "Knute found at 0x%x\n", client->addr);
 
 	return 0;
@@ -923,6 +1019,11 @@ static void hdx_knute_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct hdx_knute *knute = to_knute(sd);
+
+	mutex_lock(&hdx_knute_the_lock);
+	if (hdx_knute_the == knute)
+		hdx_knute_the = NULL;
+	mutex_unlock(&hdx_knute_the_lock);
 
 	/*
 	 * The work rearms itself: the flag has to be set (with the lock of

@@ -55,6 +55,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/remoteproc/hdx-dsp-dma.h>
+#include <linux/remoteproc/dm642.h>
 
 #include "../media/platform/ti/ti_dm642_link.h"
 
@@ -220,6 +221,50 @@ static int dsp_zero(struct dm642 *d, u32 addr, size_t len)
 	mutex_unlock(&d->win_lock);
 	return 0;
 }
+
+/*
+ * For other drivers of the same DSP (the camera, hdx-dm642-cam): its
+ * remoteproc and the memory of the DSP through the window, under the same
+ * lock as the rest of this driver.
+ */
+struct rproc *dm642_rproc_get(int idx)
+{
+	struct rproc *r = NULL;
+
+	mutex_lock(&dm642_devs_lock);
+	if (idx >= 0 && idx < TI_DM642_LINK_MAX_INSTANCES && dm642_devs[idx]) {
+		r = dm642_devs[idx]->rproc;
+		get_device(&r->dev);
+	}
+	mutex_unlock(&dm642_devs_lock);
+	return r;
+}
+EXPORT_SYMBOL_GPL(dm642_rproc_get);
+
+void dm642_rproc_put(struct rproc *r)
+{
+	if (r)
+		put_device(&r->dev);
+}
+EXPORT_SYMBOL_GPL(dm642_rproc_put);
+
+int dm642_rproc_mem_read(struct rproc *r, u32 addr, void *buf, size_t len)
+{
+	return dsp_copy(r->priv, addr, buf, len, false);
+}
+EXPORT_SYMBOL_GPL(dm642_rproc_mem_read);
+
+int dm642_rproc_mem_write(struct rproc *r, u32 addr, const void *buf, size_t len)
+{
+	return dsp_write(r->priv, addr, buf, len);
+}
+EXPORT_SYMBOL_GPL(dm642_rproc_mem_write);
+
+struct ti_dm642_link *dm642_rproc_link(struct rproc *r)
+{
+	return ((struct dm642 *)r->priv)->ln;
+}
+EXPORT_SYMBOL_GPL(dm642_rproc_link);
 
 /* -------------------------------------------------------------------- */
 /* boot                                                                  */

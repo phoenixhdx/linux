@@ -46,6 +46,19 @@ config VIDEO_HDX_KNUTE
 	  the DSP and it counts the lines of every channel, which is the
 	  mechanism of detection of the signal of the HDX.
 
+config VIDEO_HDX_DM642_CAM
+	tristate "Polycom HDX camera capture through the DM642 DSPs"
+	depends on V4L_PLATFORM_DRIVERS && PCI
+	depends on DM642_REMOTEPROC && VIDEO_TI_DM642_LINK && VIDEO_HDX_KNUTE
+	select VIDEOBUF2_V4L2
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  The cameras of a Polycom HDX as standard V4L2 capture devices,
+	  served by the free DM642 DSPs with the camera firmware
+	  (hdx/dm642-cam.out): MJPEG and raw YUV.  Each stream takes a DSP
+	  when it starts (STREAMON) and gives it back when it stops; when
+	  there is no free DSP the start fails with EBUSY.
+
 config VIDEO_HDX_VCAP
 	tristate "Polycom HDX camera capture node"
 	depends on V4L_PLATFORM_DRIVERS && MEDIA_CONTROLLER

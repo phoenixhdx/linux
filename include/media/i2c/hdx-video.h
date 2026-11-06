@@ -65,4 +65,10 @@ enum hdx_video_channel {
 	HDX_VIDEO_CHANNEL_COUNT,
 };
 
+/* hdx-knute, for the drivers of the DSPs that capture (hdx-dm642-cam) */
+int hdx_knute_route(unsigned int output, int input);
+int hdx_knute_get_route(unsigned int output);
+int hdx_knute_get_input_size(unsigned int input, unsigned int *width,
+			     unsigned int *height);
+
 #endif /* _MEDIA_I2C_HDX_VIDEO_H */

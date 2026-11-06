@@ -83,6 +83,10 @@ struct ti_dm642_link {
 
 	bool configured;
 
+	/* an in-kernel client told of every request of the processor */
+	void (*client_cb)(void *data);
+	void *client_data;
+
 	struct cdev cdev;
 	struct device *node;
 	dev_t devt;
@@ -129,6 +133,16 @@ void ti_dm642_link_configure(struct ti_dm642_link *ln);
  * @page: the address of the processor >> 22
  */
 int ti_dm642_link_set_page(struct ti_dm642_link *ln, u32 page);
+
+/**
+ * ti_dm642_link_set_client - be told of the interrupt requests of the DSP
+ * @ln: the link
+ * @cb: called (from the interrupt or the poll of the HSR, atomic context)
+ *	after each request of the processor (RSTSRC.INTREQ); NULL to stop
+ * @data: its argument
+ */
+void ti_dm642_link_set_client(struct ti_dm642_link *ln, void (*cb)(void *data),
+			      void *data);
 
 /**
  * ti_dm642_link_notify_register - be told of the links
