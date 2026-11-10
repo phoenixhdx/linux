@@ -159,6 +159,10 @@ static bool idle_keep_enc;
 module_param(idle_keep_enc, bool, 0644);
 MODULE_PARM_DESC(idle_keep_enc, "idle: stop only the capture, the encoders stay enabled (without input)");
 
+static bool teardown;
+module_param(teardown, bool, 0644);
+MODULE_PARM_DESC(teardown, "another chain on a chip by taking the old one apart (ChangeState 3, DeleteOutput, ProxyFreeMod) instead of resetting it (to measure)");
+
 static unsigned int rpc_timeout_ms = 20000;
 module_param(rpc_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(rpc_timeout_ms, "how long an answer of armavc is waited for");
@@ -262,6 +266,8 @@ struct enc_chip {
 
 	unsigned long n_in, n_bad;
 	unsigned long t_data;		/* jiffies of the last data record */
+	bool torn;			/* the chain was taken apart (the remmsg stays) */
+	u32 win[32];			/* its PCI windows when the module came */
 };
 
 struct enc_section {
@@ -1287,7 +1293,12 @@ static void chip_forget(struct enc_chip *c)
 {
 	unsigned int k;
 
-	c->remmsg = c->vin = c->fc = c->img = c->vch = 0;
+	if (!c->torn) {		/* after a teardown the remmsg is still there */
+		c->remmsg = 0;
+		c->mods_built = 0;
+	}
+	c->torn = false;
+	c->vin = c->fc = c->img = c->vch = 0;
 	for (k = 0; k < ENC_NSLOTS; k++) {
 		struct enc_slot *s = &c->slot[k];
 
@@ -1384,6 +1395,76 @@ static void chip_quiesce(struct enc_chip *c)
  * (never one alone while the other one is alive; with reset_alone, only when
  * the other one streams).  -EBUSY if the other one streams.
  */
+/*
+ * The chain taken apart without a reset, as the factory does when a call
+ * changes its resolution (doc 24 §8 C: ChangeState 3 and ProxyFreeMod in
+ * reverse order): everything quiet, the encoder branches unhooked and
+ * freed, then the capture.  The remmsg stays.  On any failure the chip is
+ * marked broken (and then reset, with the rule of dm6467_rproc).
+ */
+static int chain_teardown(struct enc_chip *c)
+{
+	unsigned int k, i;
+	int err = 0;
+
+	if (!c->built || c->broken)
+		return -EINVAL;
+	pr_info(DRV_NAME ": DM6467 #%d: taking the chain apart (no reset)\n", c->idx);
+	chip_quiesce(c);
+	for (k = 0; k < ENC_NSLOTS; k++) {
+		struct enc_slot *s = &c->slot[k];
+
+		if (!s->created)
+			continue;
+		chk(c, &err, "DeleteOutput", c->vch, "%x %u", s->vch2 ?: s->img2, c->proc);
+		if (s->vch2)
+			chk(c, &err, "DeleteOutput", s->vch2, "%x %u", s->img2, c->proc);
+		chk(c, &err, "DeleteOutput", s->img2, "%x %u", s->enc, c->proc);
+		chk(c, &err, "ChangeState", s->enc, "3");
+		chk(c, &err, "ChangeState", s->img2, "3");
+		if (s->vch2)
+			chk(c, &err, "ChangeState", s->vch2, "3");
+		if (k == 0)	/* the buffers of the DaVinci for ProxyReturnBuf */
+			for (i = 0; i < c->ndbuf; i++)
+				chk(c, &err, "ProxyFreeMem", s->enc, "%x", c->dbuf[i]);
+		chk(c, &err, "ProxyFreeMod", s->enc, "");
+		chk(c, &err, "ProxyFreeMod", s->img2, "");
+		if (s->vch2)
+			chk(c, &err, "ProxyFreeMod", s->vch2, "");
+	}
+	chk(c, &err, "DeleteOutput", c->img, "%x %u", c->vch, c->proc);
+	chk(c, &err, "DeleteOutput", c->fc, "%x %u", c->img, c->proc);
+	chk(c, &err, "DeleteOutput", c->vin, "%x %u", c->fc, c->proc);
+	chk(c, &err, "ChangeState", c->vin, "3");	/* closes the VPIF */
+	chk(c, &err, "ChangeState", c->fc, "3");
+	chk(c, &err, "ChangeState", c->img, "3");
+	chk(c, &err, "ChangeState", c->vch, "3");
+	chk(c, &err, "ProxyFreeMod", c->vch, "");
+	chk(c, &err, "ProxyFreeMod", c->img, "");
+	chk(c, &err, "ProxyFreeMod", c->fc, "");
+	chk(c, &err, "ProxyFreeMod", c->vin, "");
+	if (err) {
+		pr_err(DRV_NAME ": DM6467 #%d: the teardown failed (%d): it will be reset\n",
+			c->idx, err);
+		c->broken = true;
+		return err;
+	}
+	c->torn = true;
+	c->mods_built = dm6467_rproc_mods(c->dm);
+	chip_forget(c);
+	c->torn = true;		/* chip_forget() of the build must keep the remmsg */
+	c->mods_built = dm6467_rproc_mods(c->dm);
+	return 0;
+}
+
+/* Something on the chip that the new chain cannot live with: take it apart or reset */
+static bool chip_dirty(struct enc_chip *c)
+{
+	if (teardown && c->built && !c->broken && !chain_teardown(c))
+		return dm6467_rproc_mods(c->dm) != c->mods_built;
+	return c->built || c->broken || dm6467_rproc_mods(c->dm) != c->mods_built;
+}
+
 static int enc_reset(struct enc_chip *c)
 {
 	struct enc_chip *o = &enc_chips[c == &enc_chips[0]];
@@ -1634,7 +1715,14 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 	size_t logpos;
 	int err = 0;
 
-	if (c->built || c->broken || dm6467_rproc_mods(c->dm)) {
+	if (teardown && c->mode == MODE_SPLIT) {
+		/* leaving the split: the other half too */
+		struct enc_chip *o = &enc_chips[c == &enc_chips[0]];
+
+		if (o->mode == MODE_SPLIT && !o->users && chip_dirty(o) && !o->torn)
+			o->broken = true;	/* its reset comes with ours (enc_reset) */
+	}
+	if (chip_dirty(c)) {
 		err = enc_reset(c);
 		if (err)
 			return err;
@@ -1701,7 +1789,7 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 	for (k = 0; k < ENC_NCHIPS; k++) {
 		struct enc_chip *c = &enc_chips[k];
 
-		if (c->built || c->broken || dm6467_rproc_mods(c->dm)) {
+		if (chip_dirty(c)) {
 			ret = chip_reboot(c);
 			if (ret)
 				return ret;
@@ -2750,6 +2838,28 @@ static int enc_chip_init(struct enc_chip *c, int idx)
 	}
 	c->attached = true;
 	c->mode = MODE_NONE;
+	/*
+	 * What runs on it is not known to this load of the module: what the
+	 * hardware says.  ProxyAllocMod since its boot (by anybody): a chain;
+	 * a window to another DM6467: a split chain (window 31) besides the
+	 * doorbells of armipc (10/11).  Such a chip is taken as dirty: the
+	 * next chain resets it (dm6467_rproc fences it first).
+	 */
+	if (!dm6467_rproc_windows(c->dm, c->win, 32)) {
+		unsigned int n;
+
+		for (n = 0; n < 32; n++) {
+			int owner = c->win[n] ? dm6467_rproc_addr_owner(c->win[n]) : -1;
+
+			if (owner >= 0 && owner != idx)
+				pr_info(DRV_NAME ": DM6467 #%d: window %u -> DM6467 #%d (%08x)%s\n",
+					idx, n, owner, c->win[n],
+					n == 31 ? ": a split chain from before" : "");
+		}
+	}
+	if (dm6467_rproc_mods(c->dm))
+		pr_info(DRV_NAME ": DM6467 #%d: %u modules of armavc from before: a new chain resets it\n",
+			idx, dm6467_rproc_mods(c->dm));
 	return 0;
 err:
 	kfree(c->pg_len);

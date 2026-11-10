@@ -379,6 +379,7 @@ struct dm6467 {
 	unsigned int boots;
 	void __iomem *wdt;		/* BAR2: the watchdog timer */
 	bool gone;			/* unbound: no more access to the BARs */
+	bool in_reset;			/* the Max Reset: no access to its BARs */
 };
 
 /*
@@ -477,26 +478,312 @@ static bool dm6467_wants_ti(struct dm6467 *d)
  */
 static DEFINE_MUTEX(dm6467_reset_lock);	/* one reset at a time on the bus */
 
+/*
+ * The rule: a DM6467 is reset only when no PCI master can reach it.  The
+ * truth is the hardware, not what a driver remembers (a reload of the
+ * encoder module forgot the split chains, and the reset hung the PPC):
+ *
+ *   - the outbound windows of every other DM6467 (PCIADDSUB0..31 of its PCI
+ *     module, 8 MiB each; the split encoder programs the 31st itself to the
+ *     BAR4 of the other chip, armipc the 29th/30th to host memory; SPRUER2B
+ *     §7, split-encoder-re.md) are read through its BAR2;
+ *   - a window that falls on a BAR of the chip to reset is moved to the
+ *     discard target and read back; if it does not read back, no reset;
+ *   - the PPC stops looking at the chip (its work, its rings: rproc stop);
+ *   - as a safety net, the other DM6467 lose their bus master while it
+ *     lasts and the retry counter of the PI7C8150 above them is made finite.
+ *
+ * The discard target of a moved window: 8 MiB of host RAM aligned to 8 MiB
+ * (a window is 8 MiB, so a single page is not enough: a write at any offset
+ * of the window must land in it), taken from the CMA when needed (16 MiB to
+ * find the alignment) and kept while some window points to it; if there is
+ * no memory, an address no PCI target decodes (discard_pci: the write is
+ * dropped with a master abort, a read gives all ones).
+ */
+#define DM_PCIADDSUB(n)		(0x314 + 4 * (n))
+#define DM_WIN_SIZE		SZ_8M
+
+static unsigned int discard_pci = 0x5f800000;
+module_param(discard_pci, uint, 0644);
+MODULE_PARM_DESC(discard_pci, "PCI address nobody decodes, where a window that points to a chip in reset goes when there is no RAM for it (8 MiB aligned)");
+
+static bool discard_ram = true;
+module_param(discard_ram, bool, 0644);
+MODULE_PARM_DESC(discard_ram, "send the moved windows to 8 MiB of host RAM (16 MiB of CMA while needed)");
+
+static unsigned int reset_bridge_retry = 0x00010000;
+module_param(reset_bridge_retry, uint, 0644);
+MODULE_PARM_DESC(reset_bridge_retry, "retry counter of the PI7C8150 above the DM6467 while one is reset (0: untouched; it is ~infinite, 0x01000000)");
+
+/* the windows moved for a reset: put back when it ends */
+static struct dm_moved {
+	struct pci_dev *o;
+	int n;
+	u32 old;
+} dm_moved[3 * 32];
+static int dm_nmoved;
+
+static void *dm_discard;		/* the RAM of the discard target */
+static dma_addr_t dm_discard_dma;
+static struct device *dm_discard_dev;
+static u32 dm_discard_bus;		/* 8 MiB aligned, inside dm_discard */
+
+/* The PCI module of a DM6467 (BAR2 + 0x1A000), ours or not (only read, and the windows) */
+static void __iomem *dm_pci_module(struct pci_dev *o, bool *unmap)
+{
+	struct dm6467 *od = pci_get_drvdata(o);
+
+	*unmap = false;
+	if (o->driver && !strcmp(o->driver->name, KBUILD_MODNAME) && od && od->pci_regs && !od->gone)
+		return od->pci_regs;
+	if (pci_resource_len(o, 2) < DM_PCI_REGS + 0x1000)
+		return NULL;
+	*unmap = true;
+	return ioremap(pci_resource_start(o, 2) + DM_PCI_REGS, 0x1000);
+}
+
+static bool dm_win_hits(struct pci_dev *x, u32 win)
+{
+	u64 lo = win & ~(DM_WIN_SIZE - 1), hi = lo + DM_WIN_SIZE;
+	int b;
+
+	if (!win)
+		return false;
+	for (b = 0; b < PCI_STD_NUM_BARS; b++) {
+		resource_size_t s = pci_resource_start(x, b), n = pci_resource_len(x, b);
+
+		if (n && lo < s + n && s < hi)
+			return true;
+	}
+	return false;
+}
+
+/* The bus address of the discard target (0: none) */
+static u32 dm_discard_target(struct device *dev)
+{
+	if (dm_discard)
+		return dm_discard_bus;
+	if (discard_ram) {
+		dm_discard = dma_alloc_coherent(dev, 2 * DM_WIN_SIZE, &dm_discard_dma,
+						GFP_KERNEL | __GFP_NOWARN);
+		if (dm_discard) {
+			dm_discard_dev = dev;
+			dm_discard_bus = ALIGN((u32)dm_discard_dma, DM_WIN_SIZE);
+			dev_info(dev, "dmreset: discard target in RAM at %08x\n", dm_discard_bus);
+			return dm_discard_bus;
+		}
+		dev_warn(dev, "dmreset: no 16 MiB for the discard target: PCI %08x instead\n",
+			 discard_pci);
+	}
+	return discard_pci & ~(DM_WIN_SIZE - 1);
+}
+
+/* Nobody points to the discard RAM any more: give it back */
+static void dm_discard_release(void)
+{
+	struct pci_dev *o = NULL;
+	int n;
+
+	if (!dm_discard)
+		return;
+	while ((o = pci_get_device(PCI_VENDOR_ID_TI, 0xb002, o))) {
+		bool unmap;
+		void __iomem *r = dm_pci_module(o, &unmap);
+
+		if (!r)
+			continue;
+		for (n = 0; n < 32; n++)
+			if ((ioread32(r + DM_PCIADDSUB(n)) & ~(DM_WIN_SIZE - 1)) == dm_discard_bus) {
+				if (unmap)
+					iounmap(r);
+				pci_dev_put(o);
+				return;
+			}
+		if (unmap)
+			iounmap(r);
+	}
+	dma_free_coherent(dm_discard_dev, 2 * DM_WIN_SIZE, dm_discard, dm_discard_dma);
+	dm_discard = NULL;
+}
+
+/*
+ * Every window of another DM6467 that reaches x goes to the discard target
+ * (read back).  Returns how many were moved, or an error: then no reset.
+ */
+static int dm6467_fence(struct dm6467 *d)
+{
+	struct pci_dev *x = d->pdev, *o = NULL;
+	struct device *dev = &x->dev;
+	int moved = 0, n, ret = 0;
+
+	while ((o = pci_get_device(PCI_VENDOR_ID_TI, 0xb002, o))) {
+		void __iomem *r;
+		bool unmap;
+
+		if (o == x)
+			continue;
+		r = dm_pci_module(o, &unmap);
+		if (!r) {
+			dev_err(dev, "dmreset: cannot read the windows of %s\n", pci_name(o));
+			ret = -EIO;
+			break;
+		}
+		for (n = 0; n < 32; n++) {
+			u32 w = ioread32(r + DM_PCIADDSUB(n)), t, back;
+
+			if (w == 0xffffffff) {
+				dev_err(dev, "dmreset: %s does not answer (window %d)\n", pci_name(o), n);
+				ret = -EIO;
+				break;
+			}
+			if (!dm_win_hits(x, w))
+				continue;
+			t = dm_discard_target(dev);
+			iowrite32(t, r + DM_PCIADDSUB(n));
+			back = ioread32(r + DM_PCIADDSUB(n));
+			if ((back & ~(DM_WIN_SIZE - 1)) != t) {
+				dev_err(dev, "dmreset: window %d of %s (%08x) did not move to %08x (reads %08x)\n",
+					n, pci_name(o), w, t, back);
+				ret = -EIO;
+				break;
+			}
+			dev_info(dev, "dmreset: window %d of %s pointed to us (%08x): now %08x\n",
+				 n, pci_name(o), w, t);
+			if (dm_nmoved < ARRAY_SIZE(dm_moved)) {
+				dm_moved[dm_nmoved].o = pci_dev_get(o);
+				dm_moved[dm_nmoved].n = n;
+				dm_moved[dm_nmoved++].old = w;
+			}
+			moved++;
+		}
+		if (unmap)
+			iounmap(r);
+		if (ret)
+			break;
+	}
+	pci_dev_put(o);
+	return ret ?: moved;
+}
+
+/*
+ * The windows go back where their DSP had them (armipc reaches the doorbells
+ * of the other processors through them: 10/11 point to the BAR2 of the
+ * other DM6467), once the chip is out of the reset with the same BARs.
+ */
+static void dm6467_unfence(struct device *dev)
+{
+	int i;
+
+	for (i = 0; i < dm_nmoved; i++) {
+		struct dm_moved *m = &dm_moved[i];
+		bool unmap;
+		void __iomem *r = dm_pci_module(m->o, &unmap);
+
+		if (r) {
+			iowrite32(m->old, r + DM_PCIADDSUB(m->n));
+			if (ioread32(r + DM_PCIADDSUB(m->n)) != m->old)
+				dev_warn(dev, "dmreset: window %d of %s did not go back to %08x\n",
+					 m->n, pci_name(m->o), m->old);
+			if (unmap)
+				iounmap(r);
+		}
+		pci_dev_put(m->o);
+	}
+	if (dm_nmoved)
+		dev_info(dev, "dmreset: %d window(s) back\n", dm_nmoved);
+	dm_nmoved = 0;
+	dm_discard_release();
+}
+
+/* The outbound windows of a DM6467, for its clients (e.g. a split chain) */
+int dm6467_rproc_windows(struct dm6467 *d, u32 *win, int n)
+{
+	int i;
+
+	if (d->gone || d->in_reset)
+		return -ENODEV;
+	for (i = 0; i < n && i < 32; i++)
+		win[i] = ioread32(d->pci_regs + DM_PCIADDSUB(i));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_windows);
+
+/* The number (0..2) of the DM6467 whose BAR an address falls in, or -1 */
+int dm6467_rproc_addr_owner(u32 addr)
+{
+	struct pci_dev *o = NULL;
+
+	while ((o = pci_get_device(PCI_VENDOR_ID_TI, 0xb002, o)))
+		if (dm_win_hits(o, addr)) {
+			int idx = PCI_SLOT(o->devfn) - 1;
+
+			pci_dev_put(o);
+			return idx;
+		}
+	return -1;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_addr_owner);
+
 static int dm6467_hw_reset(struct dm6467 *d)
 {
 	static const u32 masks[] = {
 		0xffff8000, 0xffff8000, 0xffc00000, 0xfffe0008, 0xf0000008, 0x00000000,
 	};
-	struct pci_dev *p = d->pdev;
+	struct pci_dev *p = d->pdev, *o, *others[DM_MAX], *bridge = p->bus->self;
 	struct device *dev = &p->dev;
-	u32 bar[5], cl, id = 0, cmd = 0, b4 = 0;
-	int i;
+	u32 bar[5], cl, id = 0, cmd = 0, b4 = 0, retry = 0;
+	u16 others_cmd[DM_MAX];
+	int i, nothers, fenced;
 
 	if (!d->wdt)
 		return -ENODEV;
 	mutex_lock(&dm6467_reset_lock);
+	d->in_reset = true;
+	fenced = dm6467_fence(d);
+	if (fenced < 0) {
+		dm6467_unfence(dev);
+		dev_err(dev, "dmreset: some PCI master may still reach this DM6467: not reset\n");
+		d->in_reset = false;
+		mutex_unlock(&dm6467_reset_lock);
+		return fenced;
+	}
+	dev_info(dev, "dmreset: 0/4 no other DM6467 points to this one (%d window(s) moved)\n",
+		 fenced);
 	for (i = 0; i < 5; i++)
 		pci_read_config_dword(p, PCI_BASE_ADDRESS_0 + 4 * i, &bar[i]);
 	pci_read_config_dword(p, PCI_CACHE_LINE_SIZE, &cl);
 	dev_info(dev, "dmreset: 1/4 BAR0..4 %08x %08x %08x %08x %08x, 0x0c %08x\n",
 		 bar[0], bar[1], bar[2], bar[3], bar[4], cl);
 
-	dev_info(dev, "dmreset: 2/4 bus master off, Max Reset by the watchdog\n");
+	/*
+	 * Nobody else may master the bus towards the chip in reset: the other
+	 * DaVinci (the split encoder syncs every picture through the BAR4 of
+	 * the other one) would get "retry" forever, and with the retry counter
+	 * of the PI7C8150 at ~infinite the bus stays taken and the PPC hangs
+	 * (twice at "2/4", 2026-11-10).  Their bus master off while it lasts.
+	 */
+	for (i = 0, o = NULL; (o = pci_get_device(PCI_VENDOR_ID_TI, 0xb002, o)); ) {
+		u16 c;
+
+		if (o == p || i >= ARRAY_SIZE(others))
+			continue;
+		pci_read_config_word(o, PCI_COMMAND, &c);
+		if (!(c & PCI_COMMAND_MASTER))
+			continue;
+		pci_write_config_word(o, PCI_COMMAND, c & ~PCI_COMMAND_MASTER);
+		others[i] = pci_dev_get(o);
+		others_cmd[i++] = c;
+	}
+	nothers = i;
+	/* safety net 2: a target that answers "retry" forever does not keep the bus */
+	if (reset_bridge_retry && bridge && bridge->vendor == 0x12d8 && bridge->device == 0x8150) {
+		pci_read_config_dword(bridge, 0x78, &retry);
+		pci_write_config_dword(bridge, 0x78, reset_bridge_retry);
+	} else {
+		bridge = NULL;
+	}
+	dev_info(dev, "dmreset: 2/4 bus master off (and of %d other DM6467; bridge retries %08x -> %08x), Max Reset by the watchdog\n",
+		 nothers, retry, bridge ? reset_bridge_retry : retry);
 	pci_write_config_dword(p, PCI_COMMAND, PCI_COMMAND_MEMORY);
 	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TCR);
 	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TGCR);
@@ -536,6 +823,15 @@ static int dm6467_hw_reset(struct dm6467 *d)
 	pci_write_config_dword(p, PCI_BASE_ADDRESS_5, 0);
 	pci_write_config_dword(p, PCI_COMMAND, PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 	pci_read_config_dword(p, PCI_COMMAND, &cmd);
+	for (i = 0; i < nothers; i++) {
+		pci_write_config_word(others[i], PCI_COMMAND, others_cmd[i]);
+		pci_dev_put(others[i]);
+	}
+	if (bridge)
+		pci_write_config_dword(bridge, 0x78, retry);
+	d->in_reset = false;
+	/* the others' windows back, and the discard RAM free */
+	dm6467_unfence(dev);
 	dev_info(dev, "dmreset: done, cmd %08x, BOOTSTAT %08x\n", cmd,
 		 ioread32(d->bootcmplt + DM_BOOTCMPLT_REG));
 	mutex_unlock(&dm6467_reset_lock);
@@ -902,7 +1198,7 @@ static int dm6467_ipc_show(struct seq_file *m, void *unused)
 
 	seq_printf(m, "proc %u, pbuf %pad, mproc %pad, sem %pad\n",
 		   d->proc, &d->pbuf_dma, &d->mproc_dma, &d->sem_dma);
-	if (d->ppc_info) {
+	if (d->ppc_info && !d->in_reset && d->ddr_up) {
 		seq_puts(m, "ppc_info:");
 		for (i = 0; i < 0x44; i += 4)
 			seq_printf(m, "%s%08x", i % 32 ? " " : "\n  ", ioread32(d->ppc_info + i));

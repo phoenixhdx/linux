@@ -97,5 +97,7 @@ void *dm6467_rproc_rxpool_seg(struct dm6467 *d, int seg, u32 *phys, size_t *size
 size_t dm6467_rproc_log_pos(struct dm6467 *d);
 bool dm6467_rproc_log_find(struct dm6467 *d, size_t pos, const char *pat);
 int dm6467_rproc_reboot(struct dm6467 *d);
+int dm6467_rproc_windows(struct dm6467 *d, u32 *win, int n);
+int dm6467_rproc_addr_owner(u32 addr);
 
 #endif /* __LINUX_REMOTEPROC_DM6467_H */
