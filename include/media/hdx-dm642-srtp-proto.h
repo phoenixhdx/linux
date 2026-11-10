@@ -1,0 +1,264 @@
+/* SPDX-License-Identifier: (GPL-2.0 OR MIT) */
+/*
+ * The protocol between the SRTP engine firmware of a DM642 of the Polycom HDX
+ * (hdx/dm642-srtp.out, tools/dm642/srtp/) and its host (today the test host
+ * hdxsrtp-test; later the driver of doc 41, docs/hdx-fisico/diseno-drivers/
+ * 41-motor-srtp-dm642.md).  Same rules as hdx-dm642-cam-proto.h: the file is
+ * compiled by the kernel/host (big-endian PowerPC) and by the DSP
+ * (little-endian C64x); every field is a little-endian 32-bit word; the host
+ * uses ioread32/iowrite32 (which swap) on the BAR0 window and le32 loads on
+ * the memory the DSP writes in the host.
+ *
+ * Where: the control block is in the SDRAM of the DSP at HDXSRTP_CTL_ADDR,
+ * in the same 4 MiB page as ppc_info (DSPP page 0x21F), uncached by the DSP
+ * (MAR 135 = 0).
+ *
+ * The data path (no copy by the CPU of the PPC):
+ *  - input: the host puts a plain RTP packet in its own memory and queues
+ *    an entry in in[] (bus address, length, the set of contexts in
+ *    ctx_mask, a cookie); the DSP reads it with its PCI master (read
+ *    prefetchable) into its L2;
+ *  - for each context of the mask, in increasing order, the DSP rewrites
+ *    the header (SSRC, sequence, timestamp, transport-cc) and protects it
+ *    (SRTP), and writes it with its PCI master into the next output slot:
+ *    o_addr[o_head % o_nslots], a buffer of HDXSRTP_SLOT bytes of the host
+ *    that starts with a struct hdxsrtp_ohdr and has the packet at +16;
+ *  - after the last slot of an input entry, the DSP writes struct
+ *    hdxsrtp_stat at stat_addr in the host (o_head, i_tail): the PCI
+ *    writes are posted in order, so when the host sees o_head there, the
+ *    slots below it are complete.  The host polls that word in its own
+ *    memory (no PCI read in the steady state) and returns the slots by
+ *    writing o_tail;
+ *  - a slot is used only when o_head - o_tail < o_nslots; otherwise the DSP
+ *    waits (st_oful counts it).
+ *
+ * The contexts (a viewer = an SRTP stream): the host writes cparm[i] (the
+ * master key and salt exported by Janus, the profile, the rewrite) and sends
+ * CMD_CTX_LOAD with cmd_arg = i; the DSP derives the session keys (RFC 3711
+ * KDF) into its L2 and answers.  cstat[i] (ROC, highest sequence, the next
+ * transport-cc number) is updated by the DSP after every packet: the DSP owns
+ * the ROC of the stream it encrypts.  A CMD_CTX_LOAD with cparm[i].profile = 0
+ * drops the context.
+ *
+ * Indices are free-running counters (slot = index % ring size).
+ *
+ * v2 (DESIGN, doc 41 §12): the same block is the interface of the common
+ * "WebRTC media engine" firmware (SRTP + Opus on the same DM642).  It only
+ * uses fields that were reserved in v1, so a v1 host keeps working (type 0):
+ *  - in[].type: HDXSRTP_JOB_* (0 = SRTP protect, the v1 job);
+ *  - in[].arg: the Opus channel of an OPUS_* job;
+ *  - caps (DSP): which job types this firmware does (HDXSRTP_CAP_*);
+ *  - ocfg[] (host) / ostat[] (DSP): the Opus channels, in the space after
+ *    cstat[] (0x3500..);
+ *  - CMD_OPUS_CFG (cmd_arg = channel): (re)create an Opus channel from ocfg[].
+ * An OPUS_ENC job: addr/len = one frame of PCM (s16 LE, 48 kHz, ocfg
+ * channels); the DSP encodes it, makes the RTP packet with the RTP state of
+ * the channel (ssrc, pt, seq, ts) and then protects it for every context of
+ * ctx_lo/ctx_hi, exactly like an SRTP job; with HDXSRTP_J_PLAIN it also puts
+ * the plain RTP in one slot (ohdr.ctx = HDXSRTP_CTX_PLAIN).  An OPUS_DEC job:
+ * addr/len = one plain RTP packet with Opus (len 0 = lost: PLC); the DSP
+ * puts the PCM in one slot (ohdr.ctx = HDXSRTP_CTX_PLAIN | channel).
+ */
+#ifndef _HDX_DM642_SRTP_PROTO_H
+#define _HDX_DM642_SRTP_PROTO_H
+
+#define HDXSRTP_CTL_ADDR	0x87FE0000u	/* DSP address of the block */
+#define HDXSRTP_MAGIC		0x50545253u	/* "SRTP" */
+#define HDXSRTP_VERSION		1u
+
+#define HDXSRTP_NCTX		64		/* contexts (viewers) */
+#define HDXSRTP_NIN		64		/* input ring */
+#define HDXSRTP_NOUT		512		/* output slots (max o_nslots) */
+#define HDXSRTP_SLOT		2048		/* bytes of an output slot */
+#define HDXSRTP_MAXPKT		1600		/* max input packet (RTP) */
+
+/* state */
+#define HDXSRTP_ST_BOOT		0
+#define HDXSRTP_ST_IDLE		1
+#define HDXSRTP_ST_RUNNING	2
+#define HDXSRTP_ST_ERROR	3
+
+/* cmd */
+#define HDXSRTP_CMD_NONE	0
+#define HDXSRTP_CMD_START	1	/* i_tail = o_head = 0, reads o_nslots/o_addr/stat_addr */
+#define HDXSRTP_CMD_STOP	2
+#define HDXSRTP_CMD_CTX_LOAD	3	/* cmd_arg = context index */
+#define HDXSRTP_CMD_BENCH	4	/* cmd_arg = iterations; results in bench[] */
+#define HDXSRTP_CMD_OPUS_CFG	5	/* v2: cmd_arg = Opus channel (ocfg[]) */
+
+/* v2: in[].type */
+#define HDXSRTP_JOB_SRTP	0	/* protect one RTP packet for the contexts of the mask */
+#define HDXSRTP_JOB_OPUS_ENC	1	/* PCM frame -> Opus -> RTP -> SRTP for the mask */
+#define HDXSRTP_JOB_OPUS_DEC	2	/* plain RTP/Opus (or lost) -> PCM */
+#define HDXSRTP_J_PLAIN		(1u << 8)	/* type flag: also the plain RTP (ENC) */
+
+/* v2: caps */
+#define HDXSRTP_CAP_SRTP	(1u << 0)
+#define HDXSRTP_CAP_OPUS_ENC	(1u << 1)
+#define HDXSRTP_CAP_OPUS_DEC	(1u << 2)
+
+/* v2: ohdr.ctx of the slots that are not SRTP of a context */
+#define HDXSRTP_CTX_PLAIN	0x8000u
+
+#define HDXSRTP_NOPUS		8	/* Opus channels: 1-2 encoders, 3+ decoders */
+
+/* profiles: the srtp_profile_t numbers of libsrtp (RFC 5764 / RFC 7714) */
+#define HDXSRTP_AES128_CM_SHA1_80	1
+#define HDXSRTP_AES128_CM_SHA1_32	2
+#define HDXSRTP_AEAD_AES_128_GCM	7
+#define HDXSRTP_AEAD_AES_256_GCM	8
+
+/* cparm.flags: what is rewritten (the same bits as SRTPK_F_* of srtpk.h) */
+#define HDXSRTP_F_SSRC		(1u << 0)
+#define HDXSRTP_F_SEQ		(1u << 1)
+#define HDXSRTP_F_TS		(1u << 2)
+#define HDXSRTP_F_TWCC		(1u << 3)
+
+/* err */
+#define HDXSRTP_ERR_NONE	0
+#define HDXSRTP_ERR_PCI		1	/* a PCI master transfer failed */
+#define HDXSRTP_ERR_CFG		2	/* bad START (o_nslots) */
+
+/* ohdr.flags */
+#define HDXSRTP_O_ERROR		(1u << 0)	/* not RTP v2 / too short: len = 0 */
+
+struct hdxsrtp_in {
+	unsigned int addr;		/* bus address of the RTP packet (4-aligned) */
+	unsigned int len;		/* its length */
+	unsigned int ctx_lo;		/* contexts 0..31 */
+	unsigned int ctx_hi;		/* contexts 32..63 */
+	unsigned int cookie;
+	unsigned int type;		/* v2: HDXSRTP_JOB_* | HDXSRTP_J_* (v1: 0) */
+	unsigned int arg;		/* v2: the Opus channel */
+	unsigned int rsvd;
+};
+
+struct hdxsrtp_cparm {
+	unsigned int profile;		/* HDXSRTP_AES128_* / AEAD_*; 0 = none */
+	unsigned int flags;		/* HDXSRTP_F_* */
+	unsigned int ssrc;		/* the SSRC of the viewer's stream */
+	unsigned int seq_off;		/* seq_out = seq_in + seq_off */
+	unsigned int ts_off;		/* ts_out = ts_in + ts_off */
+	unsigned int roc;		/* the initial index: roc << 16 | s_l (libsrtp: 0) */
+	unsigned int s_l;
+	unsigned int twcc_off;		/* byte offset of the transport-cc number in the header */
+	unsigned int twcc;		/* its next value */
+	unsigned int rsvd[3];
+	unsigned int key[8];		/* master key; word i = bytes 4i..4i+3 LE (memory order in the DSP) */
+	unsigned int salt[4];		/* master salt (14 or 12 bytes), same packing */
+	unsigned int rsvd2[8];
+};					/* 0x80 bytes */
+
+/* v2: an Opus channel (written by the host, read at CMD_OPUS_CFG) */
+struct hdxsrtp_ocfg {
+	unsigned int mode;		/* 0 = none, 1 = encoder, 2 = decoder */
+	unsigned int channels;		/* 1 or 2 */
+	unsigned int frame_us;		/* 20000 (10000, 40000, 60000) */
+	unsigned int bitrate;		/* encoder, bit/s */
+	unsigned int complexity;	/* encoder 0..10 */
+	unsigned int flags;		/* encoder: bit0 FEC, bit1 DTX, bit2 VBR */
+	unsigned int ssrc;		/* encoder: the RTP of the source */
+	unsigned int pt;
+	unsigned int seq;		/* the next sequence number */
+	unsigned int ts;		/* the next timestamp (48 kHz) */
+	unsigned int rsvd[6];
+};					/* 0x40 bytes */
+
+/* v2: what the DSP reports of a channel */
+struct hdxsrtp_ostat {
+	unsigned int frames;
+	unsigned int last_bytes;	/* encoder: last Opus packet; decoder: last PCM */
+	unsigned int last_ticks;	/* timer ticks (CPU/8) of the last frame */
+	unsigned int max_ticks;
+	unsigned int errors;
+	unsigned int seq;		/* encoder: the next RTP sequence / ts */
+	unsigned int ts;
+	unsigned int rsvd;
+};					/* 0x20 bytes */
+
+struct hdxsrtp_cstat {
+	unsigned int roc;		/* written by the DSP after each packet */
+	unsigned int s_l;
+	unsigned int twcc;
+	unsigned int packets;
+};
+
+/* the head of an output slot (in the host, written by the DSP: little-endian) */
+struct hdxsrtp_ohdr {
+	unsigned int seq;		/* o_head + 1 of this slot (a check) */
+	unsigned int len;		/* SRTP bytes at +16 */
+	unsigned int ctx;		/* context | flags << 16 */
+	unsigned int cookie;		/* from the input entry */
+};
+
+/* the status the DSP writes at stat_addr (in the host) after each input entry */
+struct hdxsrtp_stat {
+	unsigned int o_head;
+	unsigned int i_tail;
+	unsigned int busy_ticks;	/* timer ticks (CPU/8) spent processing, cumulative */
+	unsigned int heartbeat;
+};
+
+/* bench[]: CPU cycles (timer ticks x 8) per operation, averaged over cmd_arg iterations */
+#define HDXSRTP_B_AES128	0	/* one AES-128 block */
+#define HDXSRTP_B_AES256	1
+#define HDXSRTP_B_CTR128	2	/* AES-128-CTR over 1200 bytes */
+#define HDXSRTP_B_CTR256	3
+#define HDXSRTP_B_GHASH		4	/* GHASH over 1200 bytes */
+#define HDXSRTP_B_SHA1		5	/* SHA-1 over 1152 bytes (18 blocks) */
+#define HDXSRTP_B_CM80		6	/* protect, 12 + 1200 bytes, one context */
+#define HDXSRTP_B_GCM128	7
+#define HDXSRTP_B_GCM256	8
+#define HDXSRTP_B_GCM128_64	9	/* protect GCM-128, 64 contexts in turn (the caches) */
+#define HDXSRTP_B_CM80_64	10
+#define HDXSRTP_B_KDF		11	/* CTX_LOAD of a GCM-128 context */
+#define HDXSRTP_NBENCH		16
+
+struct hdxsrtp_ctl {
+	/* 0x000: written by the DSP */
+	unsigned int magic;
+	unsigned int version;
+	unsigned int state;
+	unsigned int err;
+	unsigned int cmd_ack;
+	unsigned int dsp_mhz;
+	unsigned int fw_build;
+	unsigned int i_tail;		/* input entries done */
+	unsigned int o_head;		/* output slots written */
+	unsigned int st_in;		/* packets read */
+	unsigned int st_out;		/* SRTP packets written */
+	unsigned int st_bad;		/* input packets that are not RTP */
+	unsigned int st_oful;		/* waits for a free output slot */
+	unsigned int st_xfer_err;
+	unsigned int st_heartbeat;
+	unsigned int st_busy_ticks;	/* timer ticks (CPU/8) not idle */
+	unsigned int st_xfer_ticks;	/* ticks waiting for the PCI master */
+	unsigned int st_rd_ticks;	/* ticks waiting for an input read */
+	unsigned int caps;		/* v2: HDXSRTP_CAP_* (v1 firmware: 0 = SRTP only) */
+	unsigned int rsvd0[13];
+
+	/* 0x080: written by the host */
+	unsigned int cmd;
+	unsigned int cmd_seq;
+	unsigned int cmd_arg;
+	unsigned int i_head;		/* input entries queued */
+	unsigned int o_tail;		/* output slots returned */
+	unsigned int o_nslots;		/* read at START (<= HDXSRTP_NOUT) */
+	unsigned int stat_addr;		/* bus address of struct hdxsrtp_stat (0 = none) */
+	unsigned int rsvd1[9];
+
+	/* 0x0c0: bench results (DSP) */
+	unsigned int bench[HDXSRTP_NBENCH];
+
+	/* 0x100 */
+	struct hdxsrtp_in in[HDXSRTP_NIN];		/* 0x0100..0x08ff */
+	unsigned int o_addr[HDXSRTP_NOUT];		/* 0x0900..0x10ff */
+	struct hdxsrtp_cparm cparm[HDXSRTP_NCTX];	/* 0x1100..0x30ff */
+	struct hdxsrtp_cstat cstat[HDXSRTP_NCTX];	/* 0x3100..0x34ff */
+	struct hdxsrtp_ocfg ocfg[HDXSRTP_NOPUS];	/* v2: 0x3500..0x36ff */
+	struct hdxsrtp_ostat ostat[HDXSRTP_NOPUS];	/* v2: 0x3700..0x37ff */
+};
+
+#define HDXSRTP_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxsrtp_ctl, f))
+
+#endif /* _HDX_DM642_SRTP_PROTO_H */
