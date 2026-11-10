@@ -205,6 +205,8 @@ struct enc_node;
 struct enc_slot {
 	bool created;
 	bool paused;			/* its branch disabled: nobody streams from it */
+	bool hooked_vch2;		/* fed through its VideoChannel[x00] (else straight) */
+	bool detached;			/* kept but off the capture (the chip is in the split) */
 	unsigned int w, h, profile, fps, bitrate;
 	u32 vch2, img2, enc;
 	u32 cookie;
@@ -469,7 +471,8 @@ static u32 mk(struct enc_chip *c, int *err, const char *name, u32 cookie, int in
  * says Closed (0), then Exit, then ProxyFreeMod.  Freeing it while it was
  * still closing left armavc without answer to the next Init (§12).
  */
-static void mod_free(struct enc_chip *c, int *err, u32 h)
+/* wait until a module that was sent ChangeState 3 says Closed (0) */
+static void mod_wait_closed(struct enc_chip *c, int *err, u32 h)
 {
 	char out[32];
 	int i, a = -1, b = -1, st = -1;
@@ -498,6 +501,11 @@ static void mod_free(struct enc_chip *c, int *err, u32 h)
 	}
 	if (st)
 		pr_warn(DRV_NAME ": #%d: module %x not Closed (GetState \"%s\")\n", c->idx, h, out);
+}
+
+static void mod_free(struct enc_chip *c, int *err, u32 h)
+{
+	mod_wait_closed(c, err, h);
 	chk(c, err, "Exit", h, "%s", "");
 	chk(c, err, "ProxyFreeMod", h, "%s", "");
 }
@@ -1628,7 +1636,8 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	chk(c, err, "SetSectionMode", s->enc, "%d", smode);
 	chk(c, err, "SetAlgorithm", s->enc, "3");
 	chk(c, err, "SetProfileIdc", s->enc, "%u", s->profile);
-	chk(c, err, "SetMaxCodingFormat", s->enc, "%u %u", w, h);
+	/* the most it may ever code here: the source (so that a reconfiguration can grow) */
+	chk(c, err, "SetMaxCodingFormat", s->enc, "%u %u", c->src_w, c->src_h);
 	/* declared at 60: the other clock mode of TI's encoder, ~26 ms a 720p picture (§8.34) */
 	chk(c, err, "EncSetFrameRate", s->enc, "60 60");
 	chk(c, err, "SetRate", s->enc, "%u", s->bitrate);
@@ -1672,8 +1681,10 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	} else {
 		chk(c, err, "AddOutput", c->vch, "%x %u", s->img2, c->proc);
 	}
-	if (!*err)
+	if (!*err) {
 		s->created = true;
+		s->hooked_vch2 = s->vch2 != 0;
+	}
 	/* the buffers of the DaVinci for ProxyReturnBuf, asked for by an encoder */
 	if (!*err && !c->ndbuf)
 		chain_dbufs(c, s->enc);
@@ -1758,7 +1769,8 @@ static void small_default(unsigned int sw, unsigned int sh, unsigned int *w, uns
 }
 
 static void branch_pause(struct enc_chip *c, int k);
-static int branch_teardown(struct enc_chip *c, int k);
+static int slot_reconfig(struct enc_chip *c, int k, int mode, int section, unsigned int w,
+			 unsigned int h, unsigned int fps, unsigned int profile, unsigned int bitrate);
 static void chip_pause(struct enc_chip *c);
 
 /* A chain for a chip alone: the capture and two encoders */
@@ -1783,14 +1795,24 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 
 			if (x->mode != MODE_SPLIT || !x->built)
 				continue;
-			err = branch_teardown(x, 0);
+			/* the split encoder reused as the full-size one of a chip alone */
 			chk(x, &err, "SetFrameRate", x->vch, "%u", hz);
 			if (!err)
 				x->mode = MODE_SINGLE;
+			if (!err)
+				err = slot_reconfig(x, 0, MODE_SINGLE, 0, sw, sh, min(hz, 30u),
+						    x == c && k == 0 ? profile : 100,
+						    x == c && k == 0 ? bitrate : 4000000);
+		}
+		if (!err && k == 1) {
+			if (c->slot[1].created)
+				err = slot_reconfig(c, 1, MODE_SINGLE, 0, w, h, fps, profile, bitrate);
+			else {
+				slot_defaults(&c->slot[1], w, h, fps, profile, bitrate);
+				chain_encoder(c, &err, 1);
+			}
 		}
 		if (!err) {
-			slot_defaults(&c->slot[k], w, h, fps, profile, bitrate);
-			chain_encoder(c, &err, k);
 			if (!err) {
 				pr_info(DRV_NAME ": DM6467 #%d: from the split to a chip alone, no reset\n",
 					c->idx);
@@ -1883,7 +1905,16 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 			struct enc_chip *c = &enc_chips[k];
 
 			chip_pause(c);
-			err = branch_teardown(c, 0) ?: branch_teardown(c, 1);
+			/* the second encoder off the capture (kept, not freed: §12) */
+			if (c->slot[1].created) {
+				struct enc_slot *s1 = &c->slot[1];
+
+				chk(c, &err, "DeleteOutput", c->vch, "%x %u",
+				    s1->hooked_vch2 ? s1->vch2 : s1->img2, c->proc);
+				chk(c, &err, "SetEnable", s1->enc, "0");
+				s1->hooked_vch2 = false;
+				s1->detached = true;
+			}
 			chk(c, &err, "SetFrameRate", c->vch, "60");
 			if (err)
 				break;
@@ -1891,8 +1922,13 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 			c->section = k + 1;
 			c->wait_idr = false;
 			c->idr_count = 0;
-			slot_defaults(&c->slot[0], sw, sh, hz, profile, bitrate / 2);
-			chain_encoder(c, &err, 0);
+			if (c->slot[0].created) {
+				err = slot_reconfig(c, 0, MODE_SPLIT, k + 1, sw, sh, hz, profile,
+						    bitrate / 2);
+			} else {
+				slot_defaults(&c->slot[0], sw, sh, hz, profile, bitrate / 2);
+				chain_encoder(c, &err, 0);
+			}
 		}
 		if (!err) {
 			enc_pair.log2_mfn = 0;
@@ -2069,9 +2105,9 @@ static void branch_pause(struct enc_chip *c, int k)
 	if (resume_fix & 1)
 		chk(c, &err, "SetRate", s->enc, "64000");
 	err = 0;
-	if (s->vch2)
+	if (s->hooked_vch2)
 		chk(c, &err, "SetEnable", s->vch2, "0");
-	if (pause_mode > 1 || !s->vch2) {
+	if (pause_mode > 1 || !s->hooked_vch2) {
 		chk(c, &err, "SetEnable", s->img2, "0");
 		chk(c, &err, "SetEnable", s->enc, "0");
 	}
@@ -2085,11 +2121,11 @@ static int branch_resume(struct enc_chip *c, int k)
 
 	if (!s->paused)
 		return 0;
-	if (pause_mode > 1 || !s->vch2) {
+	if (pause_mode > 1 || !s->hooked_vch2) {
 		chk(c, &err, "SetEnable", s->enc, "1");
 		chk(c, &err, "SetEnable", s->img2, "1");
 	}
-	if (s->vch2)
+	if (s->hooked_vch2)
 		chk(c, &err, "SetEnable", s->vch2, "1");
 	chk(c, &err, "SetRate", s->enc, "%u", s->bitrate);
 	if (!err)
@@ -2097,60 +2133,88 @@ static int branch_resume(struct enc_chip *c, int k)
 	return err;
 }
 
+
 /*
- * Only an encoder branch taken apart: the capture keeps running (taking the
- * capture apart and building it again hangs armavc, §10).  The branch is
- * unhooked from VideoChannel[7] first, so that no picture flows into it.
+ * An encoder branch reused with other parameters, without freeing anything
+ * (creating a module after freeing another leaves armavc without answer,
+ * §12): unhooked, closed (ChangeState 3, until Closed), set again and
+ * opened.  The codec reads its size and its section when it opens
+ * (H26xEncSetSrcFormatAndAnnexes and VideoCodecSetSectionMode only mark
+ * bParamChanged; the split setup runs at the start of the codec, A:56650).
+ * mode: MODE_SINGLE (behind VideoChannel[x00], with decimation) or
+ * MODE_SPLIT (section of 2, straight from VideoChannel[7]).
  */
-static int branch_teardown(struct enc_chip *c, int k)
+static int slot_reconfig(struct enc_chip *c, int k, int mode, int section, unsigned int w,
+			 unsigned int h, unsigned int fps, unsigned int profile, unsigned int bitrate)
 {
 	struct enc_slot *s = &c->slot[k];
+	bool via_vch2 = mode == MODE_SINGLE && s->vch2;
+	char fnv[128], fbs[128];
 	int err = 0;
 
 	if (!s->created)
-		return 0;
+		return -ENOENT;
 	if (s->owner)
 		return -EBUSY;
 	c->building = true;
-	pr_info(DRV_NAME ": DM6467 #%d: encoder %d (%ux%u) taken apart\n", c->idx,
-		k ? 206 : 106, s->w, s->h);
-	chk(c, &err, "DeleteOutput", c->vch, "%x %u", s->vch2 ?: s->img2, c->proc);
+	pr_info(DRV_NAME ": DM6467 #%d: encoder %d %ux%u -> %ux%u%s, reused\n", c->idx,
+		k ? 206 : 106, s->w, s->h, w, h, mode == MODE_SPLIT ? " (split)" : "");
+	/* off the capture, then closed */
+	if (s->detached)
+		;
+	else if (s->hooked_vch2)
+		chk(c, &err, "DeleteOutput", c->vch, "%x %u", s->vch2, c->proc);
+	else
+		chk(c, &err, "DeleteOutput", c->vch, "%x %u", s->img2, c->proc);
 	if (s->vch2)
 		chk(c, &err, "SetEnable", s->vch2, "0");
 	chk(c, &err, "SetEnable", s->img2, "0");
 	chk(c, &err, "SetEnable", s->enc, "0");
-	msleep(200);	/* the pictures in the branch */
-	if (s->vch2)
-		chk(c, &err, "ChangeState", s->vch2, "3");
-	chk(c, &err, "ChangeState", s->img2, "3");
+	msleep(200);
 	chk(c, &err, "ChangeState", s->enc, "3");
-	if (s->enc == c->dbuf_owner) {
-		/* its buffers for ProxyReturnBuf go with it; the other encoder asks again */
-		unsigned int i, n = c->ndbuf;
+	chk(c, &err, "ChangeState", s->img2, "3");
+	mod_wait_closed(c, &err, s->enc);
+	mod_wait_closed(c, &err, s->img2);
 
-		spin_lock(&c->lock);
-		c->ndbuf = 0;
-		spin_unlock(&c->lock);
-		for (i = 0; i < n; i++)
-			chk(c, &err, "ProxyFreeMem", s->enc, "%x", c->dbuf[i]);
-		c->dbuf_owner = 0;
+	vfmt(fnv, sizeof(fnv), 0, w, h, w, w / 2, kYUV420NV12);
+	vfmt(fbs, sizeof(fbs), 1, w, h, w, w, kBitstream);
+	chk(c, &err, "SetCurrentSection", s->enc, "%d %d", mode == MODE_SPLIT ? section : 1,
+	    mode == MODE_SPLIT ? 2 : 1);
+	chk(c, &err, "SetSectionMode", s->enc, "%d",
+	    mode != MODE_SPLIT ? 1 : section == 1 ? 2 : 3);
+	chk(c, &err, "SetProfileIdc", s->enc, "%u", profile);
+	chk(c, &err, "SetRate", s->enc, "%u", bitrate);
+	chk(c, &err, "SetSrcFormatAndAnnexes", s->enc,
+	    "%d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %u %u", coding_res(w, h), w, h);
+	chk(c, &err, "SetInputFormat", s->enc, "%s", fnv);
+	chk(c, &err, "SetOutputFormat", s->enc, "%s", fbs);
+	chk(c, &err, "SetMinResParameters", s->img2, "0 %u %u", w, h);
+	chk(c, &err, "SetPassThroughMode", s->img2, "%d", w == c->src_w && h == c->src_h);
+	chk(c, &err, "SetOutputFormat", s->img2, "%s", fnv);
+	chk(c, &err, "ChangeState", s->enc, "1");
+	chk(c, &err, "SetEnable", s->enc, "1");
+	chk(c, &err, "ChangeState", s->img2, "1");
+	chk(c, &err, "SetEnable", s->img2, "1");
+	/* back on the capture */
+	if (via_vch2) {
+		chk(c, &err, "SetFrameRate", s->vch2, "%u", fps);
+		chk(c, &err, "SetEnable", s->vch2, "1");
+		chk(c, &err, "AddOutput", c->vch, "%x %u", s->vch2, c->proc);
+	} else {
+		chk(c, &err, "AddOutput", c->vch, "%x %u", s->img2, c->proc);
 	}
-	mod_free(c, &err, s->enc);
-	mod_free(c, &err, s->img2);
-	if (s->vch2)
-		mod_free(c, &err, s->vch2);
-	if (!err && c->slot[!k].created && !c->ndbuf)
-		chain_dbufs(c, c->slot[!k].enc);
-	s->created = false;
+	if (err) {
+		pr_err(DRV_NAME ": DM6467 #%d: the encoder could not be reused (%d)\n", c->idx, err);
+		c->broken = true;
+		return err;
+	}
+	s->hooked_vch2 = via_vch2;
+	s->detached = false;
+	slot_defaults(s, w, h, fps, profile, bitrate);
 	s->paused = false;
-	s->vch2 = s->img2 = s->enc = 0;
 	s->au_len = 0;
 	s->au_bad = false;
-	if (err) {
-		pr_err(DRV_NAME ": DM6467 #%d: the branch did not come apart (%d)\n", c->idx, err);
-		c->broken = true;
-	}
-	return err;
+	return 0;
 }
 
 /* the second encoder of a chip that runs, at the size asked for */
@@ -2241,8 +2305,9 @@ static int take_running(struct enc_node *n, int slot, unsigned int sw, unsigned 
 		if (s->created && !rebranch)
 			continue;
 		*pc = c;
-		ret = branch_teardown(c, slot);
-		if (!ret)
+		if (s->created)		/* reused: no module freed (§12) */
+			ret = slot_reconfig(c, slot, MODE_SINGLE, 0, w, h, fps, prof, n->bitrate);
+		else
 			ret = slot_create_live(c, slot, w, h, fps, prof, n->bitrate);
 		return ret ?: slot_start(n, c, slot, fps);
 	}
