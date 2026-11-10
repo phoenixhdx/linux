@@ -48,8 +48,9 @@
  *  - in[].type: HDXSRTP_JOB_* (0 = SRTP protect, the v1 job);
  *  - in[].arg: the Opus channel of an OPUS_* job;
  *  - caps (DSP): which job types this firmware does (HDXSRTP_CAP_*);
- *  - ocfg[] (host) / ostat[] (DSP): the Opus channels, in the space after
- *    cstat[] (0x3500..);
+ *  - ocfg[] (host) / ostat[] (DSP): the Opus channels, after cstat[];
+ *  - HDXSRTP_NCTX = 80 (40 viewers x video + audio): cparm/cstat grew, so
+ *    the offsets after cparm[] moved (v2 hosts only; in[].ctx_x = 64..95);
  *  - CMD_OPUS_CFG (cmd_arg = channel): (re)create an Opus channel from ocfg[].
  * An OPUS_ENC job: addr/len = one frame of PCM (s16 LE, 48 kHz, ocfg
  * channels); the DSP encodes it, makes the RTP packet with the RTP state of
@@ -64,9 +65,9 @@
 
 #define HDXSRTP_CTL_ADDR	0x87FE0000u	/* DSP address of the block */
 #define HDXSRTP_MAGIC		0x50545253u	/* "SRTP" */
-#define HDXSRTP_VERSION		1u
+#define HDXSRTP_VERSION		2u	/* 2: cparm.pt/abs_off/ext_len/ext[], Opus jobs (DESIGN) */
 
-#define HDXSRTP_NCTX		64		/* contexts (viewers) */
+#define HDXSRTP_NCTX		80		/* contexts (an SSRC of a viewer): 40 viewers x video + audio */
 #define HDXSRTP_NIN		64		/* input ring */
 #define HDXSRTP_NOUT		512		/* output slots (max o_nslots) */
 #define HDXSRTP_SLOT		2048		/* bytes of an output slot */
@@ -113,6 +114,9 @@
 #define HDXSRTP_F_SEQ		(1u << 1)
 #define HDXSRTP_F_TS		(1u << 2)
 #define HDXSRTP_F_TWCC		(1u << 3)
+#define HDXSRTP_F_PT		(1u << 4)	/* v2: rewrite the payload type (cparm.pt) */
+#define HDXSRTP_F_EXT		(1u << 5)	/* v2: replace the header extensions by cparm.ext[] */
+#define HDXSRTP_F_ABS		(1u << 6)	/* v2: abs-send-time (DSP clock) at abs_off */
 
 /* err */
 #define HDXSRTP_ERR_NONE	0
@@ -130,7 +134,7 @@ struct hdxsrtp_in {
 	unsigned int cookie;
 	unsigned int type;		/* v2: HDXSRTP_JOB_* | HDXSRTP_J_* (v1: 0) */
 	unsigned int arg;		/* v2: the Opus channel */
-	unsigned int rsvd;
+	unsigned int ctx_x;		/* v2: contexts 64..95 */
 };
 
 struct hdxsrtp_cparm {
@@ -143,10 +147,13 @@ struct hdxsrtp_cparm {
 	unsigned int s_l;
 	unsigned int twcc_off;		/* byte offset of the transport-cc number in the header */
 	unsigned int twcc;		/* its next value */
-	unsigned int rsvd[3];
+	unsigned int pt;		/* v2: HDXSRTP_F_PT: the payload type */
+	unsigned int abs_off;		/* v2: HDXSRTP_F_ABS: byte offset of the 3 bytes of abs-send-time */
+	unsigned int ext_len;		/* v2: HDXSRTP_F_EXT: bytes of ext[] (multiple of 4, <= 32; 0 = none) */
 	unsigned int key[8];		/* master key; word i = bytes 4i..4i+3 LE (memory order in the DSP) */
 	unsigned int salt[4];		/* master salt (14 or 12 bytes), same packing */
-	unsigned int rsvd2[8];
+	unsigned int ext[8];		/* v2: the whole extension block (0xBEDE, length, elements, padding),
+					 * same packing; twcc_off/abs_off are offsets in the output header */
 };					/* 0x80 bytes */
 
 /* v2: an Opus channel (written by the host, read at CMD_OPUS_CFG) */
@@ -209,7 +216,7 @@ struct hdxsrtp_stat {
 #define HDXSRTP_B_CM80		6	/* protect, 12 + 1200 bytes, one context */
 #define HDXSRTP_B_GCM128	7
 #define HDXSRTP_B_GCM256	8
-#define HDXSRTP_B_GCM128_64	9	/* protect GCM-128, 64 contexts in turn (the caches) */
+#define HDXSRTP_B_GCM128_64	9	/* protect GCM-128, all the HDXSRTP_NCTX contexts in turn (the caches) */
 #define HDXSRTP_B_CM80_64	10
 #define HDXSRTP_B_KDF		11	/* CTX_LOAD of a GCM-128 context */
 #define HDXSRTP_NBENCH		16
@@ -253,10 +260,10 @@ struct hdxsrtp_ctl {
 	/* 0x100 */
 	struct hdxsrtp_in in[HDXSRTP_NIN];		/* 0x0100..0x08ff */
 	unsigned int o_addr[HDXSRTP_NOUT];		/* 0x0900..0x10ff */
-	struct hdxsrtp_cparm cparm[HDXSRTP_NCTX];	/* 0x1100..0x30ff */
-	struct hdxsrtp_cstat cstat[HDXSRTP_NCTX];	/* 0x3100..0x34ff */
-	struct hdxsrtp_ocfg ocfg[HDXSRTP_NOPUS];	/* v2: 0x3500..0x36ff */
-	struct hdxsrtp_ostat ostat[HDXSRTP_NOPUS];	/* v2: 0x3700..0x37ff */
+	struct hdxsrtp_cparm cparm[HDXSRTP_NCTX];	/* 0x1100..0x38ff (v1: 64 up to 0x30ff) */
+	struct hdxsrtp_cstat cstat[HDXSRTP_NCTX];	/* 0x3900..0x3dff */
+	struct hdxsrtp_ocfg ocfg[HDXSRTP_NOPUS];	/* v2: 0x3e00..0x3fff */
+	struct hdxsrtp_ostat ostat[HDXSRTP_NOPUS];	/* v2: 0x4000..0x40ff */
 };
 
 #define HDXSRTP_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxsrtp_ctl, f))

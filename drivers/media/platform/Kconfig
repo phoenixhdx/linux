@@ -59,6 +59,17 @@ config VIDEO_HDX_DM642_CAM
 	  when it starts (STREAMON) and gives it back when it stops; when
 	  there is no free DSP the start fails with EBUSY.
 
+config VIDEO_HDX_DM642_SRTP
+	tristate "Polycom HDX SRTP engine on a DM642 DSP"
+	depends on PCI
+	depends on DM642_REMOTEPROC && VIDEO_TI_DM642_LINK
+	help
+	  /dev/hdx-srtp: the SRTP engine firmware (hdx/dm642-srtp.out) on a
+	  free DM642 of a Polycom HDX encrypts the WebRTC media of many
+	  viewers (AES-GCM, AES-CM + HMAC-SHA1) and writes the packets in the
+	  memory of the host; the daemon hdx-srtpd sends them.  The DSP is
+	  taken on the first open and given back on the last close.
+
 config VIDEO_HDX_DM6467_ENC
 	tristate "Polycom HDX H.264 encoders of the DM6467 (V4L2 capture)"
 	depends on V4L_PLATFORM_DRIVERS

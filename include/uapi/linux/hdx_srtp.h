@@ -1,0 +1,80 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/*
+ * The ABI of /dev/hdx-srtp: the SRTP engine of a DM642 of the Polycom HDX
+ * (driver hdx-dm642-srtp, firmware hdx/dm642-srtp.out, daemon hdx-srtpd).
+ * Doc: docs/hdx-fisico/diseno-drivers/41-motor-srtp-dm642.md.
+ *
+ * open() takes the DM642 and boots the engine (EBUSY if the DSP runs
+ * something else, or the device is already open); the last close() stops it
+ * and gives the DSP back with its previous firmware.
+ *
+ * mmap(0, HDX_SRTP_INFO.map_size) maps, in this order:
+ *   in_bufs input buffers of slot_size bytes (RTP in clear, written by the
+ *     process and queued with HDX_SRTP_IOC_QUEUE by index);
+ *   out_slots output slots of slot_size bytes (written by the DSP: a 16-byte
+ *     head, struct hdxsrtp_ohdr of hdx-dm642-srtp-proto.h, little-endian, and
+ *     the SRTP packet at +16), in the ring order of the DSP;
+ *   one page with struct hdxsrtp_stat (little-endian): o_head, i_tail.
+ * The process reads o_head from the stat page, consumes the slots from its
+ * o_tail and returns them with HDX_SRTP_IOC_RETURN.
+ */
+#ifndef _UAPI_LINUX_HDX_SRTP_H
+#define _UAPI_LINUX_HDX_SRTP_H
+
+#include <linux/types.h>
+#ifdef __KERNEL__
+#include <linux/ioctl.h>
+#else
+#include <sys/ioctl.h>
+#endif
+
+struct hdx_srtp_info {
+	__u32 slot_size;
+	__u32 in_bufs;
+	__u32 out_slots;
+	__u32 in_off;		/* mmap offsets */
+	__u32 out_off;
+	__u32 stat_off;
+	__u32 map_size;
+	__u32 nctx;		/* contexts of the engine */
+	__u32 in_ring;		/* entries of the input ring */
+	__u32 fw_version;
+	__u32 rsvd[6];
+};
+
+/* a context: the 32 words of struct hdxsrtp_cparm, in host order (key/salt/ext packed LE) */
+struct hdx_srtp_ctx {
+	__u32 idx;
+	__u32 cparm[32];
+};
+
+struct hdx_srtp_ent {
+	__u32 buf;		/* index of the input buffer */
+	__u32 len;
+	__u32 ctx_lo;
+	__u32 ctx_hi;
+	__u32 cookie;
+	__u32 type;		/* HDXSRTP_JOB_* (0 = SRTP) */
+	__u32 ctx_x;		/* contexts 64..95 */
+	__u32 rsvd;
+};
+
+#define HDX_SRTP_QMAX	16
+struct hdx_srtp_queue {
+	__u32 n;		/* in: entries; out: entries queued (the ring may be full) */
+	__u32 rsvd;
+	struct hdx_srtp_ent e[HDX_SRTP_QMAX];
+};
+
+struct hdx_srtp_stats {
+	__u32 w[24];		/* words 0x000..0x05f of the control block (state, counters) */
+};
+
+#define HDX_SRTP_IOC_MAGIC	'S'
+#define HDX_SRTP_IOC_INFO	_IOR(HDX_SRTP_IOC_MAGIC, 0, struct hdx_srtp_info)
+#define HDX_SRTP_IOC_CTX	_IOW(HDX_SRTP_IOC_MAGIC, 1, struct hdx_srtp_ctx)
+#define HDX_SRTP_IOC_QUEUE	_IOWR(HDX_SRTP_IOC_MAGIC, 2, struct hdx_srtp_queue)
+#define HDX_SRTP_IOC_RETURN	_IOW(HDX_SRTP_IOC_MAGIC, 3, __u32)
+#define HDX_SRTP_IOC_STATS	_IOR(HDX_SRTP_IOC_MAGIC, 4, struct hdx_srtp_stats)
+
+#endif
