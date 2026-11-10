@@ -65,7 +65,7 @@
 
 #define HDXSRTP_CTL_ADDR	0x87FE0000u	/* DSP address of the block */
 #define HDXSRTP_MAGIC		0x50545253u	/* "SRTP" */
-#define HDXSRTP_VERSION		2u	/* 2: cparm.pt/abs_off/ext_len/ext[], Opus jobs (DESIGN) */
+#define HDXSRTP_VERSION		3u	/* 2: cparm.pt/abs_off/ext_len/ext[], Opus jobs (DESIGN); 3: the status only by PCI master (hdxsrtp_stat) */
 
 #define HDXSRTP_NCTX		80		/* contexts (an SSRC of a viewer): 40 viewers x video + audio */
 #define HDXSRTP_NIN		64		/* input ring */
@@ -80,7 +80,7 @@
 #define HDXSRTP_ST_ERROR	3
 
 /* cmd */
-#define HDXSRTP_CMD_NONE	0
+#define HDXSRTP_CMD_NONE	0	/* only the ack (the hello) */
 #define HDXSRTP_CMD_START	1	/* i_tail = o_head = 0, reads o_nslots/o_addr/stat_addr */
 #define HDXSRTP_CMD_STOP	2
 #define HDXSRTP_CMD_CTX_LOAD	3	/* cmd_arg = context index */
@@ -198,13 +198,41 @@ struct hdxsrtp_ohdr {
 	unsigned int cookie;		/* from the input entry */
 };
 
-/* the status the DSP writes at stat_addr (in the host) after each input entry */
+/*
+ * v2.1: the status the DSP writes with its PCI master at stat_addr (in the host): after each
+ * input entry, after each command (with cmd_ack) and about once a second.  THE HOST NEVER READS
+ * THE MEMORY OF THE DSP WHILE IT WORKS (guía de depuración, trampa 12: reads of the BAR0 window
+ * are the main suspect of hangs of the PPC): it only writes the control block (posted writes) and
+ * reads this copy in its own memory.  The host gives HDXSRTP_STAT_SIZE bytes: this struct, and
+ * the bench[] results at +64 (written after CMD_BENCH).
+ *
+ * Commands: the host writes stat_addr (once per session), then cmd, cmd_arg and cmd_seq (its own
+ * counter, starting at a random value); the DSP answers in hdxsrtp_stat.cmd_ack.  The first
+ * command after a boot may be lost (the DSP takes cmd_seq as "seen" when it starts): the host
+ * repeats CMD_NONE until it sees the ack (the "hello"), then it knows magic/version/state.
+ * The DSP writes nothing in the host before it has executed a command of this session.
+ */
 struct hdxsrtp_stat {
 	unsigned int o_head;
 	unsigned int i_tail;
 	unsigned int busy_ticks;	/* timer ticks (CPU/8) spent processing, cumulative */
 	unsigned int heartbeat;
-};
+	unsigned int magic;		/* v2.1: HDXSRTP_MAGIC */
+	unsigned int version;
+	unsigned int state;
+	unsigned int err;
+	unsigned int cmd_ack;
+	unsigned int caps;
+	unsigned int st_in;
+	unsigned int st_out;
+	unsigned int st_bad;
+	unsigned int st_oful;
+	unsigned int st_xfer_err;
+	unsigned int fw_build;
+};					/* 0x40 bytes */
+
+#define HDXSRTP_STAT_SIZE	0x80	/* hdxsrtp_stat + bench[16] */
+#define HDXSRTP_STAT_BENCH	0x40	/* offset of bench[] in the host copy */
 
 /* bench[]: CPU cycles (timer ticks x 8) per operation, averaged over cmd_arg iterations */
 #define HDXSRTP_B_AES128	0	/* one AES-128 block */

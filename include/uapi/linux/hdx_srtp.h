@@ -67,7 +67,7 @@ struct hdx_srtp_queue {
 };
 
 struct hdx_srtp_stats {
-	__u32 w[24];		/* words 0x000..0x05f of the control block (state, counters) */
+	__u32 w[24];		/* struct hdxsrtp_stat (the copy the DSP writes in the host), then 0 */
 };
 
 #define HDX_SRTP_IOC_MAGIC	'S'

@@ -24,6 +24,7 @@
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/random.h>
 #include <linux/mutex.h>
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/dm642.h>
@@ -73,15 +74,11 @@ static struct {
 
 /* ------------------------------------------------------------------ */
 
-static int ctl_rd(u32 off, u32 *v)
-{
-	__le32 le;
-	int ret = dm642_rproc_mem_read(S.rproc, HDXSRTP_CTL_ADDR + off, &le, 4);
-
-	*v = le32_to_cpu(le);
-	return ret;
-}
-
+/*
+ * The host only WRITES the control block in the memory of the DSP (posted writes through the BAR0
+ * window); it never reads it while the DSP works (guía de depuración, trampa 12).  The DSP
+ * answers by its PCI master in the status page of the host (struct hdxsrtp_stat).
+ */
 static int ctl_wr(u32 off, u32 v)
 {
 	__le32 le = cpu_to_le32(v);
@@ -89,30 +86,41 @@ static int ctl_wr(u32 off, u32 v)
 	return dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + off, &le, 4);
 }
 
-static int ctl_wait(u32 off, u32 want, unsigned int ms)
-{
-	u32 v = ~want;
+static struct hdxsrtp_stat *stat_page(void);
 
+static u32 st_rd(unsigned int word)
+{
+	rmb();
+	return le32_to_cpu(READ_ONCE(((__le32 *)stat_page())[word]));
+}
+
+#define ST(f)	st_rd(offsetof(struct hdxsrtp_stat, f) / 4)
+
+static int command(u32 cmd, u32 arg, unsigned int ms)
+{
+	u32 seq = ++S.cmd_seq;
+
+	ctl_wr(HDXSRTP_OFF(cmd), cmd);
+	ctl_wr(HDXSRTP_OFF(cmd_arg), arg);
+	ctl_wr(HDXSRTP_OFF(cmd_seq), seq);
 	while (ms) {
-		if (!ctl_rd(off, &v) && v == want)
+		if (ST(cmd_ack) == seq)
 			return 0;
 		usleep_range(500, 1000);
-		ms = ms > 1 ? ms - 1 : 0;
+		ms--;
 	}
 	return -ETIMEDOUT;
 }
 
-static int command(u32 cmd, u32 arg, unsigned int ms)
+/* the first command after a boot may be taken as already seen: repeat CMD_NONE until the ack */
+static int hello(void)
 {
-	u32 seq;
+	int k;
 
-	if (ctl_rd(HDXSRTP_OFF(cmd_ack), &seq))
-		return -EIO;
-	seq++;
-	ctl_wr(HDXSRTP_OFF(cmd), cmd);
-	ctl_wr(HDXSRTP_OFF(cmd_arg), arg);
-	ctl_wr(HDXSRTP_OFF(cmd_seq), seq);
-	return ctl_wait(HDXSRTP_OFF(cmd_ack), seq, ms);
+	for (k = 0; k < 50; k++)
+		if (!command(HDXSRTP_CMD_NONE, 0, 20))
+			return 0;
+	return -ETIMEDOUT;
 }
 
 /* buffer i of the whole area (input buffers first, then output slots) */
@@ -180,7 +188,6 @@ static int engine_start(void)
 {
 	struct rproc *r;
 	unsigned int i;
-	u32 v;
 	int ret;
 
 	r = dm642_rproc_get(dsp);
@@ -203,8 +210,9 @@ static int engine_start(void)
 		dev_err(S.dma, DRV_NAME ": DM642 #%d: the engine did not boot (%d)\n", dsp, ret);
 		goto err_mem;
 	}
-	if (ctl_wait(HDXSRTP_OFF(magic), HDXSRTP_MAGIC, 3000) ||
-	    ctl_wait(HDXSRTP_OFF(state), HDXSRTP_ST_IDLE, 3000)) {
+	S.cmd_seq = get_random_u32();
+	ctl_wr(HDXSRTP_OFF(stat_addr), S.ch[S.nch - 1].bus);
+	if (hello() || ST(magic) != HDXSRTP_MAGIC || ST(version) < 3 || ST(state) != HDXSRTP_ST_IDLE) {
 		dev_err(S.dma, DRV_NAME ": DM642 #%d: not an SRTP engine firmware\n", dsp);
 		ret = -ENODEV;
 		goto err_boot;
@@ -214,10 +222,9 @@ static int engine_start(void)
 	ctl_wr(HDXSRTP_OFF(o_nslots), S.nout);
 	ctl_wr(HDXSRTP_OFF(o_tail), 0);
 	ctl_wr(HDXSRTP_OFF(i_head), 0);
-	ctl_wr(HDXSRTP_OFF(stat_addr), S.ch[S.nch - 1].bus);
 	S.i_head = 0;
 	ret = command(HDXSRTP_CMD_START, 0, 1000);
-	if (!ret && (ctl_rd(HDXSRTP_OFF(state), &v) || v != HDXSRTP_ST_RUNNING))
+	if (!ret && ST(state) != HDXSRTP_ST_RUNNING)
 		ret = -EIO;
 	if (ret) {
 		dev_err(S.dma, DRV_NAME ": DM642 #%d: START failed (%d)\n", dsp, ret);
@@ -338,10 +345,7 @@ static long srtp_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			.stat_off = (S.nch - 1) * CHUNK, .map_size = S.nch * CHUNK,
 			.nctx = HDXSRTP_NCTX, .in_ring = HDXSRTP_NIN,
 		};
-		u32 v;
-
-		if (!ctl_rd(HDXSRTP_OFF(version), &v))
-			in.fw_version = v;
+		in.fw_version = ST(version);
 		if (copy_to_user(u, &in, sizeof(in)))
 			ret = -EFAULT;
 		break;
@@ -389,13 +393,12 @@ static long srtp_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	}
 	case HDX_SRTP_IOC_STATS: {
 		struct hdx_srtp_stats s;
-		__le32 w[24];
 		unsigned int i;
 
-		ret = dm642_rproc_mem_read(S.rproc, HDXSRTP_CTL_ADDR, w, sizeof(w));
-		for (i = 0; i < 24; i++)
-			s.w[i] = le32_to_cpu(w[i]);
-		if (!ret && copy_to_user(u, &s, sizeof(s)))
+		memset(&s, 0, sizeof(s));
+		for (i = 0; i < sizeof(struct hdxsrtp_stat) / 4; i++)
+			s.w[i] = st_rd(i);		/* the copy the DSP keeps in the host */
+		if (copy_to_user(u, &s, sizeof(s)))
 			ret = -EFAULT;
 		break;
 	}
