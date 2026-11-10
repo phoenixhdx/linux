@@ -236,6 +236,8 @@ struct enc_chip {
 	u32 tagbase;
 	atomic_t tagseq;
 	bool broken;			/* an RPC was not answered */
+	bool building;			/* a chain is being built: each RPC to the log */
+	u32 dbuf_owner;			/* the encoder the dbufs were asked for */
 
 	/* the host pool (ProxyAllocMem): its pieces, the pages numbered across them */
 	struct {
@@ -392,7 +394,7 @@ static int chip_rpc(struct enc_chip *c, const char *func, u32 h, char *out, size
 	c->rpc_tag = tag;
 	c->rpc_done = false;
 	spin_unlock(&c->lock);
-	if (debug & 1)
+	if ((debug & 1) || c->building)	/* while building: where it stops, if it does */
 		pr_info(DRV_NAME ": #%d -> %s\n", c->idx, m);
 	ret = dm6467_rproc_send(c->dm, m);
 	if (!ret) {
@@ -1430,7 +1432,7 @@ static int chain_teardown(struct enc_chip *c)
 			chk(c, &err, "ChangeState", s->vch2, "3");
 		if (k == 0)	/* the buffers of the DaVinci for ProxyReturnBuf */
 			for (i = 0; i < c->ndbuf; i++)
-				chk(c, &err, "ProxyFreeMem", c->remmsg, "%x", c->dbuf[i]);
+				chk(c, &err, "ProxyFreeMem", c->dbuf_owner, "%x", c->dbuf[i]);
 		chk(c, &err, "ProxyFreeMod", s->enc, "");
 		chk(c, &err, "ProxyFreeMod", s->img2, "");
 		if (s->vch2)
@@ -1498,6 +1500,7 @@ static int chain_capture(struct enc_chip *c, int *err, unsigned int vch_fps, uns
 	unsigned int w = c->src_w, h = c->src_h, hz = c->src_hz;
 	char f422[128], fnv[128];
 
+	c->building = true;
 	if (!c->remmsg)
 		c->remmsg = mk(c, err, "remmsg", COOKIE_REMMSG, c->proc);
 	c->vin = mk(c, err, "VideoInChannel", COOKIE_BASE + 1, 1);
@@ -1555,6 +1558,8 @@ static int chain_capture(struct enc_chip *c, int *err, unsigned int vch_fps, uns
 	return *err;
 }
 
+static void chain_dbufs(struct enc_chip *c, u32 h);
+
 /* An encoder branch: [VideoChannel[x00]] -> ImageProc[x01] -> H26xEncoder[x06] */
 static int chain_encoder(struct enc_chip *c, int *err, int k)
 {
@@ -1564,6 +1569,7 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	char fnv[128], fbs[128];
 	int smode;
 
+	c->building = true;
 	s->cookie = k ? COOKIE_UNPACK1 : COOKIE_UNPACK0;
 	/* the split chain goes without VideoChannel[100] (§8.35: no decimation) */
 	if (c->mode != MODE_SPLIT)
@@ -1629,6 +1635,9 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	}
 	if (!*err)
 		s->created = true;
+	/* the buffers of the DaVinci for ProxyReturnBuf, asked for by an encoder */
+	if (!*err && !c->ndbuf)
+		chain_dbufs(c, s->enc);
 	return *err;
 }
 
@@ -1649,6 +1658,7 @@ static void chain_dbufs(struct enc_chip *c, u32 h)
 	c->rpc_prio = 0;
 	spin_lock(&c->lock);
 	c->ndbuf = n;
+	c->dbuf_owner = h;
 	spin_unlock(&c->lock);
 	pr_info(DRV_NAME ": DM6467 #%d: %u buffers of the DaVinci for ProxyReturnBuf\n", c->idx, n);
 }
@@ -1786,8 +1796,6 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 	chain_encoder(c, &err, 0);
 	if (second == 1 && k == 1)
 		chain_encoder(c, &err, 1);
-	if (!err)
-		chain_dbufs(c, c->remmsg);	/* owned by the remmsg: survives the branches */
 	chain_open(c, &err, &logpos);
 	if (!err)
 		msleep(1000);
@@ -1889,8 +1897,6 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 		err = 0;
 		chain_capture(c, &err, 60, 4);
 		chain_encoder(c, &err, 0);
-		if (!err)
-			chain_dbufs(c, c->remmsg);	/* owned by the remmsg: survives the branches */
 		if (err) {
 			c->broken = true;
 			return err;
@@ -2066,6 +2072,7 @@ static int branch_teardown(struct enc_chip *c, int k)
 		return 0;
 	if (s->owner)
 		return -EBUSY;
+	c->building = true;
 	pr_info(DRV_NAME ": DM6467 #%d: encoder %d (%ux%u) taken apart\n", c->idx,
 		k ? 206 : 106, s->w, s->h);
 	chk(c, &err, "DeleteOutput", c->vch, "%x %u", s->vch2 ?: s->img2, c->proc);
@@ -2078,10 +2085,23 @@ static int branch_teardown(struct enc_chip *c, int k)
 		chk(c, &err, "ChangeState", s->vch2, "3");
 	chk(c, &err, "ChangeState", s->img2, "3");
 	chk(c, &err, "ChangeState", s->enc, "3");
+	if (s->enc == c->dbuf_owner) {
+		/* its buffers for ProxyReturnBuf go with it; the other encoder asks again */
+		unsigned int i, n = c->ndbuf;
+
+		spin_lock(&c->lock);
+		c->ndbuf = 0;
+		spin_unlock(&c->lock);
+		for (i = 0; i < n; i++)
+			chk(c, &err, "ProxyFreeMem", s->enc, "%x", c->dbuf[i]);
+		c->dbuf_owner = 0;
+	}
 	chk(c, &err, "ProxyFreeMod", s->enc, "");
 	chk(c, &err, "ProxyFreeMod", s->img2, "");
 	if (s->vch2)
 		chk(c, &err, "ProxyFreeMod", s->vch2, "");
+	if (!err && c->slot[!k].created && !c->ndbuf)
+		chain_dbufs(c, c->slot[!k].enc);
 	s->created = false;
 	s->paused = false;
 	s->vch2 = s->img2 = s->enc = 0;
@@ -2128,6 +2148,7 @@ static int slot_start(struct enc_node *n, struct enc_chip *c, int k, unsigned in
 		err = branch_resume(c, k);
 	if (err)
 		return err;
+	c->building = false;
 	n->skip = resumed ? resume_skip : 0;	/* the IDR comes after the burst */
 	n->skipped = n->calm = 0;
 	n->fps = fps;
@@ -2265,6 +2286,7 @@ static int enc_take_unit(struct enc_node *n)
 		spin_unlock(&enc_pair.lock);
 		c0->users++;
 		c1->users++;
+		c0->building = c1->building = false;
 		if (!n->skip)
 			pair_fast_update(0);
 		dev_info(&n->vdev.dev, "streaming H.264 %ux%u@%u on the pair #0+#1 (split)\n",

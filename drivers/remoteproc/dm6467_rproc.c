@@ -142,6 +142,10 @@ module_param(rx_pool2_kb, uint, 0444);
 MODULE_PARM_DESC(rx_pool2_kb, "KiB of a second piece of pool for the in-kernel client");
 MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the host's log");
 
+static bool park_on_remove = true;
+module_param(park_on_remove, bool, 0644);
+MODULE_PARM_DESC(park_on_remove, "reset a DM6467 (with the rule) when the driver lets it go, and leave it waiting for a host");
+
 static unsigned int poll_ms = 20;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "how often the IPC rings are looked at, in milliseconds");
@@ -2374,10 +2378,18 @@ static void dm6467_remove(struct pci_dev *pdev)
 	d->running = false;
 	cancel_delayed_work_sync(&d->work);
 	/*
-	 * The DM6467 may still write into the host buffers (printf, rings):
-	 * they are devres-managed and freed after this, which is only safe
-	 * because the module is not meant to be unloaded while it runs.
+	 * A running DM6467 keeps writing into the host buffers (printf, rings),
+	 * which are devres-managed and freed after this: it is parked instead,
+	 * reset (with the rule) and left waiting for a host in its boot ROM
+	 * (BOOTSTAT 0), so that the next driver boots it without a reset of its
+	 * own (e.g. the one of the initrd, which has no fencing).
 	 */
+	if (park_on_remove && d->started && !d->ti) {
+		if (dm6467_hw_reset(d))
+			dev_err(&pdev->dev, "could not be parked: it keeps running\n");
+		else
+			dev_info(&pdev->dev, "parked (reset, waiting for a host)\n");
+	}
 }
 
 static const struct pci_device_id dm6467_ids[] = {
