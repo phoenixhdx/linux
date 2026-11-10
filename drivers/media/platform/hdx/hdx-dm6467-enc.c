@@ -463,6 +463,45 @@ static u32 mk(struct enc_chip *c, int *err, const char *name, u32 cookie, int in
 	return *err ? 0 : h;
 }
 
+/*
+ * A module of armavc closed and freed as the factory does (doc 23 §8 F,
+ * doc 24 §8 C): ChangeState 3 (Closing) already sent; wait until GetState
+ * says Closed (0), then Exit, then ProxyFreeMod.  Freeing it while it was
+ * still closing left armavc without answer to the next Init (§12).
+ */
+static void mod_free(struct enc_chip *c, int *err, u32 h)
+{
+	char out[32];
+	int i, a = -1, b = -1, st = -1;
+
+	if (*err || !h)
+		return;
+	for (i = 0; i < 40; i++) {	/* up to 2 s */
+		if (chip_rpc(c, "GetState", h, out, sizeof(out), "%s", "")) {
+			*err = -EIO;
+			return;
+		}
+		/* "<err> <state>" or "<state>" */
+		switch (sscanf(out, "%d %d", &a, &b)) {
+		case 2:
+			st = a < 0 ? -1 : b;
+			break;
+		case 1:
+			st = a;
+			break;
+		default:
+			st = -1;
+		}
+		if (!st)
+			break;
+		msleep(50);
+	}
+	if (st)
+		pr_warn(DRV_NAME ": #%d: module %x not Closed (GetState \"%s\")\n", c->idx, h, out);
+	chk(c, err, "Exit", h, "%s", "");
+	chk(c, err, "ProxyFreeMod", h, "%s", "");
+}
+
 /* ------------------------------------------------------------------ */
 /* the host pool                                                       */
 
@@ -1433,10 +1472,10 @@ static int chain_teardown(struct enc_chip *c)
 		if (k == 0)	/* the buffers of the DaVinci for ProxyReturnBuf */
 			for (i = 0; i < c->ndbuf; i++)
 				chk(c, &err, "ProxyFreeMem", c->dbuf_owner, "%x", c->dbuf[i]);
-		chk(c, &err, "ProxyFreeMod", s->enc, "");
-		chk(c, &err, "ProxyFreeMod", s->img2, "");
+		mod_free(c, &err, s->enc);
+		mod_free(c, &err, s->img2);
 		if (s->vch2)
-			chk(c, &err, "ProxyFreeMod", s->vch2, "");
+			mod_free(c, &err, s->vch2);
 	}
 	chk(c, &err, "DeleteOutput", c->img, "%x %u", c->vch, c->proc);
 	chk(c, &err, "DeleteOutput", c->fc, "%x %u", c->img, c->proc);
@@ -1445,10 +1484,10 @@ static int chain_teardown(struct enc_chip *c)
 	chk(c, &err, "ChangeState", c->fc, "3");
 	chk(c, &err, "ChangeState", c->img, "3");
 	chk(c, &err, "ChangeState", c->vch, "3");
-	chk(c, &err, "ProxyFreeMod", c->vch, "");
-	chk(c, &err, "ProxyFreeMod", c->img, "");
-	chk(c, &err, "ProxyFreeMod", c->fc, "");
-	chk(c, &err, "ProxyFreeMod", c->vin, "");
+	mod_free(c, &err, c->vch);
+	mod_free(c, &err, c->img);
+	mod_free(c, &err, c->fc);
+	mod_free(c, &err, c->vin);
 	if (err) {
 		pr_err(DRV_NAME ": DM6467 #%d: the teardown failed (%d): it will be reset\n",
 			c->idx, err);
@@ -2096,10 +2135,10 @@ static int branch_teardown(struct enc_chip *c, int k)
 			chk(c, &err, "ProxyFreeMem", s->enc, "%x", c->dbuf[i]);
 		c->dbuf_owner = 0;
 	}
-	chk(c, &err, "ProxyFreeMod", s->enc, "");
-	chk(c, &err, "ProxyFreeMod", s->img2, "");
+	mod_free(c, &err, s->enc);
+	mod_free(c, &err, s->img2);
 	if (s->vch2)
-		chk(c, &err, "ProxyFreeMod", s->vch2, "");
+		mod_free(c, &err, s->vch2);
 	if (!err && c->slot[!k].created && !c->ndbuf)
 		chain_dbufs(c, c->slot[!k].enc);
 	s->created = false;
