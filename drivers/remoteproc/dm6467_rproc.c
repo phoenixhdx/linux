@@ -34,6 +34,20 @@
  * (poll() says EPOLLPRI when there is one).  The DaVinci's printf output is
  * kept in the "log" file of its remoteproc debugfs directory.
  *
+ * The same IPC is offered to other kernel drivers (include/linux/remoteproc/
+ * dm6467.h, e.g. the H.264 encoder as a V4L2 device, hdx-dm6467-enc): one
+ * in-kernel client per DM6467 gets every control message and every record
+ * of the data ring by callback, sends messages, places data buffers and owns
+ * the host pool while it is attached (then /dev/dhdN keeps its messages but
+ * not the pool nor the data ring).
+ *
+ * The DM6467 has no reset line from the host, but its watchdog can do a Max
+ * Reset (catálogo 21 §8.28, tools/dhd-boot/dm6467-reset2.sh): when a
+ * DM6467 that was already released is booted again (rproc stop + start,
+ * dm6467_rproc_reboot(), or a probe after the driver was reloaded) the
+ * driver resets it that way first, restores its PCI configuration, and
+ * boots it from scratch.
+ *
  * A DM6467 can instead run TI's standard stack (the "ti" stack, selected
  * with stack=<polycom|ti>,... per DM6467 or with a firmware name under
  * ti-dm6467/): the same UBL, then TI's PCI U-Boot, which runs the script at
@@ -117,6 +131,14 @@ module_param(rx_pool_kb, uint, 0444);
 MODULE_PARM_DESC(rx_pool_kb, "KiB of host memory for the buffers the DaVinci sends to the host");
 MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the host's log");
 
+static unsigned int poll_ms = 20;
+module_param(poll_ms, uint, 0644);
+MODULE_PARM_DESC(poll_ms, "how often the IPC rings are looked at, in milliseconds");
+
+static unsigned int client_poll_ms = 4;
+module_param(client_poll_ms, uint, 0644);
+MODULE_PARM_DESC(client_poll_ms, "the same while an in-kernel client is attached (the encoder)");
+
 #define DM_FW_UBL		"polycom/ubl675.bin"
 #define DM_FW_UBOOT		"polycom/dhd_uboot"
 #define DM_FW_KERNEL		"polycom/dhd_uimage675"
@@ -161,6 +183,21 @@ MODULE_PARM_DESC(rootfs, "root filesystem image of the Polycom stack (default: t
 #define DM_TI_MBOX_LOG		0x1000
 #define DM_TI_MAGIC		0x54584448	/* "HDXT" */
 #define DM_PCI_REGS		0x1A000		/* BAR2: 0x01C1A000 */
+
+/* the Max Reset by the watchdog (Timer 2, 0x01C21C00; SPRUEQ5) */
+#define DM_WDT_PAGE		0x21000		/* BAR2: 0x01C21000 */
+#define DM_WDT			0xC00
+#define DM_WDT_TIM12		0x10
+#define DM_WDT_TIM34		0x14
+#define DM_WDT_PRD12		0x18
+#define DM_WDT_PRD34		0x1C
+#define DM_WDT_TCR		0x20
+#define DM_WDT_TGCR		0x24
+#define DM_WDT_WDTCR		0x28
+#define DM_BOOTSTAT_BC		BIT(0)		/* 0x01C40010: released by the host */
+/* the PCI module after a reset (dm6467-reset2.sh, the factory's values) */
+#define DM_PCISLVCNTL		0x180
+#define DM_PCIBAR0MSK		0x110
 
 /*
  * ti: the DaVinci kernel's console over PCI (hdx_pcicon, doc 33): the host
@@ -317,7 +354,19 @@ struct dm6467 {
 	struct mutex dvt_lock;
 	struct miscdevice dvt_misc;
 	char dvt_name[12];
+
+	/* the in-kernel client (dm6467_rproc_attach()) */
+	struct mutex kc_lock;		/* the client and its callbacks */
+	const struct dm6467_client_ops *kc_ops;
+	void *kc_priv;
+	unsigned int mods;		/* ProxyAllocMod sent since the last boot */
+	unsigned int boots;
+	void __iomem *wdt;		/* BAR2: the watchdog timer */
+	bool gone;			/* unbound: no more access to the BARs */
 };
+
+static DEFINE_MUTEX(dm6467_devs_lock);
+static struct dm6467 *dm6467_devs[DM_MAX];
 
 static void dm6467_dvt_publish(struct dm6467 *d, void __iomem *desc);
 
@@ -388,12 +437,127 @@ static bool dm6467_wants_ti(struct dm6467 *d)
 	return strstarts(d->rproc->firmware, DM_TI_PREFIX);
 }
 
+/*
+ * The Max Reset of a DM6467 that is running, without removing its PCI
+ * device: what tools/dhd-boot/dm6467-reset2.sh does from user space
+ * (catálogo 21 §8.28), step by step, with the same values.
+ *   1. the configuration is saved;
+ *   2. bus master off (memory decode on) and the watchdog (Timer 2) armed
+ *      and fed a wrong key: the Max Reset;
+ *   3. wait only through the configuration space: right after the reset
+ *      the DaVinci clears its BARs and its command register (BOOTCFG mode 2,
+ *      no EEPROM: it never answers "retry");
+ *   4. the BARs and the command back by configuration, then through BAR2
+ *      the factory's PCISLVCNTL and BAR masks, then the BARs again.
+ * Each step goes to the kernel log ("dmreset:"), which reaches the PC by
+ * netconsole: if the PPC hangs, the last line says on which access.
+ */
+static DEFINE_MUTEX(dm6467_reset_lock);	/* one reset at a time on the bus */
+
+static int dm6467_hw_reset(struct dm6467 *d)
+{
+	static const u32 masks[] = {
+		0xffff8000, 0xffff8000, 0xffc00000, 0xfffe0008, 0xf0000008, 0x00000000,
+	};
+	struct pci_dev *p = d->pdev;
+	struct device *dev = &p->dev;
+	u32 bar[5], cl, id = 0, cmd = 0, b4 = 0;
+	int i;
+
+	if (!d->wdt)
+		return -ENODEV;
+	mutex_lock(&dm6467_reset_lock);
+	for (i = 0; i < 5; i++)
+		pci_read_config_dword(p, PCI_BASE_ADDRESS_0 + 4 * i, &bar[i]);
+	pci_read_config_dword(p, PCI_CACHE_LINE_SIZE, &cl);
+	dev_info(dev, "dmreset: 1/4 BAR0..4 %08x %08x %08x %08x %08x, 0x0c %08x\n",
+		 bar[0], bar[1], bar[2], bar[3], bar[4], cl);
+
+	dev_info(dev, "dmreset: 2/4 bus master off, Max Reset by the watchdog\n");
+	pci_write_config_dword(p, PCI_COMMAND, PCI_COMMAND_MEMORY);
+	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TCR);
+	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TGCR);
+	iowrite32(0xb, d->wdt + DM_WDT + DM_WDT_TGCR);	/* watchdog, out of reset */
+	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TIM12);
+	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TIM34);
+	iowrite32(0, d->wdt + DM_WDT + DM_WDT_PRD12);
+	iowrite32(0, d->wdt + DM_WDT + DM_WDT_PRD34);
+	iowrite32(0xa5c64000, d->wdt + DM_WDT + DM_WDT_WDTCR);
+	iowrite32(0xda7e4000, d->wdt + DM_WDT + DM_WDT_WDTCR);
+	iowrite32(0x00004000, d->wdt + DM_WDT + DM_WDT_WDTCR);	/* a wrong key: reset */
+
+	for (i = 0; i < 50; i++) {
+		msleep(200);
+		pci_read_config_dword(p, PCI_VENDOR_ID, &id);
+		pci_read_config_dword(p, PCI_COMMAND, &cmd);
+		pci_read_config_dword(p, PCI_BASE_ADDRESS_4, &b4);
+		if (id == 0xb002104c && (b4 != bar[4] || cmd != PCI_COMMAND_MEMORY))
+			break;
+	}
+	dev_info(dev, "dmreset: 3/4 after ~%d ms: id %08x cmd %08x BAR4 %08x\n",
+		 i * 200, id, cmd, b4);
+	msleep(1000);
+
+	dev_info(dev, "dmreset: 4/4 BARs and command back, PCI module through BAR2\n");
+	pci_write_config_dword(p, PCI_CACHE_LINE_SIZE, cl);
+	for (i = 0; i < 5; i++)
+		pci_write_config_dword(p, PCI_BASE_ADDRESS_0 + 4 * i, bar[i]);
+	/* BAR5 inside the reservation of BAR4, as the script */
+	pci_write_config_dword(p, PCI_BASE_ADDRESS_5, bar[4] + 0x08000000);
+	pci_write_config_dword(p, PCI_COMMAND, PCI_COMMAND_MEMORY);
+	iowrite32(0x001f0001, d->pci_regs + DM_PCISLVCNTL);
+	for (i = 0; i < ARRAY_SIZE(masks); i++)
+		iowrite32(masks[i], d->pci_regs + DM_PCIBAR0MSK + 4 * i);
+	for (i = 0; i < 5; i++)
+		pci_write_config_dword(p, PCI_BASE_ADDRESS_0 + 4 * i, bar[i]);
+	pci_write_config_dword(p, PCI_BASE_ADDRESS_5, 0);
+	pci_write_config_dword(p, PCI_COMMAND, PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+	pci_read_config_dword(p, PCI_COMMAND, &cmd);
+	dev_info(dev, "dmreset: done, cmd %08x, BOOTSTAT %08x\n", cmd,
+		 ioread32(d->bootcmplt + DM_BOOTCMPLT_REG));
+	mutex_unlock(&dm6467_reset_lock);
+	return 0;
+}
+
+/* What the host keeps of the IPC of the previous boot: forget it */
+static void dm6467_forget_ipc(struct dm6467 *d)
+{
+	struct dm6467_client *c;
+	unsigned long flags;
+
+	mutex_lock(&d->tx_lock);
+	if (d->dctl)
+		pci_iounmap(d->pdev, d->dctl);
+	if (d->ddata)
+		pci_iounmap(d->pdev, d->ddata);
+	d->dctl = NULL;
+	d->ddata = NULL;
+	d->dctl_wr = 0;
+	d->ddata_wr = 0;
+	d->mods = 0;
+	mutex_unlock(&d->tx_lock);
+	spin_lock_irqsave(&d->rxq_lock, flags);
+	d->rxdata_head = d->rxdata_tail = 0;
+	list_for_each_entry(c, &d->clients, node)
+		c->head = c->tail = 0;
+	spin_unlock_irqrestore(&d->rxq_lock, flags);
+	d->prd = 0;
+}
+
 /* The UBL into the ARM RAM and the first release: the UBL brings up the DDR. */
 static int dm6467_release_ubl(struct dm6467 *d, const struct firmware *fw)
 {
-	if (d->started) {
-		dev_err(&d->pdev->dev, "the DM6467 cannot be reset from the host: power-cycle the HDX\n");
-		return -EBUSY;
+	u32 bootstat = ioread32(d->bootcmplt + DM_BOOTCMPLT_REG);
+
+	if (d->started || (bootstat & DM_BOOTSTAT_BC)) {
+		/* released before (by us or by a previous load of the driver) */
+		dev_info(&d->pdev->dev, "already released (BOOTSTAT %08x): Max Reset first\n",
+			 bootstat);
+		if (dm6467_hw_reset(d))
+			return -EBUSY;
+		d->started = false;
+		d->ddr_up = false;
+		dm6467_forget_ipc(d);
 	}
 	if (fw->size > 0x8000 - DM_ARM_RAM_ENTRY)
 		return -EINVAL;
@@ -908,6 +1072,7 @@ static int dm6467_start(struct rproc *rproc)
 	}
 	iowrite32(2, d->ppc_info + 0x30);		/* host ready */
 	d->pbuf[1] = 0;
+	d->boots++;
 	d->running = true;
 	dev_info(&d->pdev->dev, "DM6467 running (handshake after %d.%d s)\n", i / 10, i % 10);
 	schedule_delayed_work(&d->work, 0);
@@ -922,7 +1087,10 @@ static int dm6467_stop(struct rproc *rproc)
 	dm6467_del_link(d);
 	d->running = false;
 	cancel_delayed_work_sync(&d->work);
-	dev_warn(&d->pdev->dev, "the DM6467 keeps running until the HDX is power-cycled\n");
+	/* nothing goes to its rings any more (it may be reset next) */
+	if (!d->ti)
+		dm6467_forget_ipc(d);
+	dev_info(&d->pdev->dev, "stopped: the DM6467 keeps running until it is booted again (Max Reset)\n");
 	return 0;
 }
 
@@ -956,6 +1124,7 @@ static void dm6467_rx_ctl(struct dm6467 *d)
 {
 	struct dm6467_client *c;
 	int guard = RB_ENTRIES;
+	char m[RB_CTL_SIZE - 4 + 1];
 
 	while (guard--) {
 		u8 *slot = d->hctl + RB_HDR + d->hctl_rd * RB_CTL_SIZE;
@@ -966,6 +1135,10 @@ static void dm6467_rx_ctl(struct dm6467 *d)
 			break;
 		rmb();
 		len = min_t(u32, len, RB_CTL_SIZE - 4);
+		if (d->kc_ops) {
+			memcpy(m, slot + 4, len);
+			m[len] = '\0';
+		}
 		spin_lock_irqsave(&d->rxq_lock, flags);
 		list_for_each_entry(c, &d->clients, node) {
 			if (c->head - c->tail < RXQ_LEN) {
@@ -982,6 +1155,9 @@ static void dm6467_rx_ctl(struct dm6467 *d)
 		WRITE_ONCE(*(__le32 *)slot, 0);
 		d->hctl_rd = (d->hctl_rd + 1) % RB_ENTRIES;
 		wake_up_interruptible(&d->rxq_wait);
+		/* the in-kernel client: after the slot is given back */
+		if (d->kc_ops && d->kc_ops->msg)
+			d->kc_ops->msg(d->kc_priv, m, strnlen(m, len));
 	}
 }
 
@@ -1003,6 +1179,16 @@ static void dm6467_rx_data(struct dm6467 *d)
 		if (!len)
 			break;
 		rmb();		/* the record after its length (written last) */
+		if (len == 8 && d->kc_ops) {
+			u32 phys = le32_to_cpu(*(__le32 *)(slot + 4));
+			u32 rlen = le32_to_cpu(*(__le32 *)(slot + 8));
+
+			WRITE_ONCE(*(__le32 *)slot, 0);
+			d->hdata_rd = (d->hdata_rd + 1) % RB_ENTRIES;
+			if (d->kc_ops->data)
+				d->kc_ops->data(d->kc_priv, phys, rlen);
+			continue;
+		}
 		if (len == 8) {
 			spin_lock_irqsave(&d->rxq_lock, flags);
 			if (d->rxdata_head - d->rxdata_tail < RXDATA_LEN) {
@@ -1031,6 +1217,7 @@ static void dm6467_rx_data(struct dm6467 *d)
 static void dm6467_poll(struct work_struct *w)
 {
 	struct dm6467 *d = container_of(to_delayed_work(w), struct dm6467, work);
+	unsigned int ms;
 
 	if (!d->running)
 		return;
@@ -1043,9 +1230,12 @@ static void dm6467_poll(struct work_struct *w)
 	}
 	dm6467_drain_printf(d);
 	dm6467_find_rings(d);
+	mutex_lock(&d->kc_lock);
 	dm6467_rx_ctl(d);
 	dm6467_rx_data(d);
-	schedule_delayed_work(&d->work, msecs_to_jiffies(20));
+	ms = d->kc_ops ? client_poll_ms : poll_ms;
+	mutex_unlock(&d->kc_lock);
+	schedule_delayed_work(&d->work, msecs_to_jiffies(ms ?: 1));
 }
 
 static void dm6467_doorbell(struct dm6467 *d)
@@ -1088,23 +1278,13 @@ static int dm6467_release(struct inode *inode, struct file *f)
 	return 0;
 }
 
-static ssize_t dm6467_write(struct file *f, const char __user *ubuf, size_t n, loff_t *off)
+/* One control message (len bytes with its NUL) into the DaVinci's ring */
+static int dm6467_send_msg(struct dm6467 *d, const char *msg, size_t len)
 {
-	struct dm6467 *d = dm_of_file(f);
-	char msg[RB_CTL_SIZE - 4];
 	void __iomem *slot;
-	size_t len;
-
-	if (!n || n > sizeof(msg) - 1)
-		return -EINVAL;
-	if (copy_from_user(msg, ubuf, n))
-		return -EFAULT;
-	len = n;
-	if (msg[len - 1] != '\0')
-		msg[len++] = '\0';
 
 	mutex_lock(&d->tx_lock);
-	if (!d->dctl) {
+	if (!d->dctl || d->gone) {
 		mutex_unlock(&d->tx_lock);
 		return -EAGAIN;
 	}
@@ -1114,8 +1294,69 @@ static ssize_t dm6467_write(struct file *f, const char __user *ubuf, size_t n, l
 	iowrite32(len, slot);
 	d->dctl_wr = (d->dctl_wr + 1) % RB_ENTRIES;
 	dm6467_doorbell(d);
+	/* a module created on the DaVinci: there is a chain nobody else knows */
+	if (strstr(msg, " CALL ProxyAllocMod "))
+		d->mods++;
 	mutex_unlock(&d->tx_lock);
-	return n;
+	return 0;
+}
+
+/*
+ * A data buffer for the DaVinci ("mode 2"): the bytes into its DDR at phys,
+ * then the record {phys, len} into its data ring.
+ */
+static int dm6467_send_data_buf(struct dm6467 *d, u32 phys, const void *buf, size_t len)
+{
+	void __iomem *dst, *slot;
+	__le32 rec[2];
+	u32 off = phys - DM_DDR_BASE;
+	int ret = 0;
+
+	if (phys < DM_DDR_BASE || !len || len > SZ_1M ||
+	    off + len > pci_resource_len(d->pdev, 4))
+		return -EINVAL;
+	mutex_lock(&d->tx_lock);
+	if (!d->ddata || d->gone) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	dst = pci_iomap_range(d->pdev, 4, off, len);
+	if (!dst) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	memcpy_toio(dst, buf, len);
+	pci_iounmap(d->pdev, dst);
+	rec[0] = cpu_to_le32(phys);
+	rec[1] = cpu_to_le32(len);
+	slot = d->ddata + RB_HDR + d->ddata_wr * RB_DATA_SIZE;
+	wmb();				/* the buffer before the record */
+	memcpy_toio(slot + 4, rec, sizeof(rec));
+	wmb();
+	iowrite32(sizeof(rec), slot);
+	d->ddata_wr = (d->ddata_wr + 1) % RB_ENTRIES;
+	dm6467_doorbell(d);
+unlock:
+	mutex_unlock(&d->tx_lock);
+	return ret;
+}
+
+static ssize_t dm6467_write(struct file *f, const char __user *ubuf, size_t n, loff_t *off)
+{
+	struct dm6467 *d = dm_of_file(f);
+	char msg[RB_CTL_SIZE - 4];
+	size_t len;
+	int ret;
+
+	if (!n || n > sizeof(msg) - 1)
+		return -EINVAL;
+	if (copy_from_user(msg, ubuf, n))
+		return -EFAULT;
+	len = n;
+	if (msg[len - 1] != '\0')
+		msg[len++] = '\0';
+	ret = dm6467_send_msg(d, msg, len);
+	return ret ? ret : n;
 }
 
 static ssize_t dm6467_read(struct file *f, char __user *ubuf, size_t n, loff_t *off)
@@ -1156,6 +1397,9 @@ static long dm6467_ioctl_rx(struct dm6467 *d, unsigned int cmd, void __user *arg
 {
 	unsigned long flags;
 
+	/* the pool and the data ring belong to the in-kernel client then */
+	if (READ_ONCE(d->kc_ops))
+		return -EBUSY;
 	if (cmd == DHD_IOC_RXPOOL) {
 		struct dhd_rxpool p = {
 			.phys = d->rxpool_dma,
@@ -1187,6 +1431,8 @@ static int dm6467_mmap(struct file *f, struct vm_area_struct *vma)
 
 	if (!d->rxpool)
 		return -ENOMEM;
+	if (READ_ONCE(d->kc_ops))
+		return -EBUSY;
 	return dma_mmap_coherent(&d->pdev->dev, vma, d->rxpool, d->rxpool_dma,
 				 d->rxpool_size);
 }
@@ -1195,11 +1441,8 @@ static long dm6467_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct dm6467 *d = dm_of_file(f);
 	struct dhd_input in;
-	void __iomem *dst, *slot;
-	__le32 rec[2];
 	u8 *buf;
-	u32 off;
-	long ret = 0;
+	long ret;
 
 	if (cmd == DHD_IOC_RXPOOL || cmd == DHD_IOC_RXDATA)
 		return dm6467_ioctl_rx(d, cmd, (void __user *)arg);
@@ -1207,46 +1450,220 @@ static long dm6467_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 	if (copy_from_user(&in, (void __user *)arg, sizeof(in)))
 		return -EFAULT;
-	off = in.phys - DM_DDR_BASE;
-	if (in.phys < DM_DDR_BASE || !in.len || in.len > SZ_1M ||
-	    off + in.len > pci_resource_len(d->pdev, 4))
+	if (!in.len || in.len > SZ_1M)
 		return -EINVAL;
 
 	buf = kvmalloc(in.len, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	if (copy_from_user(buf, u64_to_user_ptr(in.data), in.len)) {
+	if (copy_from_user(buf, u64_to_user_ptr(in.data), in.len))
 		ret = -EFAULT;
-		goto out;
-	}
-	dst = pci_iomap_range(d->pdev, 4, off, in.len);
-	if (!dst) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	memcpy_toio(dst, buf, in.len);
-	pci_iounmap(d->pdev, dst);
-
-	mutex_lock(&d->tx_lock);
-	if (!d->ddata) {
-		ret = -EAGAIN;
-		goto unlock;
-	}
-	rec[0] = cpu_to_le32(in.phys);
-	rec[1] = cpu_to_le32(in.len);
-	slot = d->ddata + RB_HDR + d->ddata_wr * RB_DATA_SIZE;
-	wmb();				/* the buffer before the record */
-	memcpy_toio(slot + 4, rec, sizeof(rec));
-	wmb();
-	iowrite32(sizeof(rec), slot);
-	d->ddata_wr = (d->ddata_wr + 1) % RB_ENTRIES;
-	dm6467_doorbell(d);
-unlock:
-	mutex_unlock(&d->tx_lock);
-out:
+	else
+		ret = dm6467_send_data_buf(d, in.phys, buf, in.len);
 	kvfree(buf);
 	return ret;
 }
+
+/* -------------------------------------------------------------------- */
+/* the in-kernel interface (include/linux/remoteproc/dm6467.h)           */
+
+/**
+ * dm6467_rproc_get - the DM6467 #idx, for a function driver
+ * @idx: 0..2 (its PCI slot - 1, the N of /dev/dhdN)
+ *
+ * Return: the DM6467 or NULL.  The reference keeps the structure (not the
+ * device: unbinding it while a client is attached makes the calls fail).
+ */
+struct dm6467 *dm6467_rproc_get(int idx)
+{
+	struct dm6467 *d = NULL;
+
+	if (idx < 0 || idx >= DM_MAX)
+		return NULL;
+	mutex_lock(&dm6467_devs_lock);
+	if (dm6467_devs[idx]) {
+		d = dm6467_devs[idx];
+		get_device(&d->rproc->dev);
+	}
+	mutex_unlock(&dm6467_devs_lock);
+	return d;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_get);
+
+void dm6467_rproc_put(struct dm6467 *d)
+{
+	if (d)
+		put_device(&d->rproc->dev);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_put);
+
+/**
+ * dm6467_rproc_attach - become the in-kernel client of a DM6467
+ * @d: the DM6467
+ * @ops: the callbacks, called from the work that polls the rings (process
+ *	context, one at a time, in the order of the rings); they may send but
+ *	must not wait for an answer of the DaVinci nor for anything that waits
+ *	for one (dm6467_rproc_reboot() waits for the callbacks to finish)
+ * @priv: their argument
+ *
+ * Return: 0, or -EBUSY if there is another one.
+ */
+int dm6467_rproc_attach(struct dm6467 *d, const struct dm6467_client_ops *ops, void *priv)
+{
+	int ret = 0;
+
+	mutex_lock(&d->kc_lock);
+	if (d->kc_ops) {
+		ret = -EBUSY;
+	} else {
+		d->kc_priv = priv;
+		WRITE_ONCE(d->kc_ops, ops);
+	}
+	mutex_unlock(&d->kc_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_attach);
+
+/* No callback runs after this returns. */
+void dm6467_rproc_detach(struct dm6467 *d)
+{
+	mutex_lock(&d->kc_lock);
+	WRITE_ONCE(d->kc_ops, NULL);
+	d->kc_priv = NULL;
+	mutex_unlock(&d->kc_lock);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_detach);
+
+/* Polycom's stack running and its IPC rings found: messages can be sent */
+bool dm6467_rproc_ipc_up(struct dm6467 *d)
+{
+	return !d->gone && d->running && !d->ti && READ_ONCE(d->dctl) && READ_ONCE(d->ddata);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_ipc_up);
+
+/* Its ProcessorNum (AddOutput between its own channels) */
+unsigned int dm6467_rproc_proc(struct dm6467 *d)
+{
+	return d->proc;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_proc);
+
+/* How many ProxyAllocMod anybody sent since it booted: a chain was built */
+unsigned int dm6467_rproc_mods(struct dm6467 *d)
+{
+	return READ_ONCE(d->mods);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_mods);
+
+/* How many times it booted since the driver was bound */
+unsigned int dm6467_rproc_boots(struct dm6467 *d)
+{
+	return READ_ONCE(d->boots);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_boots);
+
+/**
+ * dm6467_rproc_send - one control message of Polycom's text RPC
+ * @d: the DM6467
+ * @msg: the text (sent with its NUL)
+ */
+int dm6467_rproc_send(struct dm6467 *d, const char *msg)
+{
+	size_t len = strlen(msg) + 1;
+
+	if (len > RB_CTL_SIZE - 4)
+		return -EINVAL;
+	return dm6467_send_msg(d, msg, len);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_send);
+
+/**
+ * dm6467_rproc_send_data - a message by the data channel ("mode 2")
+ * @d: the DM6467
+ * @phys: a buffer of the DaVinci (its DDR) where the bytes go
+ * @buf: the bytes
+ * @len: how many
+ *
+ * What DHD_IOC_INPUT does: e.g. ProxyReturnBuf, which the DaVinci only
+ * honours by this channel.
+ */
+int dm6467_rproc_send_data(struct dm6467 *d, u32 phys, const void *buf, size_t len)
+{
+	return dm6467_send_data_buf(d, phys, buf, len);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_send_data);
+
+/**
+ * dm6467_rproc_rxpool - the host buffers the DaVinci fills (ProxyAllocMem)
+ * @d: the DM6467
+ * @phys: where the DaVinci writes
+ * @size: their size
+ *
+ * Return: the kernel address, or NULL.  Only for the attached client.
+ */
+void *dm6467_rproc_rxpool(struct dm6467 *d, u32 *phys, size_t *size)
+{
+	*phys = d->rxpool_dma;
+	*size = d->rxpool_size;
+	return d->rxpool;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_rxpool);
+
+/* The position of the end of its printf log, for dm6467_rproc_log_find() */
+size_t dm6467_rproc_log_pos(struct dm6467 *d)
+{
+	return READ_ONCE(d->log_head);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_log_pos);
+
+/* Whether pat was printed by the DaVinci after pos (in the last 64 KiB) */
+bool dm6467_rproc_log_find(struct dm6467 *d, size_t pos, const char *pat)
+{
+	size_t head, n, plen = strlen(pat), i, k;
+	unsigned long flags;
+	bool hit = false;
+
+	if (!d->log || !plen)
+		return false;
+	spin_lock_irqsave(&d->log_lock, flags);
+	head = d->log_head;
+	if (head - pos > LOG_BYTES)
+		pos = head - LOG_BYTES;
+	n = head - pos;
+	for (i = 0; !hit && i + plen <= n; i++) {
+		for (k = 0; k < plen; k++)
+			if (d->log[(pos + i + k) % LOG_BYTES] != pat[k])
+				break;
+		hit = k == plen;
+	}
+	spin_unlock_irqrestore(&d->log_lock, flags);
+	return hit;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_log_find);
+
+/**
+ * dm6467_rproc_reboot - reset a DM6467 (Max Reset) and boot it again
+ * @d: the DM6467
+ *
+ * Everything that ran on it is lost (e.g. a chain of armavc that cannot be
+ * built twice).  Waits for the handshake (up to ~1 min); the IPC rings
+ * come a little later (dm6467_rproc_ipc_up()).  The attached client stays
+ * attached.  Must not be called from a callback.
+ */
+int dm6467_rproc_reboot(struct dm6467 *d)
+{
+	int ret;
+
+	if (d->gone)
+		return -ENODEV;
+	if (d->rproc->state == RPROC_RUNNING || d->rproc->state == RPROC_CRASHED)
+		rproc_shutdown(d->rproc);
+	ret = rproc_boot(d->rproc);
+	if (ret)
+		dev_err(&d->pdev->dev, "boot after the reset failed (%d)\n", ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_reboot);
 
 /* /dev/dvtermN: the terminal of the DaVinci */
 static ssize_t dvt_read(struct file *f, char __user *buf, size_t count, loff_t *ppos)
@@ -1447,6 +1864,7 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	init_waitqueue_head(&d->rxq_wait);
 	init_waitqueue_head(&d->dvt_wait);
 	mutex_init(&d->dvt_lock);
+	mutex_init(&d->kc_lock);
 	INIT_DELAYED_WORK(&d->work, dm6467_poll);
 
 	d->bar0 = pcim_iomap_range(pdev, 0, 0, 0x8000);
@@ -1455,8 +1873,9 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->ppc_info = pcim_iomap_range(pdev, 4, DM_PPC_INFO - DM_DDR_BASE, DM_PPC_INFO_LEN);
 	d->mbox = pcim_iomap_range(pdev, 4, DM_TI_MBOX - DM_DDR_BASE, DM_TI_MBOX_LEN);
 	d->link = pcim_iomap_range(pdev, 4, DM6467_LINK_BASE - DM_DDR_BASE, DM6467_LINK_SIZE);
+	d->wdt = pcim_iomap_range(pdev, 2, DM_WDT_PAGE, 0x1000);
 	if (IS_ERR(d->bar0) || IS_ERR(d->bootcmplt) || IS_ERR(d->pci_regs) ||
-	    IS_ERR(d->ppc_info) || IS_ERR(d->mbox) || IS_ERR(d->link))
+	    IS_ERR(d->ppc_info) || IS_ERR(d->mbox) || IS_ERR(d->link) || IS_ERR(d->wdt))
 		return -ENOMEM;
 	d->pcistatset = d->pci_regs + (DM_PCISTATSET & 0xfff);
 
@@ -1526,6 +1945,11 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		debugfs_create_file("log", 0400, rproc->dbg_dir, d, &dm6467_log_fops);
 		debugfs_create_file("ipc", 0400, rproc->dbg_dir, d, &dm6467_ipc_fops);
 	}
+	if (d->idx >= 0 && d->idx < DM_MAX) {
+		mutex_lock(&dm6467_devs_lock);
+		dm6467_devs[d->idx] = d;
+		mutex_unlock(&dm6467_devs_lock);
+	}
 	return 0;
 }
 
@@ -1533,6 +1957,15 @@ static void dm6467_remove(struct pci_dev *pdev)
 {
 	struct dm6467 *d = pci_get_drvdata(pdev);
 
+	mutex_lock(&dm6467_devs_lock);
+	if (d->idx >= 0 && d->idx < DM_MAX && dm6467_devs[d->idx] == d)
+		dm6467_devs[d->idx] = NULL;
+	mutex_unlock(&dm6467_devs_lock);
+	if (d->kc_ops)
+		dev_warn(&pdev->dev, "unbound with an in-kernel client attached\n");
+	mutex_lock(&d->tx_lock);
+	d->gone = true;
+	mutex_unlock(&d->tx_lock);
 	dm6467_del_link(d);
 	misc_deregister(&d->dvt_misc);
 	misc_deregister(&d->misc);
@@ -1552,7 +1985,7 @@ static const struct pci_device_id dm6467_ids[] = {
 MODULE_DEVICE_TABLE(pci, dm6467_ids);
 
 static struct pci_driver dm6467_driver = {
-	.name = "dm6467_rproc",
+	.name = KBUILD_MODNAME,
 	.id_table = dm6467_ids,
 	.probe = dm6467_probe,
 	.remove = dm6467_remove,

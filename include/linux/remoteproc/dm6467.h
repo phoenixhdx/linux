@@ -53,4 +53,45 @@ static inline struct dm6467_link *to_dm6467_link(struct auxiliary_device *adev)
 	return container_of(adev, struct dm6467_link, adev);
 }
 
+/*
+ * The IPC of Polycom's stack for an in-kernel client (what /dev/dhdN gives
+ * to user space: tools/dhd-boot/dhdcam.c), e.g. the H.264 encoder as a V4L2
+ * device (drivers/media/platform/hdx/hdx-dm6467-enc.c).  One client per
+ * DM6467; while it is attached it gets every control message and every
+ * record of the data ring, and owns the host pool (DHD_IOC_RXPOOL,
+ * DHD_IOC_RXDATA and mmap() of /dev/dhdN fail with EBUSY; write() and
+ * read() keep working, e.g. for dvsh).
+ */
+struct dm6467;
+
+/**
+ * struct dm6467_client_ops - the callbacks of the in-kernel client
+ * @msg: a control message of the DaVinci (text, NUL-terminated, without it
+ *	in @len): "RETN" answers and "CALL"s to the host's modules
+ * @data: a record of the host's data ring: the DaVinci filled @len bytes of
+ *	the host pool at @phys (e.g. "CALL Input" + BufT + the data)
+ *
+ * Both are called from the work that polls the rings (process context, one
+ * at a time).  They may send, but must not wait for an answer.
+ */
+struct dm6467_client_ops {
+	void (*msg)(void *priv, const char *msg, size_t len);
+	void (*data)(void *priv, u32 phys, u32 len);
+};
+
+struct dm6467 *dm6467_rproc_get(int idx);
+void dm6467_rproc_put(struct dm6467 *d);
+int dm6467_rproc_attach(struct dm6467 *d, const struct dm6467_client_ops *ops, void *priv);
+void dm6467_rproc_detach(struct dm6467 *d);
+bool dm6467_rproc_ipc_up(struct dm6467 *d);
+unsigned int dm6467_rproc_proc(struct dm6467 *d);
+unsigned int dm6467_rproc_mods(struct dm6467 *d);
+unsigned int dm6467_rproc_boots(struct dm6467 *d);
+int dm6467_rproc_send(struct dm6467 *d, const char *msg);
+int dm6467_rproc_send_data(struct dm6467 *d, u32 phys, const void *buf, size_t len);
+void *dm6467_rproc_rxpool(struct dm6467 *d, u32 *phys, size_t *size);
+size_t dm6467_rproc_log_pos(struct dm6467 *d);
+bool dm6467_rproc_log_find(struct dm6467 *d, size_t pos, const char *pat);
+int dm6467_rproc_reboot(struct dm6467 *d);
+
 #endif /* __LINUX_REMOTEPROC_DM6467_H */

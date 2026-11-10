@@ -59,6 +59,21 @@ config VIDEO_HDX_DM642_CAM
 	  when it starts (STREAMON) and gives it back when it stops; when
 	  there is no free DSP the start fails with EBUSY.
 
+config VIDEO_HDX_DM6467_ENC
+	tristate "Polycom HDX H.264 encoders of the DM6467 (V4L2 capture)"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on DM6467_REMOTEPROC && VIDEO_HDX_KNUTE
+	select VIDEOBUF2_V4L2
+	select VIDEOBUF2_VMALLOC
+	help
+	  The H.264 encoders of the DM6467 DaVinci of a Polycom HDX (the
+	  chain of Polycom's armavc) as standard V4L2 capture devices:
+	  Annex B, one access unit per buffer, the standard MPEG/H.264
+	  controls.  A stream takes an encoder of the DM6467 #0 or #1, or
+	  both chips with the split encoder for 1080p30 and 720p60, when it
+	  starts (STREAMON); with no free encoder the start fails with
+	  EBUSY.
+
 config VIDEO_HDX_VCAP
 	tristate "Polycom HDX camera capture node"
 	depends on V4L_PLATFORM_DRIVERS && MEDIA_CONTROLLER
