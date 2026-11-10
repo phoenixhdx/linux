@@ -148,7 +148,7 @@ MODULE_PARM_DESC(poll_ms, "how often the IPC rings are looked at, in millisecond
 
 static unsigned int client_poll_ms = 4;
 module_param(client_poll_ms, uint, 0644);
-MODULE_PARM_DESC(client_poll_ms, "the same while an in-kernel client is attached (the encoder)");
+MODULE_PARM_DESC(client_poll_ms, "the same while the in-kernel client asks for it (the encoder streaming)");
 
 #define DM_FW_UBL		"polycom/ubl675.bin"
 #define DM_FW_UBOOT		"polycom/dhd_uboot"
@@ -373,6 +373,7 @@ struct dm6467 {
 	struct mutex kc_lock;		/* the client and its callbacks */
 	const struct dm6467_client_ops *kc_ops;
 	void *kc_priv;
+	bool kc_fast;			/* the client wants client_poll_ms */
 	unsigned int mods;		/* ProxyAllocMod sent since the last boot */
 	unsigned long ddata_full;	/* its data ring was not taken in 50 ms */
 	unsigned int boots;
@@ -1255,7 +1256,7 @@ static void dm6467_poll(struct work_struct *w)
 	mutex_lock(&d->kc_lock);
 	dm6467_rx_ctl(d);
 	dm6467_rx_data(d);
-	ms = d->kc_ops ? client_poll_ms : poll_ms;
+	ms = d->kc_ops && d->kc_fast ? client_poll_ms : poll_ms;
 	mutex_unlock(&d->kc_lock);
 	queue_delayed_work(dm6467_wq, &d->work, msecs_to_jiffies(ms ?: 1));
 }
@@ -1568,11 +1569,28 @@ int dm6467_rproc_attach(struct dm6467 *d, const struct dm6467_client_ops *ops, v
 }
 EXPORT_SYMBOL_GPL(dm6467_rproc_attach);
 
+/**
+ * dm6467_rproc_set_fast - how often the rings are looked at for the client
+ * @d: the DM6467
+ * @fast: true: every client_poll_ms (4 ms: a stream, the RPC of a chain);
+ *	false: every poll_ms (20 ms), what an idle DaVinci needs
+ */
+void dm6467_rproc_set_fast(struct dm6467 *d, bool fast)
+{
+	if (READ_ONCE(d->kc_fast) == fast)
+		return;
+	WRITE_ONCE(d->kc_fast, fast);
+	if (fast && d->running)
+		mod_delayed_work(dm6467_wq, &d->work, 0);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_set_fast);
+
 /* No callback runs after this returns. */
 void dm6467_rproc_detach(struct dm6467 *d)
 {
 	mutex_lock(&d->kc_lock);
 	WRITE_ONCE(d->kc_ops, NULL);
+	d->kc_fast = false;
 	d->kc_priv = NULL;
 	mutex_unlock(&d->kc_lock);
 }

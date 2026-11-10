@@ -107,7 +107,7 @@ static unsigned int max_bitrate = 15000000;
 module_param(max_bitrate, uint, 0444);
 MODULE_PARM_DESC(max_bitrate, "the highest bit rate offered (dhd_filesys-dvterm with maxBitRate 18 M: 15 M)");
 
-static bool idle_stop;
+static bool idle_stop = true;
 module_param(idle_stop, bool, 0644);
 MODULE_PARM_DESC(idle_stop, "stop the capture and the encoders of a chip while nobody streams (on resuming, the rate control spends the pause: pictures of 100+ KB for a while)");
 
@@ -134,6 +134,30 @@ MODULE_PARM_DESC(pause_mode, "an encoder without a stream: 0 keeps coding, 1 its
 static bool reset_alone;
 module_param(reset_alone, bool, 0644);
 MODULE_PARM_DESC(reset_alone, "reset a DM6467 while the other one streams (else: EBUSY; a reset with the other chip alive hung the PPC once)");
+
+/*
+ * What is done so that an encoder that was stopped does not spend the pause
+ * (pictures of 100+ KB for a while, catálogo/doc 40 §3): bits, for measuring.
+ *   1  SetRate low (64 kb/s) before stopping it
+ *   2  SetRate again once it runs
+ *   4  EncSetFrameRate again once it runs
+ */
+static unsigned int resume_fix = 3;
+module_param(resume_fix, uint, 0644);
+MODULE_PARM_DESC(resume_fix, "against the burst after a pause: 1 SetRate low before stopping, 2 SetRate after resuming, 4 EncSetFrameRate after resuming");
+
+/*
+ * After a pause the encoder makes 4-5 pictures of 100-220 KB (720p at 4 Mb/s,
+ * measured 2026-11-10 with any of resume_fix): those are thrown away and the
+ * stream starts at an IDR asked for right after them.
+ */
+static unsigned int resume_skip = 8;
+module_param(resume_skip, uint, 0644);
+MODULE_PARM_DESC(resume_skip, "after a pause, at least this many pictures are thrown away, and until the sizes calm down (then an IDR); 0: none");
+
+static bool idle_keep_enc;
+module_param(idle_keep_enc, bool, 0644);
+MODULE_PARM_DESC(idle_keep_enc, "idle: stop only the capture, the encoders stay enabled (without input)");
 
 static unsigned int rpc_timeout_ms = 20000;
 module_param(rpc_timeout_ms, uint, 0644);
@@ -285,6 +309,9 @@ struct enc_node {
 	int slot;
 	u32 sequence;
 	unsigned int since_idr;
+	unsigned int skip;		/* pictures to throw away (after a pause) */
+	unsigned int skipped, calm;	/* thrown away so far; calm ones in a row */
+	unsigned int fps;		/* the cadence of the stream */
 	bool need_idr;
 	unsigned long t_keyreq;
 	u8 sps[96], pps[48];
@@ -348,6 +375,7 @@ static int chip_rpc(struct enc_chip *c, const char *func, u32 h, char *out, size
 	va_end(ap);
 
 	mutex_lock(&c->rpc_lock);
+	dm6467_rproc_set_fast(c->dm, true);	/* the answers without waiting 20 ms */
 	tag = chip_tag(c);
 	snprintf(m, 512, "%8.8x %d CALL %s %x %s", tag, c->rpc_prio, func, h, args);
 	spin_lock(&c->lock);
@@ -684,11 +712,30 @@ static int node_deliver(struct enc_node *n, const u8 *a, size_t alen, const u8 *
 		}
 	}
 
+	if (n->skip) {
+		/*
+		 * The burst after a pause: away (at least resume_skip pictures and
+		 * until 3 in a row are under twice the size the rate gives, at most
+		 * 3 s), then an IDR.
+		 */
+		size_t expected = n->bitrate / 8 / max(n->fps, 1u);
+
+		n->skipped++;
+		n->drops++;
+		n->calm = alen + blen < 2 * expected ? n->calm + 1 : 0;
+		if ((n->skipped >= n->skip && n->calm >= 3) || n->skipped >= 90) {
+			n->skip = 0;
+			n->need_idr = true;
+			n->t_keyreq = jiffies;
+			return 2;
+		}
+		return -1;
+	}
 	if (n->need_idr && !idr) {
 		n->drops++;
 		if (time_after(jiffies, n->t_keyreq + HZ / 2)) {
 			n->t_keyreq = jiffies;
-			fu = 0;
+			fu = 2;
 		}
 		return fu;
 	}
@@ -703,7 +750,7 @@ static int node_deliver(struct enc_node *n, const u8 *a, size_t alen, const u8 *
 		n->drops++;
 		n->need_idr = true;
 		n->t_keyreq = jiffies;
-		return 0;
+		return 2;
 	}
 
 	total = alen + blen;
@@ -1713,11 +1760,17 @@ static void chip_pause(struct enc_chip *c)
 
 	if (!c->built || !c->capturing || c->broken)
 		return;
-	chk(c, &err, "SetEnable", c->vin, "0");
 	for (k = 0; k < ENC_NSLOTS; k++)
+		if (c->slot[k].created && (resume_fix & 1))
+			chk(c, &err, "SetRate", c->slot[k].enc, "64000");
+	err = 0;
+	chk(c, &err, "SetEnable", c->vin, "0");
+	for (k = 0; k < ENC_NSLOTS && !idle_keep_enc; k++)
 		if (c->slot[k].created)
 			chk(c, &err, "SetEnable", c->slot[k].enc, "0");
 	c->capturing = false;
+	/* nothing streams: the rings at the slow pace */
+	dm6467_rproc_set_fast(c->dm, false);
 	pr_info(DRV_NAME ": DM6467 #%d: idle (capture and encoders stopped)\n", c->idx);
 }
 
@@ -1728,9 +1781,19 @@ static int chip_resume(struct enc_chip *c)
 
 	if (c->capturing)
 		return 0;
-	for (k = 0; k < ENC_NSLOTS; k++)
+	for (k = 0; k < ENC_NSLOTS && !idle_keep_enc; k++)
 		if (c->slot[k].created)
 			chk(c, &err, "SetEnable", c->slot[k].enc, "1");
+	for (k = 0; k < ENC_NSLOTS; k++) {
+		struct enc_slot *s = &c->slot[k];
+
+		if (!s->created)
+			continue;
+		if (resume_fix & 4)
+			chk(c, &err, "EncSetFrameRate", s->enc, "60 60");
+		if (resume_fix & 2)
+			chk(c, &err, "SetRate", s->enc, "%u", s->bitrate);
+	}
 	chk(c, &err, "SetEnable", c->vin, "1");
 	if (!err)
 		c->capturing = true;
@@ -1796,6 +1859,9 @@ static void branch_pause(struct enc_chip *c, int k)
 
 	if (!s->created || s->paused || c->mode != MODE_SINGLE || c->broken || !pause_mode)
 		return;
+	if (resume_fix & 1)
+		chk(c, &err, "SetRate", s->enc, "64000");
+	err = 0;
 	if (s->vch2)
 		chk(c, &err, "SetEnable", s->vch2, "0");
 	if (pause_mode > 1 || !s->vch2) {
@@ -1843,6 +1909,7 @@ static int slot_create_live(struct enc_chip *c, int k, unsigned int w, unsigned 
 static int slot_start(struct enc_node *n, struct enc_chip *c, int k, unsigned int fps)
 {
 	struct enc_slot *s = &c->slot[k];
+	bool resumed = !c->capturing || s->paused;
 	int err = 0;
 
 	chk(c, &err, "SetRate", s->enc, "%d", n->bitrate);
@@ -1857,8 +1924,12 @@ static int slot_start(struct enc_node *n, struct enc_chip *c, int k, unsigned in
 		err = branch_resume(c, k);
 	if (err)
 		return err;
+	n->skip = resumed ? resume_skip : 0;	/* the IDR comes after the burst */
+	n->skipped = n->calm = 0;
+	n->fps = fps;
 	node_attach(n, c, k);
-	fast_update(c, s, 0);
+	if (!n->skip)
+		fast_update(c, s, 2);
 	return 0;
 }
 
@@ -1954,7 +2025,12 @@ static int enc_take_unit(struct enc_node *n)
 			if (err)
 				return err;
 		}
+		n->skip = 0;
+		n->skipped = n->calm = 0;
+		n->fps = fps;
 		for (k = 0; k < ENC_NCHIPS; k++) {
+			if (!enc_chips[k].capturing)
+				n->skip = resume_skip;
 			ret = chip_resume(&enc_chips[k]);
 			if (ret)
 				return ret;
@@ -1971,7 +2047,8 @@ static int enc_take_unit(struct enc_node *n)
 		spin_unlock(&enc_pair.lock);
 		c0->users++;
 		c1->users++;
-		pair_fast_update(0);
+		if (!n->skip)
+			pair_fast_update(0);
 		dev_info(&n->vdev.dev, "streaming H.264 %ux%u@%u on the pair #0+#1 (split)\n",
 			 w, h, fps);
 		return 0;
@@ -2247,9 +2324,9 @@ static int enc_s_ctrl(struct v4l2_ctrl *ctrl)
 		if (!READ_ONCE(n->streaming))
 			break;
 		if (n->mode == MODE_SPLIT)
-			pair_fast_update(0);
+			pair_fast_update(2);
 		else if (n->chip)
-			fast_update(n->chip, &n->chip->slot[n->slot], 0);
+			fast_update(n->chip, &n->chip->slot[n->slot], 2);
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
 	case V4L2_CID_MPEG_VIDEO_HEADER_MODE:

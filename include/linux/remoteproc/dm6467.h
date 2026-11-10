@@ -83,6 +83,7 @@ struct dm6467 *dm6467_rproc_get(int idx);
 void dm6467_rproc_put(struct dm6467 *d);
 int dm6467_rproc_attach(struct dm6467 *d, const struct dm6467_client_ops *ops, void *priv);
 void dm6467_rproc_detach(struct dm6467 *d);
+void dm6467_rproc_set_fast(struct dm6467 *d, bool fast);
 bool dm6467_rproc_ipc_up(struct dm6467 *d);
 unsigned int dm6467_rproc_proc(struct dm6467 *d);
 unsigned int dm6467_rproc_mods(struct dm6467 *d);
