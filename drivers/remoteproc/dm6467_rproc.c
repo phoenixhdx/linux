@@ -507,9 +507,9 @@ static unsigned int discard_pci = 0x5f800000;
 module_param(discard_pci, uint, 0644);
 MODULE_PARM_DESC(discard_pci, "PCI address nobody decodes, where a window that points to a chip in reset goes when there is no RAM for it (8 MiB aligned)");
 
-static bool discard_ram = true;
+static bool discard_ram;
 module_param(discard_ram, bool, 0644);
-MODULE_PARM_DESC(discard_ram, "send the moved windows to 8 MiB of host RAM (16 MiB of CMA while needed)");
+MODULE_PARM_DESC(discard_ram, "send the moved windows to 8 MiB of host RAM (16 MiB of CMA during the reset; the CMA is shared: off by default, they go to discard_pci)");
 
 static unsigned int reset_bridge_retry = 0x00010000;
 module_param(reset_bridge_retry, uint, 0644);

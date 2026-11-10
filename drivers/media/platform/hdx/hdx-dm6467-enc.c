@@ -163,6 +163,10 @@ static bool teardown;
 module_param(teardown, bool, 0644);
 MODULE_PARM_DESC(teardown, "another chain on a chip by taking the old one apart (ChangeState 3, DeleteOutput, ProxyFreeMod) instead of resetting it (to measure)");
 
+static bool rebranch = true;
+module_param(rebranch, bool, 0644);
+MODULE_PARM_DESC(rebranch, "change an encoder (size, profile, alone <-> split with the same source) by taking apart only its branch, the capture stays (no reset)");
+
 static unsigned int rpc_timeout_ms = 20000;
 module_param(rpc_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(rpc_timeout_ms, "how long an answer of armavc is waited for");
@@ -1426,7 +1430,7 @@ static int chain_teardown(struct enc_chip *c)
 			chk(c, &err, "ChangeState", s->vch2, "3");
 		if (k == 0)	/* the buffers of the DaVinci for ProxyReturnBuf */
 			for (i = 0; i < c->ndbuf; i++)
-				chk(c, &err, "ProxyFreeMem", s->enc, "%x", c->dbuf[i]);
+				chk(c, &err, "ProxyFreeMem", c->remmsg, "%x", c->dbuf[i]);
 		chk(c, &err, "ProxyFreeMod", s->enc, "");
 		chk(c, &err, "ProxyFreeMod", s->img2, "");
 		if (s->vch2)
@@ -1705,6 +1709,8 @@ static void small_default(unsigned int sw, unsigned int sh, unsigned int *w, uns
 }
 
 static void branch_pause(struct enc_chip *c, int k);
+static int branch_teardown(struct enc_chip *c, int k);
+static void chip_pause(struct enc_chip *c);
 
 /* A chain for a chip alone: the capture and two encoders */
 static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int sh,
@@ -1715,6 +1721,36 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 	size_t logpos;
 	int err = 0;
 
+	if (rebranch && c->mode == MODE_SPLIT && c->built && !c->broken && c->src_w == sw &&
+	    c->src_h == sh && c->src_hz == hz) {
+		/* leaving the split with the same source: only the encoders go */
+		struct enc_chip *o = &enc_chips[c == &enc_chips[0]];
+		unsigned int i;
+
+		if (o->users)
+			return -EBUSY;
+		for (i = 0; i < ENC_NCHIPS && !err; i++) {
+			struct enc_chip *x = &enc_chips[i];
+
+			if (x->mode != MODE_SPLIT || !x->built)
+				continue;
+			err = branch_teardown(x, 0);
+			chk(x, &err, "SetFrameRate", x->vch, "%u", hz);
+			if (!err)
+				x->mode = MODE_SINGLE;
+		}
+		if (!err) {
+			slot_defaults(&c->slot[k], w, h, fps, profile, bitrate);
+			chain_encoder(c, &err, k);
+			if (!err) {
+				pr_info(DRV_NAME ": DM6467 #%d: from the split to a chip alone, no reset\n",
+					c->idx);
+				return 0;
+			}
+		}
+		c->broken = true;	/* then the reset (with the rule) */
+		err = 0;
+	}
 	if (teardown && c->mode == MODE_SPLIT) {
 		/* leaving the split: the other half too */
 		struct enc_chip *o = &enc_chips[c == &enc_chips[0]];
@@ -1751,7 +1787,7 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 	if (second == 1 && k == 1)
 		chain_encoder(c, &err, 1);
 	if (!err)
-		chain_dbufs(c, c->slot[0].enc);
+		chain_dbufs(c, c->remmsg);	/* owned by the remmsg: survives the branches */
 	chain_open(c, &err, &logpos);
 	if (!err)
 		msleep(1000);
@@ -1782,6 +1818,44 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 	size_t logpos[ENC_NCHIPS];
 	int err = 0, ret;
 	unsigned int k;
+
+	/*
+	 * Both chips alone with a capture of this source: only the encoders
+	 * change (rebranch), the captures stay.  VideoChannel[7] without
+	 * decimation (60), the section of each chip as the factory.
+	 */
+	for (k = 0; rebranch && k < ENC_NCHIPS; k++) {
+		struct enc_chip *c = &enc_chips[k];
+
+		if (c->mode != MODE_SINGLE || !c->built || c->broken || c->users ||
+		    c->src_w != sw || c->src_h != sh || c->src_hz != hz)
+			break;
+	}
+	if (rebranch && k == ENC_NCHIPS) {
+		for (k = 0; k < ENC_NCHIPS && !err; k++) {
+			struct enc_chip *c = &enc_chips[k];
+
+			chip_pause(c);
+			err = branch_teardown(c, 0) ?: branch_teardown(c, 1);
+			chk(c, &err, "SetFrameRate", c->vch, "60");
+			if (err)
+				break;
+			c->mode = MODE_SPLIT;
+			c->section = k + 1;
+			c->wait_idr = false;
+			c->idr_count = 0;
+			slot_defaults(&c->slot[0], sw, sh, hz, profile, bitrate / 2);
+			chain_encoder(c, &err, 0);
+		}
+		if (!err) {
+			enc_pair.log2_mfn = 0;
+			pr_info(DRV_NAME ": the pair from two chips alone, no reset\n");
+			return 0;
+		}
+		for (k = 0; k < ENC_NCHIPS; k++)
+			enc_chips[k].broken = true;	/* then the reset (with the rule) */
+		err = 0;
+	}
 
 	/* a chip of a pair is never reset alone (§8.35: risk 7): both quiet first */
 	for (k = 0; k < ENC_NCHIPS; k++)
@@ -1816,7 +1890,7 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 		chain_capture(c, &err, 60, 4);
 		chain_encoder(c, &err, 0);
 		if (!err)
-			chain_dbufs(c, c->slot[0].enc);
+			chain_dbufs(c, c->remmsg);	/* owned by the remmsg: survives the branches */
 		if (err) {
 			c->broken = true;
 			return err;
@@ -1978,6 +2052,48 @@ static int branch_resume(struct enc_chip *c, int k)
 	return err;
 }
 
+/*
+ * Only an encoder branch taken apart: the capture keeps running (taking the
+ * capture apart and building it again hangs armavc, §10).  The branch is
+ * unhooked from VideoChannel[7] first, so that no picture flows into it.
+ */
+static int branch_teardown(struct enc_chip *c, int k)
+{
+	struct enc_slot *s = &c->slot[k];
+	int err = 0;
+
+	if (!s->created)
+		return 0;
+	if (s->owner)
+		return -EBUSY;
+	pr_info(DRV_NAME ": DM6467 #%d: encoder %d (%ux%u) taken apart\n", c->idx,
+		k ? 206 : 106, s->w, s->h);
+	chk(c, &err, "DeleteOutput", c->vch, "%x %u", s->vch2 ?: s->img2, c->proc);
+	if (s->vch2)
+		chk(c, &err, "SetEnable", s->vch2, "0");
+	chk(c, &err, "SetEnable", s->img2, "0");
+	chk(c, &err, "SetEnable", s->enc, "0");
+	msleep(200);	/* the pictures in the branch */
+	if (s->vch2)
+		chk(c, &err, "ChangeState", s->vch2, "3");
+	chk(c, &err, "ChangeState", s->img2, "3");
+	chk(c, &err, "ChangeState", s->enc, "3");
+	chk(c, &err, "ProxyFreeMod", s->enc, "");
+	chk(c, &err, "ProxyFreeMod", s->img2, "");
+	if (s->vch2)
+		chk(c, &err, "ProxyFreeMod", s->vch2, "");
+	s->created = false;
+	s->paused = false;
+	s->vch2 = s->img2 = s->enc = 0;
+	s->au_len = 0;
+	s->au_bad = false;
+	if (err) {
+		pr_err(DRV_NAME ": DM6467 #%d: the branch did not come apart (%d)\n", c->idx, err);
+		c->broken = true;
+	}
+	return err;
+}
+
 /* the second encoder of a chip that runs, at the size asked for */
 static int slot_create_live(struct enc_chip *c, int k, unsigned int w, unsigned int h,
 			    unsigned int fps, unsigned int profile, unsigned int bitrate)
@@ -2046,15 +2162,29 @@ static int take_running(struct enc_node *n, int slot, unsigned int sw, unsigned 
 		*pc = c;
 		return slot_start(n, c, slot, fps);
 	}
-	for (k = 0; slot == 1 && second && k < ENC_NCHIPS; k++) {
+	/*
+	 * An encoder added on the fly (the second one, or the first after the
+	 * split was left), or one of another size or profile taken apart and
+	 * made again (rebranch): the capture stays.
+	 */
+	for (k = 0; k < ENC_NCHIPS; k++) {
+		struct enc_slot *s;
+
 		c = &enc_chips[k];
+		s = &c->slot[slot];
 		if (!c->attached || c->mode != MODE_SINGLE || !c->built || c->broken ||
 		    (idle_only && c->users) ||
-		    c->src_w != sw || c->src_h != sh || c->src_hz != hz || c->slot[1].created)
+		    c->src_w != sw || c->src_h != sh || c->src_hz != hz || s->owner)
+			continue;
+		if (slot == 1 && !second)
+			continue;
+		if (s->created && !rebranch)
 			continue;
 		*pc = c;
-		ret = slot_create_live(c, 1, w, h, fps, prof, n->bitrate);
-		return ret ?: slot_start(n, c, 1, fps);
+		ret = branch_teardown(c, slot);
+		if (!ret)
+			ret = slot_create_live(c, slot, w, h, fps, prof, n->bitrate);
+		return ret ?: slot_start(n, c, slot, fps);
 	}
 	return -ENOENT;
 }
