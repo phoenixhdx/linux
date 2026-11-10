@@ -129,6 +129,17 @@ MODULE_PARM_DESC(factory_numbering,
 static unsigned int rx_pool_kb = 2048;
 module_param(rx_pool_kb, uint, 0444);
 MODULE_PARM_DESC(rx_pool_kb, "KiB of host memory for the buffers the DaVinci sends to the host");
+
+/*
+ * A second piece of pool, only for the in-kernel client: the fixed DMA
+ * region of a DM6467 (hdx-dsp-dma, 4 MiB) hands out power-of-two aligned
+ * blocks, so after the 2 MiB pool and the rings there is room for 1 MiB
+ * more, not for a pool of 3 MiB in one piece.  Two encoders x 16 buffers
+ * of 76 KB in flight are 2.4 MB.
+ */
+static unsigned int rx_pool2_kb = 1024;
+module_param(rx_pool2_kb, uint, 0444);
+MODULE_PARM_DESC(rx_pool2_kb, "KiB of a second piece of pool for the in-kernel client");
 MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the host's log");
 
 static unsigned int poll_ms = 20;
@@ -327,6 +338,9 @@ struct dm6467 {
 	void *rxpool;			/* the host buffers the DaVinci fills */
 	dma_addr_t rxpool_dma;
 	size_t rxpool_size;
+	void *rxpool2;			/* more of them, for the in-kernel client */
+	dma_addr_t rxpool2_dma;
+	size_t rxpool2_size;
 
 	char *log;			/* the last LOG_BYTES of its printf */
 	size_t log_head;
@@ -360,10 +374,18 @@ struct dm6467 {
 	const struct dm6467_client_ops *kc_ops;
 	void *kc_priv;
 	unsigned int mods;		/* ProxyAllocMod sent since the last boot */
+	unsigned long ddata_full;	/* its data ring was not taken in 50 ms */
 	unsigned int boots;
 	void __iomem *wdt;		/* BAR2: the watchdog timer */
 	bool gone;			/* unbound: no more access to the BARs */
 };
+
+/*
+ * The rings are looked at from a high-priority workqueue: with the PPC busy
+ * (hdx-mediad, the audio) a normal kworker answered the encoder late and
+ * armavc aborted ("encidx is same as sendidx", measured 2026-11-10).
+ */
+static struct workqueue_struct *dm6467_wq;
 
 static DEFINE_MUTEX(dm6467_devs_lock);
 static struct dm6467 *dm6467_devs[DM_MAX];
@@ -911,8 +933,8 @@ static int dm6467_ipc_show(struct seq_file *m, void *unused)
 	}
 	dm6467_ring_show(m, "host control", d->hctl, d->hctl_dma, d->hctl_rd, RB_CTL_SIZE);
 	dm6467_ring_show(m, "host data", d->hdata, d->hdata_dma, d->hdata_rd, RB_DATA_SIZE);
-	seq_printf(m, "DaVinci rings: control %s (wr %u), data %s (wr %u)\n",
-		   d->dctl ? "mapped" : "-", d->dctl_wr, d->ddata ? "mapped" : "-", d->ddata_wr);
+	seq_printf(m, "DaVinci rings: control %s (wr %u), data %s (wr %u, not taken %lu)\n",
+		   d->dctl ? "mapped" : "-", d->dctl_wr, d->ddata ? "mapped" : "-", d->ddata_wr, d->ddata_full);
 	return 0;
 }
 
@@ -1044,7 +1066,7 @@ static int dm6467_start_ti(struct dm6467 *d)
 	}
 	dm6467_dvt_publish(d, d->mbox + DVT_DESC_TI);
 	d->running = true;
-	schedule_delayed_work(&d->work, 0);
+	queue_delayed_work(dm6467_wq, &d->work, 0);
 	dev_info(&d->pdev->dev, "ti stack up after %d.%d s (stage %u)\n", i / 10, i % 10,
 		 ioread32(d->mbox + 4));
 	dm6467_add_link(d);
@@ -1075,7 +1097,7 @@ static int dm6467_start(struct rproc *rproc)
 	d->boots++;
 	d->running = true;
 	dev_info(&d->pdev->dev, "DM6467 running (handshake after %d.%d s)\n", i / 10, i % 10);
-	schedule_delayed_work(&d->work, 0);
+	queue_delayed_work(dm6467_wq, &d->work, 0);
 	return 0;
 }
 
@@ -1225,7 +1247,7 @@ static void dm6467_poll(struct work_struct *w)
 		wake_up_interruptible(&d->dvt_wait);
 	if (d->ti) {
 		dm6467_ti_console(d);
-		schedule_delayed_work(&d->work, msecs_to_jiffies(100));
+		queue_delayed_work(dm6467_wq, &d->work, msecs_to_jiffies(100));
 		return;
 	}
 	dm6467_drain_printf(d);
@@ -1235,7 +1257,7 @@ static void dm6467_poll(struct work_struct *w)
 	dm6467_rx_data(d);
 	ms = d->kc_ops ? client_poll_ms : poll_ms;
 	mutex_unlock(&d->kc_lock);
-	schedule_delayed_work(&d->work, msecs_to_jiffies(ms ?: 1));
+	queue_delayed_work(dm6467_wq, &d->work, msecs_to_jiffies(ms ?: 1));
 }
 
 static void dm6467_doorbell(struct dm6467 *d)
@@ -1305,19 +1327,37 @@ static int dm6467_send_msg(struct dm6467 *d, const char *msg, size_t len)
  * A data buffer for the DaVinci ("mode 2"): the bytes into its DDR at phys,
  * then the record {phys, len} into its data ring.
  */
-static int dm6467_send_data_buf(struct dm6467 *d, u32 phys, const void *buf, size_t len)
+static int dm6467_send_data_ring(struct dm6467 *d, u32 phys, const u32 *bufs, unsigned int nbufs,
+				 const void *buf, size_t len)
 {
 	void __iomem *dst, *slot;
 	__le32 rec[2];
-	u32 off = phys - DM_DDR_BASE;
-	int ret = 0;
+	u32 off;
+	int ret = 0, i;
 
-	if (phys < DM_DDR_BASE || !len || len > SZ_1M ||
-	    off + len > pci_resource_len(d->pdev, 4))
-		return -EINVAL;
 	mutex_lock(&d->tx_lock);
 	if (!d->ddata || d->gone) {
 		ret = -EAGAIN;
+		goto unlock;
+	}
+	slot = d->ddata + RB_HDR + d->ddata_wr * RB_DATA_SIZE;
+	/*
+	 * The slot must have been taken by the DaVinci (it clears the length):
+	 * if not, the record 64 messages ago is still unread, and so is the
+	 * buffer it points to.
+	 */
+	for (i = 0; i < 100 && ioread32(slot); i++)
+		usleep_range(500, 1000);
+	if (i == 100) {
+		d->ddata_full++;
+		dev_warn_ratelimited(&d->pdev->dev, "the DaVinci does not take its data ring\n");
+	}
+	if (bufs)	/* a buffer of the DaVinci per slot: free when the slot is */
+		phys = bufs[d->ddata_wr % nbufs];
+	off = phys - DM_DDR_BASE;
+	if (phys < DM_DDR_BASE || !len || len > SZ_1M ||
+	    off + len > pci_resource_len(d->pdev, 4)) {
+		ret = -EINVAL;
 		goto unlock;
 	}
 	dst = pci_iomap_range(d->pdev, 4, off, len);
@@ -1329,7 +1369,6 @@ static int dm6467_send_data_buf(struct dm6467 *d, u32 phys, const void *buf, siz
 	pci_iounmap(d->pdev, dst);
 	rec[0] = cpu_to_le32(phys);
 	rec[1] = cpu_to_le32(len);
-	slot = d->ddata + RB_HDR + d->ddata_wr * RB_DATA_SIZE;
 	wmb();				/* the buffer before the record */
 	memcpy_toio(slot + 4, rec, sizeof(rec));
 	wmb();
@@ -1339,6 +1378,11 @@ static int dm6467_send_data_buf(struct dm6467 *d, u32 phys, const void *buf, siz
 unlock:
 	mutex_unlock(&d->tx_lock);
 	return ret;
+}
+
+static int dm6467_send_data_buf(struct dm6467 *d, u32 phys, const void *buf, size_t len)
+{
+	return dm6467_send_data_ring(d, phys, NULL, 0, buf, len);
 }
 
 static ssize_t dm6467_write(struct file *f, const char __user *ubuf, size_t n, loff_t *off)
@@ -1594,6 +1638,30 @@ int dm6467_rproc_send_data(struct dm6467 *d, u32 phys, const void *buf, size_t l
 EXPORT_SYMBOL_GPL(dm6467_rproc_send_data);
 
 /**
+ * dm6467_rproc_send_data_ring - the same, with a buffer of the DaVinci per slot
+ * @d: the DM6467
+ * @bufs: buffers of the DaVinci; the message goes to bufs[slot % nbufs]
+ * @nbufs: how many (64, one per slot of the ring, makes the reuse safe:
+ *	a buffer is written again only when the DaVinci took the record
+ *	that pointed to it)
+ * @buf: the bytes
+ * @len: how many
+ *
+ * With a fixed set of buffers in round robin, a DaVinci that lags behind
+ * reads a newer message in place of an older one: a ProxyReturnBuf twice
+ * ("returned buffer already on a local list", armavc aborts; measured
+ * 2026-11-10 with 8 buffers and two encoders).  May sleep up to 50 ms.
+ */
+int dm6467_rproc_send_data_ring(struct dm6467 *d, const u32 *bufs, unsigned int nbufs,
+				const void *buf, size_t len)
+{
+	if (!bufs || !nbufs)
+		return -EINVAL;
+	return dm6467_send_data_ring(d, 0, bufs, nbufs, buf, len);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_send_data_ring);
+
+/**
  * dm6467_rproc_rxpool - the host buffers the DaVinci fills (ProxyAllocMem)
  * @d: the DM6467
  * @phys: where the DaVinci writes
@@ -1608,6 +1676,19 @@ void *dm6467_rproc_rxpool(struct dm6467 *d, u32 *phys, size_t *size)
 	return d->rxpool;
 }
 EXPORT_SYMBOL_GPL(dm6467_rproc_rxpool);
+
+/* The pieces of the pool: 0 the one of /dev/dhdN, 1 the extra one (NULL: none) */
+void *dm6467_rproc_rxpool_seg(struct dm6467 *d, int seg, u32 *phys, size_t *size)
+{
+	if (seg == 0)
+		return dm6467_rproc_rxpool(d, phys, size);
+	if (seg != 1 || !d->rxpool2)
+		return NULL;
+	*phys = d->rxpool2_dma;
+	*size = d->rxpool2_size;
+	return d->rxpool2;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_rxpool_seg);
 
 /* The position of the end of its printf log, for dm6467_rproc_log_find() */
 size_t dm6467_rproc_log_pos(struct dm6467 *d)
@@ -1912,6 +1993,13 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (d->rxpool_size && !d->rxpool)
 		dev_warn(dev, "no %zu KiB for the host buffers of the DaVinci\n",
 			 d->rxpool_size / SZ_1K);
+	d->rxpool2_size = PAGE_ALIGN((size_t)rx_pool2_kb * SZ_1K);
+	if (d->rxpool2_size)
+		d->rxpool2 = dmam_alloc_coherent(dev, d->rxpool2_size, &d->rxpool2_dma,
+						 GFP_KERNEL);
+	if (d->rxpool2_size && !d->rxpool2)
+		dev_warn(dev, "no %zu KiB for the second piece of the pool\n",
+			 d->rxpool2_size / SZ_1K);
 
 	pci_set_drvdata(pdev, d);
 
@@ -1991,7 +2079,27 @@ static struct pci_driver dm6467_driver = {
 	.remove = dm6467_remove,
 	.dev_groups = dm6467_groups,
 };
-module_pci_driver(dm6467_driver);
+static int __init dm6467_init(void)
+{
+	int ret;
+
+	dm6467_wq = alloc_workqueue("dm6467", WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+	if (!dm6467_wq)
+		return -ENOMEM;
+	ret = pci_register_driver(&dm6467_driver);
+	if (ret)
+		destroy_workqueue(dm6467_wq);
+	return ret;
+}
+
+static void __exit dm6467_exit(void)
+{
+	pci_unregister_driver(&dm6467_driver);
+	destroy_workqueue(dm6467_wq);
+}
+
+module_init(dm6467_init);
+module_exit(dm6467_exit);
 
 MODULE_FIRMWARE(DM_FW_UBL);
 MODULE_FIRMWARE(DM_FW_UBOOT);
