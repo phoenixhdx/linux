@@ -288,7 +288,8 @@ static const struct snd_pcm_hardware hdx_tm_playback_hw = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
 		SNDRV_PCM_INFO_BATCH,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	/* S16_BE: the native order of the PowerPC and of RTP L16 (doc 43) */
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S16_BE,
 	/* the rates of the factory's WAV files: 8000 (prompts) and 48000 */
 	/*
 	 * The rate goes to the DSP with the chain (eWavPlayerMWMChainSetup) and
@@ -394,11 +395,15 @@ static int hdx_tm_send_buf(struct hdx_tm_stream *s, struct snd_pcm_runtime *rt,
 	u32 pdata = chip->wav_cookie + 0x100;
 	int vol = READ_ONCE(s->vol);
 	s32 g = hdx_tm_vol_q15[vol];
+	bool be = rt->format == SNDRV_PCM_FORMAT_S16_BE;
 
 	for (i = 0; i < fpb; i++) {
 		for (c = 0; c < ch; c++) {
 			u16 x = i < frames ? src[pos * ch + c] : 0;
 
+			/* the DSP takes S16_LE: S16_BE is swapped here (once) */
+			if (be)
+				x = swab16(x);
 			/* S16_LE as it is in the buffer; scaled unless 0 dB */
 			if (vol != HDX_TM_VOL_MAX)
 				x = cpu_to_le16((s16)(((s16)le16_to_cpu(x) * g) >> 15));

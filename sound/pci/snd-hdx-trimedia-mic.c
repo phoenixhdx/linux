@@ -191,13 +191,30 @@ static struct snd_pcm_substream *hdx_tm_cap_put(struct hdx_tm_cap *c, unsigned i
 		return NULL;
 
 	n = rt->channels == 2 ? min(c->have[0], c->have[1]) : c->have[0];
-	dst = (__le16 *)rt->dma_area;	/* S16_LE on a big-endian CPU */
-	for (i = 0; i < n; i++) {
-		snd_pcm_uframes_t pos = (c->ptr + i) % rt->buffer_size;
+	if (rt->format == SNDRV_PCM_FORMAT_S16_BE) {
+		/*
+		 * S16_BE: the order of the PowerPC and of RTP L16, so a
+		 * program sends the buffer as it is (hdx-mediad, doc 43)
+		 */
+		__be16 *be = (__be16 *)rt->dma_area;
+		snd_pcm_uframes_t pos = c->ptr % rt->buffer_size;
 
-		dst[pos * rt->channels] = cpu_to_le16(c->stage[0][i]);
-		if (rt->channels == 2)
-			dst[pos * 2 + 1] = cpu_to_le16(c->stage[1][i]);
+		for (i = 0; i < n; i++) {
+			be[pos * rt->channels] = cpu_to_be16(c->stage[0][i]);
+			if (rt->channels == 2)
+				be[pos * 2 + 1] = cpu_to_be16(c->stage[1][i]);
+			if (++pos == rt->buffer_size)
+				pos = 0;
+		}
+	} else {
+		dst = (__le16 *)rt->dma_area;	/* S16_LE on a big-endian CPU */
+		for (i = 0; i < n; i++) {
+			snd_pcm_uframes_t pos = (c->ptr + i) % rt->buffer_size;
+
+			dst[pos * rt->channels] = cpu_to_le16(c->stage[0][i]);
+			if (rt->channels == 2)
+				dst[pos * 2 + 1] = cpu_to_le16(c->stage[1][i]);
+		}
 	}
 	c->ptr += n;
 	c->frames += n;
@@ -578,7 +595,8 @@ static const struct snd_pcm_hardware hdx_tm_capture_hw = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
 		SNDRV_PCM_INFO_BATCH,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	/* S16_BE: the native order of the PowerPC, without a swap (doc 43) */
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S16_BE,
 	.rates = SNDRV_PCM_RATE_48000,
 	.rate_min = HDX_TM_CAP_RATE,
 	.rate_max = HDX_TM_CAP_RATE,
