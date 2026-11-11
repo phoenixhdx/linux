@@ -2163,9 +2163,25 @@ static void slot_detach(struct enc_chip *c, int *err, int k)
 
 	if (*err || !s->created || s->detached)
 		return;
-	chk(c, err, "DeleteOutput", c->vch, "%x %u", s->hooked_vch2 ? s->vch2 : s->img2, c->proc);
+	/*
+	 * Drained before it is left aside: the pictures already in the branch
+	 * are buffers of the capture, and a disabled branch keeps them (the
+	 * capture then starves: no picture in any encoder, measured 2026-11-11
+	 * 11:50).  Intake off first, the branch working a moment, then off.
+	 */
 	if (s->hooked_vch2)
 		chk(c, err, "SetEnable", s->vch2, "0");
+	else
+		chk(c, err, "DeleteOutput", c->vch, "%x %u", s->img2, c->proc);
+	chk(c, err, "SetEnable", s->img2, "1");
+	chk(c, err, "SetEnable", s->enc, "1");
+	msleep(300);
+	if (s->hooked_vch2) {
+		chk(c, err, "SetEnable", s->vch2, "1");	/* its own queue out too */
+		chk(c, err, "DeleteOutput", c->vch, "%x %u", s->vch2, c->proc);
+		msleep(200);
+		chk(c, err, "SetEnable", s->vch2, "0");
+	}
 	chk(c, err, "SetEnable", s->img2, "0");
 	chk(c, err, "SetEnable", s->enc, "0");
 	if (!*err) {
