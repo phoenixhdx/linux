@@ -56,8 +56,12 @@ machine_device_initcall(mpc834x_itx, mpc834x_itx_declare_of_platform_devices);
  * (ACR PIPE_DEP=0, RPTCNT=0) y el TSEC1 a csb/3 (SCCR = 0xffffffff).  Las
  * placas de referencia de Freescale con el mismo CSB de 266 MHz (MPC8349E-mITX,
  * MPC8349EMDS) ponen PIPE_DEP=3, RPTCNT=3 y TSEC1CM=1 (csb).  Se aplica antes
- * de que arranquen los maestros DMA.  El TSEC2 no se toca: su reloj es también
- * el del I2C1.  hdx_csb_tune=0 en la línea de comandos lo desactiva.  Doc 44.
+ * de que arranquen los maestros DMA.  hdx_csb_tune=0 en la línea de comandos
+ * lo desactiva.  Doc 44.
+ *
+ * El reloj del TSEC1 NO se toca: con TSEC1CM=1 (2026-11-11) el enlace subió a
+ * 10 Mb/s en vez de 100 (el MDIO se reloja del TSEC1 y el divisor de MIIMCFG
+ * quedó para csb/3) y el equipo se quedó sin red a los 2 minutos.
  */
 static bool csb_tune __initdata = true;
 
@@ -69,8 +73,6 @@ early_param("hdx_csb_tune", csb_tune_param);
 
 #define ACR_PIPE_DEP_RPTCNT	0x00070700	/* PIPE_DEP y RPTCNT */
 #define ACR_PIPE3_RPT3		0x00030300
-#define SCCR_TSEC1CM		0xc0000000
-#define SCCR_TSEC1CM_CSB	0x40000000
 
 static void __init mpc834x_itx_csb_tune(void)
 {
@@ -85,7 +87,6 @@ static void __init mpc834x_itx_csb_tune(void)
 	acr = in_be32(immr + 0x800);
 	out_be32(immr + 0x800, (acr & ~ACR_PIPE_DEP_RPTCNT) | ACR_PIPE3_RPT3);
 	sccr = in_be32(immr + 0xa08);
-	out_be32(immr + 0xa08, (sccr & ~SCCR_TSEC1CM) | SCCR_TSEC1CM_CSB);
 	pr_info("hdx: ACR %08x -> %08x, SCCR %08x -> %08x\n", acr,
 		in_be32(immr + 0x800), sccr, in_be32(immr + 0xa08));
 	iounmap(immr);
