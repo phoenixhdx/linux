@@ -55,7 +55,9 @@ machine_device_initcall(mpc834x_itx, mpc834x_itx_declare_of_platform_devices);
  * El U-Boot 1.2.0 del Polycom HDX deja el árbitro del CSB sin pipeline
  * (ACR PIPE_DEP=0, RPTCNT=0) y el TSEC1 a csb/3 (SCCR = 0xffffffff).  Las
  * placas de referencia de Freescale con el mismo CSB de 266 MHz (MPC8349E-mITX,
- * MPC8349EMDS) ponen PIPE_DEP=3, RPTCNT=3 y TSEC1CM=1 (csb).  Se aplica antes
+ * MPC8349EMDS) ponen PIPE_DEP=3, RPTCNT=3 y TSEC1CM=1 (csb).  Acá PIPE_DEP=3 con
+ * RPTCNT=0, como pide la errata TSEC6.1 (MPC8349ECE rev. 19); medido en el HDX,
+ * RPTCNT 0 y 3 dan lo mismo (doc 44 §10).  Se aplica antes
  * de que arranquen los maestros DMA.  hdx_csb_tune=0 en la línea de comandos
  * lo desactiva.  Doc 44.
  *
@@ -72,7 +74,7 @@ static int __init csb_tune_param(char *s)
 early_param("hdx_csb_tune", csb_tune_param);
 
 #define ACR_PIPE_DEP_RPTCNT	0x00070700	/* PIPE_DEP y RPTCNT */
-#define ACR_PIPE3_RPT3		0x00030300
+#define ACR_PIPE3_RPT3		0x00030000	/* PIPE_DEP=3, RPTCNT=0: errata TSEC6.1 */
 
 static void __init mpc834x_itx_csb_tune(void)
 {
