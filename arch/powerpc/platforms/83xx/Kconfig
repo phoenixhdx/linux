@@ -47,8 +47,10 @@ config MPC834x_ITX_CSB_TUNE
 	depends on MPC834x_ITX
 	help
 	  The HDX U-Boot 1.2.0 leaves ACR PIPE_DEP=0/RPTCNT=0.  Set them as
-	  the Freescale reference boards do (3/3) in setup_arch.  Disable at
-	  boot with hdx_csb_tune=0.
+	  the Freescale reference boards do (PIPE_DEP=3, RPTCNT=0 per erratum
+	  TSEC6.1) in setup_arch.  Disable at boot with hdx_csb_tune=0.
+	  hdx_sec_clk=2 also runs the SEC and both USB at csb/2 (off by
+	  default).
 
 config MPC836x_RDK
 	bool "Freescale/Logic MPC836x RDK"

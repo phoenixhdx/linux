@@ -117,14 +117,21 @@ struct ethtool_rx_list {
 #define GFAR_100_TIME   2560
 #define GFAR_10_TIME    25600
 
+/* Polycom HDX (doc 44 §7, §10): con 16 cuadros / 21 ticks el TSEC del 8343 daba
+ * 2 interrupciones por paquete enviado.  64 cuadros / 782 ticks (2 ms a 100 Mb/s;
+ * 400 us a 1 Gb/s) bajan a 0,12 por paquete y el envío UDP de 45,8 a 28,2 us de
+ * CPU por paquete.  La interrupción de TX sólo libera búferes: el retraso no se
+ * ve en la red. */
 #define DEFAULT_TX_COALESCE 1
-#define DEFAULT_TXCOUNT	16
-#define DEFAULT_TXTIME	21
+#define DEFAULT_TXCOUNT	64
+#define DEFAULT_TXTIME	782
 
-#define DEFAULT_RXTIME	21
+/* RX: 16 cuadros / 79 ticks (200 us a 100 Mb/s): antes sin coalescing, 1,75
+ * interrupciones por paquete recibido. */
+#define DEFAULT_RXTIME	79
 
-#define DEFAULT_RX_COALESCE 0
-#define DEFAULT_RXCOUNT	0
+#define DEFAULT_RX_COALESCE 1
+#define DEFAULT_RXCOUNT	16
 
 /* TBI register addresses */
 #define MII_TBICON		0x11

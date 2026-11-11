@@ -2300,15 +2300,6 @@ static void count_errors(u32 lstatus, struct net_device *ndev)
 	}
 }
 
-/* Leer IMASK de vuelta después de enmascarar en el handler: la escritura MMIO
- * queda posteada, la línea del IPIC sigue alta un instante y entra una segunda
- * interrupción por evento que solo limpia IEVENT (medido en el HDX: 1,94 irq
- * por paquete TX, 1,75 por RX; doc 44 §7).  Se puede cambiar en caliente en
- * /sys/module/gianfar/parameters/imask_flush. */
-static bool imask_flush = IS_ENABLED(CONFIG_GIANFAR_IMASK_FLUSH);
-module_param(imask_flush, bool, 0644);
-MODULE_PARM_DESC(imask_flush, "read IMASK back after masking in the IRQ handlers");
-
 static irqreturn_t gfar_receive(int irq, void *grp_id)
 {
 	struct gfar_priv_grp *grp = (struct gfar_priv_grp *)grp_id;
@@ -2327,8 +2318,6 @@ static irqreturn_t gfar_receive(int irq, void *grp_id)
 		imask = gfar_read(&grp->regs->imask);
 		imask &= IMASK_RX_DISABLED | grp->priv->rmon_overflow.imask;
 		gfar_write(&grp->regs->imask, imask);
-		if (imask_flush)
-			gfar_read(&grp->regs->imask);
 		spin_unlock_irqrestore(&grp->grplock, flags);
 		__napi_schedule(&grp->napi_rx);
 	} else {
@@ -2353,8 +2342,6 @@ static irqreturn_t gfar_transmit(int irq, void *grp_id)
 		imask = gfar_read(&grp->regs->imask);
 		imask &= IMASK_TX_DISABLED | grp->priv->rmon_overflow.imask;
 		gfar_write(&grp->regs->imask, imask);
-		if (imask_flush)
-			gfar_read(&grp->regs->imask);
 		spin_unlock_irqrestore(&grp->grplock, flags);
 		__napi_schedule(&grp->napi_tx);
 	} else {

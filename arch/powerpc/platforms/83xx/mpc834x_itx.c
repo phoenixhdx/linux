@@ -61,11 +61,29 @@ machine_device_initcall(mpc834x_itx, mpc834x_itx_declare_of_platform_devices);
  * de que arranquen los maestros DMA.  hdx_csb_tune=0 en la línea de comandos
  * lo desactiva.  Doc 44.
  *
- * El reloj del TSEC1 NO se toca: con TSEC1CM=1 (2026-11-11) el enlace subió a
- * 10 Mb/s en vez de 100 (el MDIO se reloja del TSEC1 y el divisor de MIIMCFG
- * quedó para csb/3) y el equipo se quedó sin red a los 2 minutos.
+ * El reloj del TSEC1 NO se toca: con TSEC1CM=1 (2026-11-11) el primer
+ * arranque negoció 10 Mb/s y la ganancia es mínima (doc 44 §10.2).
+ *
+ * hdx_sec_clk=2 (por defecto 3 = no tocar): el SEC (talitos) y los dos USB a
+ * csb/2 = 133 MHz, el máximo del SEC en el MPC8343EA (tabla 52 de la hoja de
+ * datos); la errata del manual (4.5.2.3) pide que ENCCM tenga la misma relación
+ * que el USB, por eso van juntos.  Va después de mpc834x_usb_cfg(), que deja el
+ * USB en 1:3.  El TSEC2 (reloj también del I2C1) no se toca.
+ * docs/hdx-fisico/investigaciones-20261111/sec-reloj.md, doc 44 §11.
  */
 static bool csb_tune __initdata = true;
+static unsigned int sec_clk __initdata = 3;
+
+static int __init sec_clk_param(char *s)
+{
+	unsigned int v;
+
+	if (kstrtouint(s, 0, &v) || v < 2 || v > 3)
+		return -EINVAL;
+	sec_clk = v;
+	return 0;
+}
+early_param("hdx_sec_clk", sec_clk_param);
 
 static int __init csb_tune_param(char *s)
 {
@@ -75,20 +93,25 @@ early_param("hdx_csb_tune", csb_tune_param);
 
 #define ACR_PIPE_DEP_RPTCNT	0x00070700	/* PIPE_DEP y RPTCNT */
 #define ACR_PIPE3_RPT3		0x00030000	/* PIPE_DEP=3, RPTCNT=0: errata TSEC6.1 */
+#define SCCR_ENC_USB		0x03f00000	/* ENCCM, USBMPHCM, USBDRCM */
+#define SCCR_ENC_USB_DIV2	0x02a00000	/* los tres a csb/2 */
 
 static void __init mpc834x_itx_csb_tune(void)
 {
 	void __iomem *immr;
 	u32 acr, sccr;
 
-	if (!csb_tune)
+	if (!csb_tune && sec_clk == 3)
 		return;
 	immr = ioremap(get_immrbase(), 0x1000);
 	if (!immr)
 		return;
 	acr = in_be32(immr + 0x800);
-	out_be32(immr + 0x800, (acr & ~ACR_PIPE_DEP_RPTCNT) | ACR_PIPE3_RPT3);
+	if (csb_tune)
+		out_be32(immr + 0x800, (acr & ~ACR_PIPE_DEP_RPTCNT) | ACR_PIPE3_RPT3);
 	sccr = in_be32(immr + 0xa08);
+	if (sec_clk == 2)
+		out_be32(immr + 0xa08, (sccr & ~SCCR_ENC_USB) | SCCR_ENC_USB_DIV2);
 	pr_info("hdx: ACR %08x -> %08x, SCCR %08x -> %08x\n", acr,
 		in_be32(immr + 0x800), sccr, in_be32(immr + 0xa08));
 	iounmap(immr);
