@@ -482,6 +482,12 @@ static bool dm6467_wants_ti(struct dm6467 *d)
  */
 static DEFINE_MUTEX(dm6467_reset_lock);	/* one reset at a time on the bus */
 
+/* one line before each access of the reset (it goes out by netconsole before the access) */
+#define DMR_TRACE(dev, fmt, ...) do {						\
+	if (reset_trace)							\
+		dev_info(dev, "dmreset: . " fmt "\n", ##__VA_ARGS__);		\
+} while (0)
+
 /*
  * The rule: a DM6467 is reset only when no PCI master can reach it.  The
  * truth is the hardware, not what a driver remembers (a reload of the
@@ -514,6 +520,14 @@ MODULE_PARM_DESC(discard_pci, "PCI address nobody decodes, where a window that p
 static bool discard_ram;
 module_param(discard_ram, bool, 0644);
 MODULE_PARM_DESC(discard_ram, "send the moved windows to 8 MiB of host RAM (16 MiB of CMA during the reset; the CMA is shared: off by default, they go to discard_pci)");
+
+static bool reset_trace = true;
+module_param(reset_trace, bool, 0644);
+MODULE_PARM_DESC(reset_trace, "each access of the Max Reset to the kernel log first (netconsole: the last line says where it stopped)");
+
+static unsigned int reset_settle_ms = 1000;
+module_param(reset_settle_ms, uint, 0644);
+MODULE_PARM_DESC(reset_settle_ms, "wait after the watchdog fires before the first read of the configuration space");
 
 static unsigned int reset_bridge_retry = 0x00010000;
 module_param(reset_bridge_retry, uint, 0644);
@@ -788,7 +802,17 @@ static int dm6467_hw_reset(struct dm6467 *d)
 	}
 	dev_info(dev, "dmreset: 2/4 bus master off (and of %d other DM6467; bridge retries %08x -> %08x), Max Reset by the watchdog\n",
 		 nothers, retry, bridge ? reset_bridge_retry : retry);
+	if (bridge) {
+		u32 bs = 0, ss = 0;
+
+		DMR_TRACE(dev, "bridge %s status before", pci_name(bridge));
+		pci_read_config_dword(bridge, 0x40, &bs);
+		pci_read_config_dword(bridge, PCI_IO_BASE, &ss);	/* secondary status in 31:16 */
+		DMR_TRACE(dev, "bridge 0x40 %08x, secondary status %04x", bs, ss >> 16);
+	}
+	DMR_TRACE(dev, "config: command = memory (bus master off)");
 	pci_write_config_dword(p, PCI_COMMAND, PCI_COMMAND_MEMORY);
+	DMR_TRACE(dev, "BAR2: the watchdog registers (Timer 2)");
 	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TCR);
 	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TGCR);
 	iowrite32(0xb, d->wdt + DM_WDT + DM_WDT_TGCR);	/* watchdog, out of reset */
@@ -796,20 +820,29 @@ static int dm6467_hw_reset(struct dm6467 *d)
 	iowrite32(0, d->wdt + DM_WDT + DM_WDT_TIM34);
 	iowrite32(0, d->wdt + DM_WDT + DM_WDT_PRD12);
 	iowrite32(0, d->wdt + DM_WDT + DM_WDT_PRD34);
+	DMR_TRACE(dev, "BAR2: the watchdog keys");
 	iowrite32(0xa5c64000, d->wdt + DM_WDT + DM_WDT_WDTCR);
 	iowrite32(0xda7e4000, d->wdt + DM_WDT + DM_WDT_WDTCR);
+	/* read back before the wrong key: the posted writes are through */
+	DMR_TRACE(dev, "BAR2: read back WDTCR (%08x expected with the keys)", 0);
+	DMR_TRACE(dev, "BAR2: WDTCR reads %08x", ioread32(d->wdt + DM_WDT + DM_WDT_WDTCR));
+	DMR_TRACE(dev, "BAR2: the wrong key (the reset fires)");
 	iowrite32(0x00004000, d->wdt + DM_WDT + DM_WDT_WDTCR);	/* a wrong key: reset */
+	DMR_TRACE(dev, "waiting %u ms before reading the configuration", reset_settle_ms);
+	msleep(reset_settle_ms);
 
 	for (i = 0; i < 50; i++) {
-		msleep(200);
+		if (i)
+			msleep(200);
+		DMR_TRACE(dev, "config read %d: id, command, BAR4", i);
 		pci_read_config_dword(p, PCI_VENDOR_ID, &id);
 		pci_read_config_dword(p, PCI_COMMAND, &cmd);
 		pci_read_config_dword(p, PCI_BASE_ADDRESS_4, &b4);
 		if (id == 0xb002104c && (b4 != bar[4] || cmd != PCI_COMMAND_MEMORY))
 			break;
 	}
-	dev_info(dev, "dmreset: 3/4 after ~%d ms: id %08x cmd %08x BAR4 %08x\n",
-		 i * 200, id, cmd, b4);
+	dev_info(dev, "dmreset: 3/4 after ~%u ms: id %08x cmd %08x BAR4 %08x\n",
+		 reset_settle_ms + i * 200, id, cmd, b4);
 	msleep(1000);
 
 	dev_info(dev, "dmreset: 4/4 BARs and command back, PCI module through BAR2\n");
@@ -818,10 +851,14 @@ static int dm6467_hw_reset(struct dm6467 *d)
 		pci_write_config_dword(p, PCI_BASE_ADDRESS_0 + 4 * i, bar[i]);
 	/* BAR5 inside the reservation of BAR4, as the script */
 	pci_write_config_dword(p, PCI_BASE_ADDRESS_5, bar[4] + 0x08000000);
+	DMR_TRACE(dev, "config: command = memory");
 	pci_write_config_dword(p, PCI_COMMAND, PCI_COMMAND_MEMORY);
+	DMR_TRACE(dev, "BAR2: PCISLVCNTL");
 	iowrite32(0x001f0001, d->pci_regs + DM_PCISLVCNTL);
+	DMR_TRACE(dev, "BAR2: the BAR masks");
 	for (i = 0; i < ARRAY_SIZE(masks); i++)
 		iowrite32(masks[i], d->pci_regs + DM_PCIBAR0MSK + 4 * i);
+	DMR_TRACE(dev, "config: the BARs again, command = memory + master");
 	for (i = 0; i < 5; i++)
 		pci_write_config_dword(p, PCI_BASE_ADDRESS_0 + 4 * i, bar[i]);
 	pci_write_config_dword(p, PCI_BASE_ADDRESS_5, 0);
