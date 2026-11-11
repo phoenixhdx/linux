@@ -14,7 +14,9 @@
  *   out_slots output slots of slot_size bytes (written by the DSP: a 16-byte
  *     head, struct hdxsrtp_ohdr of hdx-dm642-srtp-proto.h, little-endian, and
  *     the SRTP packet at +16), in the ring order of the DSP;
- *   one page with struct hdxsrtp_stat (little-endian): o_head, i_tail.
+ *   the status chunk, written by the DSP (little-endian, HDXSRTP_STAT_SIZE bytes):
+ *     struct hdxsrtp_stat, bench[], the ostat[] copies (+0x80) and struct hdxsrtp_stat2 (+0x180).
+ * An Opus input (OPUS_ENC: PCM up to 3840 bytes) may take two consecutive input buffers.
  * The process reads o_head from the stat page, consumes the slots from its
  * o_tail and returns them with HDX_SRTP_IOC_RETURN.
  */
@@ -54,9 +56,9 @@ struct hdx_srtp_ent {
 	__u32 ctx_lo;
 	__u32 ctx_hi;
 	__u32 cookie;
-	__u32 type;		/* HDXSRTP_JOB_* (0 = SRTP) */
+	__u32 type;		/* HDXSRTP_JOB_* | HDXSRTP_J_* (0 = SRTP); OPUS_* go to the Opus ring */
 	__u32 ctx_x;		/* contexts 64..95 */
-	__u32 rsvd;
+	__u32 arg;		/* the Opus channel (OPUS_* jobs) */
 };
 
 #define HDX_SRTP_QMAX	16
@@ -64,6 +66,13 @@ struct hdx_srtp_queue {
 	__u32 n;		/* in: entries; out: entries queued (the ring may be full) */
 	__u32 rsvd;
 	struct hdx_srtp_ent e[HDX_SRTP_QMAX];
+};
+
+/* an Opus channel: the 16 words of struct hdxsrtp_ocfg (host order); result: 0 or a libopus error */
+struct hdx_srtp_opus_cfg {
+	__u32 ch;
+	__u32 ocfg[16];
+	__s32 result;
 };
 
 struct hdx_srtp_stats {
@@ -76,5 +85,6 @@ struct hdx_srtp_stats {
 #define HDX_SRTP_IOC_QUEUE	_IOWR(HDX_SRTP_IOC_MAGIC, 2, struct hdx_srtp_queue)
 #define HDX_SRTP_IOC_RETURN	_IOW(HDX_SRTP_IOC_MAGIC, 3, __u32)
 #define HDX_SRTP_IOC_STATS	_IOR(HDX_SRTP_IOC_MAGIC, 4, struct hdx_srtp_stats)
+#define HDX_SRTP_IOC_OPUS_CFG	_IOWR(HDX_SRTP_IOC_MAGIC, 5, struct hdx_srtp_opus_cfg)
 
 #endif

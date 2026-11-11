@@ -65,7 +65,8 @@
 
 #define HDXSRTP_CTL_ADDR	0x87FE0000u	/* DSP address of the block */
 #define HDXSRTP_MAGIC		0x50545253u	/* "SRTP" */
-#define HDXSRTP_VERSION		3u	/* 2: cparm.pt/abs_off/ext_len/ext[], Opus jobs (DESIGN); 3: the status only by PCI master (hdxsrtp_stat) */
+#define HDXSRTP_VERSION		4u	/* 2: cparm.pt/abs_off/ext_len/ext[]; 3: the status only by PCI
+					 * master (hdxsrtp_stat); 4: Opus (oin[] ring, stat2, ostat copies) */
 
 #define HDXSRTP_NCTX		80		/* contexts (an SSRC of a viewer): 40 viewers x video + audio */
 #define HDXSRTP_NIN		64		/* input ring */
@@ -92,14 +93,30 @@
 #define HDXSRTP_JOB_OPUS_ENC	1	/* PCM frame -> Opus -> RTP -> SRTP for the mask */
 #define HDXSRTP_JOB_OPUS_DEC	2	/* plain RTP/Opus (or lost) -> PCM */
 #define HDXSRTP_J_PLAIN		(1u << 8)	/* type flag: also the plain RTP (ENC) */
+#define HDXSRTP_J_RAW		(1u << 9)	/* v4 DEC: the input is a bare Opus packet, not RTP */
+#define HDXSRTP_NOIN		16	/* v4: the Opus ring oin[] (separate: it never blocks SRTP) */
+#define HDXSRTP_OPUS_MAXIN	3840	/* v4: the largest Opus input (20 ms stereo PCM) */
 
 /* v2: caps */
 #define HDXSRTP_CAP_SRTP	(1u << 0)
 #define HDXSRTP_CAP_OPUS_ENC	(1u << 1)
 #define HDXSRTP_CAP_OPUS_DEC	(1u << 2)
+#define HDXSRTP_CAP_PREEMPT	(1u << 3)	/* v4: SRTP preempts Opus (timer interrupt) */
 
-/* v2: ohdr.ctx of the slots that are not SRTP of a context */
+/* v2: ohdr.ctx of the slots that are not SRTP of a context: PLAIN | channel (v4: | PCM) */
 #define HDXSRTP_CTX_PLAIN	0x8000u
+#define HDXSRTP_CTX_PCM		0x4000u	/* v4: decoded PCM (JOB_OPUS_DEC); else the plain RTP (ENC) */
+
+/* v4: ocfg.flags (doc 43 §7.3, accepted) */
+#define HDXSRTP_OF_FEC		(1u << 0)
+#define HDXSRTP_OF_DTX		(1u << 1)
+#define HDXSRTP_OF_VBR		(1u << 2)
+#define HDXSRTP_OF_PCM_BE	(1u << 3)	/* the host PCM is big-endian (the PPC, RTP L16) */
+#define HDXSRTP_OF_VOICE	(1u << 4)	/* OPUS_APPLICATION_VOIP */
+#define HDXSRTP_OF_LOWDELAY	(1u << 5)	/* OPUS_APPLICATION_RESTRICTED_LOWDELAY */
+#define HDXSRTP_OF_CVBR		(1u << 6)	/* constrained VBR */
+/* ocfg.rsvd[0] = OPUS_SET_MAX_BANDWIDTH (0 = none), rsvd[1] = expected loss in % (FEC);
+ * ostat.rsvd = the last libopus error.  Decoders: mono (a 20 ms frame, 1920 B, fits in a slot) */
 
 #define HDXSRTP_NOPUS		8	/* Opus channels: 1-2 encoders, 3+ decoders */
 
@@ -231,8 +248,29 @@ struct hdxsrtp_stat {
 	unsigned int fw_build;
 };					/* 0x40 bytes */
 
-#define HDXSRTP_STAT_SIZE	0x80	/* hdxsrtp_stat + bench[16] */
-#define HDXSRTP_STAT_BENCH	0x40	/* offset of bench[] in the host copy */
+/*
+ * v4: the host copy (HDXSRTP_STAT_SIZE bytes at stat_addr):
+ *   0x000 struct hdxsrtp_stat            0x040 bench[16] (after CMD_BENCH)
+ *   0x080 struct hdxsrtp_ostat[8]        (copies, after each Opus job / CMD_OPUS_CFG)
+ *   0x180 struct hdxsrtp_stat2           (the Opus ring and the preemption)
+ */
+struct hdxsrtp_stat2 {
+	unsigned int oi_tail;		/* Opus entries done */
+	int opus_err;			/* the result of the last CMD_OPUS_CFG (0 or libopus error) */
+	unsigned int opus_ticks;	/* timer ticks spent in libopus, cumulative */
+	unsigned int opus_jobs;
+	unsigned int isr_runs;		/* timer interrupts taken during Opus */
+	unsigned int isr_pkts;		/* SRTP input entries processed from the interrupt */
+	unsigned int isr_ticks;		/* ticks spent in the interrupt */
+	unsigned int max_wait_ticks;	/* the longest an SRTP entry waited while Opus ran */
+	unsigned int stack_used;	/* bytes of the DSP stack ever used (once a second) */
+	unsigned int rsvd[7];
+};
+
+#define HDXSRTP_STAT_SIZE	0x200
+#define HDXSRTP_STAT_BENCH	0x040
+#define HDXSRTP_STAT_OSTAT	0x080
+#define HDXSRTP_STAT_2		0x180
 
 /* bench[]: CPU cycles (timer ticks x 8) per operation, averaged over cmd_arg iterations */
 #define HDXSRTP_B_AES128	0	/* one AES-128 block */
@@ -280,7 +318,8 @@ struct hdxsrtp_ctl {
 	unsigned int o_tail;		/* output slots returned */
 	unsigned int o_nslots;		/* read at START (<= HDXSRTP_NOUT) */
 	unsigned int stat_addr;		/* bus address of struct hdxsrtp_stat (0 = none) */
-	unsigned int rsvd1[9];
+	unsigned int oi_head;		/* v4: Opus entries queued in oin[] */
+	unsigned int rsvd1[8];
 
 	/* 0x0c0: bench results (DSP) */
 	unsigned int bench[HDXSRTP_NBENCH];
@@ -291,7 +330,8 @@ struct hdxsrtp_ctl {
 	struct hdxsrtp_cparm cparm[HDXSRTP_NCTX];	/* 0x1100..0x38ff (v1: 64 up to 0x30ff) */
 	struct hdxsrtp_cstat cstat[HDXSRTP_NCTX];	/* 0x3900..0x3dff */
 	struct hdxsrtp_ocfg ocfg[HDXSRTP_NOPUS];	/* v2: 0x3e00..0x3fff */
-	struct hdxsrtp_ostat ostat[HDXSRTP_NOPUS];	/* v2: 0x4000..0x40ff */
+	struct hdxsrtp_ostat ostat[HDXSRTP_NOPUS];	/* v2: 0x4000..0x40ff (not read by the host) */
+	struct hdxsrtp_in oin[HDXSRTP_NOIN];		/* v4: 0x4100..0x42ff, the Opus ring */
 };
 
 #define HDXSRTP_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxsrtp_ctl, f))

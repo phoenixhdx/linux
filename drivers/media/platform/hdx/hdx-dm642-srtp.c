@@ -43,7 +43,7 @@ static int dsp = 3;
 module_param(dsp, int, 0644);
 MODULE_PARM_DESC(dsp, "the DM642 of the engine (0..3; the #1 drives DVI 2)");
 
-static char *firmware = "hdx/dm642-srtp.out";
+static char *firmware = "hdx/dm642-webrtc.out";	/* SRTP + Opus; hdx/dm642-srtp.out: SRTP only */
 module_param(firmware, charp, 0644);
 MODULE_PARM_DESC(firmware, "the engine firmware of the DM642");
 
@@ -69,6 +69,7 @@ static struct {
 	unsigned int nin, nout, nch;
 	struct chunk *ch;		/* in buffers, then out slots, then the stat page */
 	u32 i_head;
+	u32 oi_head;
 	u32 cmd_seq;
 } S;
 
@@ -124,11 +125,6 @@ static int hello(void)
 }
 
 /* buffer i of the whole area (input buffers first, then output slots) */
-static void *slot_cpu(unsigned int i)
-{
-	return S.ch[i / SPC].cpu + (i % SPC) * HDXSRTP_SLOT;
-}
-
 static u32 slot_bus(unsigned int i)
 {
 	return S.ch[i / SPC].bus + (i % SPC) * HDXSRTP_SLOT;
@@ -223,6 +219,8 @@ static int engine_start(void)
 	ctl_wr(HDXSRTP_OFF(o_tail), 0);
 	ctl_wr(HDXSRTP_OFF(i_head), 0);
 	S.i_head = 0;
+	S.oi_head = 0;
+	ctl_wr(HDXSRTP_OFF(oi_head), 0);
 	ret = command(HDXSRTP_CMD_START, 0, 1000);
 	if (!ret && ST(state) != HDXSRTP_ST_RUNNING)
 		ret = -EIO;
@@ -297,36 +295,67 @@ static int srtp_mmap(struct file *f, struct vm_area_struct *vma)
 	return ret;
 }
 
+static u32 st2_rd(unsigned int word)
+{
+	rmb();
+	return le32_to_cpu(READ_ONCE(((__le32 *)((u8 *)stat_page() + HDXSRTP_STAT_2))[word]));
+}
+
 static long do_queue(struct hdx_srtp_queue *q)
 {
-	struct hdxsrtp_stat *st = stat_page();
-	u32 i_tail = le32_to_cpu(READ_ONCE(st->i_tail));
+	u32 i_tail = ST(i_tail), oi_tail = st2_rd(0);
 	unsigned int k;
+	bool srtp = false, opus = false;
 
 	if (q->n > HDX_SRTP_QMAX)
 		return -EINVAL;
 	for (k = 0; k < q->n; k++) {
 		struct hdx_srtp_ent *e = &q->e[k];
+		u32 kind = e->type & 0xff, addr;
 		__le32 w[8];
 
-		if (S.i_head - i_tail >= HDXSRTP_NIN)
-			break;
-		if (e->buf >= S.nin || e->len > HDXSRTP_MAXPKT)
+		if (e->buf >= S.nin)
 			return -EINVAL;
-		w[0] = cpu_to_le32(slot_bus(e->buf));
+		if (kind == HDXSRTP_JOB_SRTP) {
+			if (e->len > HDXSRTP_MAXPKT)
+				return -EINVAL;
+			if (S.i_head - i_tail >= HDXSRTP_NIN)
+				break;
+		} else if (kind == HDXSRTP_JOB_OPUS_ENC || kind == HDXSRTP_JOB_OPUS_DEC) {
+			/* up to 3840 bytes: consecutive buffers of the same DMA chunk */
+			if (e->len > HDXSRTP_OPUS_MAXIN || e->arg >= HDXSRTP_NOPUS ||
+			    (e->buf % SPC) * HDXSRTP_SLOT + e->len > CHUNK)
+				return -EINVAL;
+			if (S.oi_head - oi_tail >= HDXSRTP_NOIN)
+				break;
+		} else {
+			return -EINVAL;
+		}
+		addr = slot_bus(e->buf);
+		w[0] = cpu_to_le32(addr);
 		w[1] = cpu_to_le32(e->len);
 		w[2] = cpu_to_le32(e->ctx_lo);
 		w[3] = cpu_to_le32(e->ctx_hi);
 		w[4] = cpu_to_le32(e->cookie);
 		w[5] = cpu_to_le32(e->type);
-		w[6] = 0;
+		w[6] = cpu_to_le32(e->arg);
 		w[7] = cpu_to_le32(e->ctx_x);
-		dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(in) +
-				      (S.i_head % HDXSRTP_NIN) * sizeof(struct hdxsrtp_in), w, sizeof(w));
-		S.i_head++;
+		if (kind == HDXSRTP_JOB_SRTP) {
+			dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(in) +
+					      (S.i_head % HDXSRTP_NIN) * sizeof(struct hdxsrtp_in), w, sizeof(w));
+			S.i_head++;
+			srtp = true;
+		} else {
+			dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(oin) +
+					      (S.oi_head % HDXSRTP_NOIN) * sizeof(struct hdxsrtp_in), w, sizeof(w));
+			S.oi_head++;
+			opus = true;
+		}
 	}
-	if (k)
+	if (srtp)
 		ctl_wr(HDXSRTP_OFF(i_head), S.i_head);
+	if (opus)
+		ctl_wr(HDXSRTP_OFF(oi_head), S.oi_head);
 	q->n = k;
 	return 0;
 }
@@ -379,6 +408,29 @@ static long srtp_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		}
 		ret = do_queue(&q);
 		if (!ret && copy_to_user(u, &q, sizeof(q)))
+			ret = -EFAULT;
+		break;
+	}
+	case HDX_SRTP_IOC_OPUS_CFG: {
+		struct hdx_srtp_opus_cfg c;
+		__le32 w[16];
+		unsigned int i;
+
+		if (copy_from_user(&c, u, sizeof(c))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (c.ch >= HDXSRTP_NOPUS) {
+			ret = -EINVAL;
+			break;
+		}
+		for (i = 0; i < 16; i++)
+			w[i] = cpu_to_le32(c.ocfg[i]);
+		dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(ocfg) +
+				      c.ch * sizeof(struct hdxsrtp_ocfg), w, sizeof(w));
+		ret = command(HDXSRTP_CMD_OPUS_CFG, c.ch, 200);	/* libopus init: < 1 ms */
+		c.result = (s32)st2_rd(1);
+		if (!ret && copy_to_user(u, &c, sizeof(c)))
 			ret = -EFAULT;
 		break;
 	}
