@@ -103,6 +103,14 @@ config GIANFAR
 	  and MPC86xx family of chips, the eTSEC on LS1021A and the FEC
 	  on the 8540.
 
+config GIANFAR_IMASK_FLUSH
+	bool "Gianfar: read IMASK back in the IRQ handlers by default"
+	depends on GIANFAR
+	help
+	  Flush the posted IMASK write before returning from the interrupt
+	  handler, so the level IRQ is not taken a second time.  Default of
+	  the imask_flush module parameter.
+
 source "drivers/net/ethernet/freescale/dpaa/Kconfig"
 source "drivers/net/ethernet/freescale/dpaa2/Kconfig"
 source "drivers/net/ethernet/freescale/enetc/Kconfig"

@@ -50,11 +50,56 @@ machine_device_initcall(mpc834x_itx, mpc834x_itx_declare_of_platform_devices);
  * Setup the architecture
  *
  */
+#ifdef CONFIG_MPC834x_ITX_CSB_TUNE
+/*
+ * El U-Boot 1.2.0 del Polycom HDX deja el árbitro del CSB sin pipeline
+ * (ACR PIPE_DEP=0, RPTCNT=0) y el TSEC1 a csb/3 (SCCR = 0xffffffff).  Las
+ * placas de referencia de Freescale con el mismo CSB de 266 MHz (MPC8349E-mITX,
+ * MPC8349EMDS) ponen PIPE_DEP=3, RPTCNT=3 y TSEC1CM=1 (csb).  Se aplica antes
+ * de que arranquen los maestros DMA.  El TSEC2 no se toca: su reloj es también
+ * el del I2C1.  hdx_csb_tune=0 en la línea de comandos lo desactiva.  Doc 44.
+ */
+static bool csb_tune __initdata = true;
+
+static int __init csb_tune_param(char *s)
+{
+	return kstrtobool(s, &csb_tune);
+}
+early_param("hdx_csb_tune", csb_tune_param);
+
+#define ACR_PIPE_DEP_RPTCNT	0x00070700	/* PIPE_DEP y RPTCNT */
+#define ACR_PIPE3_RPT3		0x00030300
+#define SCCR_TSEC1CM		0xc0000000
+#define SCCR_TSEC1CM_CSB	0x40000000
+
+static void __init mpc834x_itx_csb_tune(void)
+{
+	void __iomem *immr;
+	u32 acr, sccr;
+
+	if (!csb_tune)
+		return;
+	immr = ioremap(get_immrbase(), 0x1000);
+	if (!immr)
+		return;
+	acr = in_be32(immr + 0x800);
+	out_be32(immr + 0x800, (acr & ~ACR_PIPE_DEP_RPTCNT) | ACR_PIPE3_RPT3);
+	sccr = in_be32(immr + 0xa08);
+	out_be32(immr + 0xa08, (sccr & ~SCCR_TSEC1CM) | SCCR_TSEC1CM_CSB);
+	pr_info("hdx: ACR %08x -> %08x, SCCR %08x -> %08x\n", acr,
+		in_be32(immr + 0x800), sccr, in_be32(immr + 0xa08));
+	iounmap(immr);
+}
+#else
+static inline void mpc834x_itx_csb_tune(void) { }
+#endif
+
 static void __init mpc834x_itx_setup_arch(void)
 {
 	mpc83xx_setup_arch();
 
 	mpc834x_usb_cfg();
+	mpc834x_itx_csb_tune();
 }
 
 define_machine(mpc834x_itx) {

@@ -42,6 +42,14 @@ config MPC834x_ITX
 	  Be aware that PCI initialization is the bootloader's
 	  responsibility.
 
+config MPC834x_ITX_CSB_TUNE
+	bool "Polycom HDX: CSB arbiter pipelining and TSEC1 at csb clock"
+	depends on MPC834x_ITX
+	help
+	  The HDX U-Boot 1.2.0 leaves ACR PIPE_DEP=0/RPTCNT=0 and TSEC1 at
+	  csb/3.  Set them as the Freescale reference boards do (3/3, csb)
+	  in setup_arch.  Disable at boot with hdx_csb_tune=0.
+
 config MPC836x_RDK
 	bool "Freescale/Logic MPC836x RDK"
 	select DEFAULT_UIMAGE
