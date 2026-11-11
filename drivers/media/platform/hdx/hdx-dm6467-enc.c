@@ -1771,6 +1771,7 @@ static void small_default(unsigned int sw, unsigned int sh, unsigned int *w, uns
 static void branch_pause(struct enc_chip *c, int k);
 static int slot_reconfig(struct enc_chip *c, int k, int mode, int section, unsigned int w,
 			 unsigned int h, unsigned int fps, unsigned int profile, unsigned int bitrate);
+static int branch_teardown(struct enc_chip *c, int k);
 static void chip_pause(struct enc_chip *c);
 
 /* A chain for a chip alone: the capture and two encoders */
@@ -1795,8 +1796,13 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 
 			if (x->mode != MODE_SPLIT || !x->built)
 				continue;
-			/* the split encoder reused as the full-size one of a chip alone */
-			chk(x, &err, "SetFrameRate", x->vch, "%u", hz);
+			/*
+			 * the split encoder reused as the full-size one of a chip alone;
+			 * made for the split, it has no VideoChannel[100]: the decimation
+			 * then in VideoChannel[7]
+			 */
+			chk(x, &err, "SetFrameRate", x->vch, "%u",
+			    x->slot[0].vch2 ? hz : min(hz, 30u));
 			if (!err)
 				x->mode = MODE_SINGLE;
 			if (!err)
@@ -1922,13 +1928,15 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 			c->section = k + 1;
 			c->wait_idr = false;
 			c->idr_count = 0;
-			if (c->slot[0].created) {
-				err = slot_reconfig(c, 0, MODE_SPLIT, k + 1, sw, sh, hz, profile,
-						    bitrate / 2);
-			} else {
-				slot_defaults(&c->slot[0], sw, sh, hz, profile, bitrate / 2);
-				chain_encoder(c, &err, 0);
-			}
+			/*
+			 * Into the split, a new encoder: one reused (closed and opened
+			 * with the section changed) gave no picture (§13), one made anew
+			 * after freeing the old one did (§12).
+			 */
+			if (!err)
+				err = branch_teardown(c, 0);
+			slot_defaults(&c->slot[0], sw, sh, hz, profile, bitrate / 2);
+			chain_encoder(c, &err, 0);
 		}
 		if (!err) {
 			enc_pair.log2_mfn = 0;
@@ -2133,6 +2141,67 @@ static int branch_resume(struct enc_chip *c, int k)
 	return err;
 }
 
+
+/*
+ * Only an encoder branch taken apart: the capture keeps running (taking the
+ * capture apart and building it again hangs armavc, §10).  The branch is
+ * unhooked from VideoChannel[7] first, so that no picture flows into it.
+ * Used only to enter the split: a reused encoder does not split (§13).
+ */
+static int branch_teardown(struct enc_chip *c, int k)
+{
+	struct enc_slot *s = &c->slot[k];
+	int err = 0;
+
+	if (!s->created)
+		return 0;
+	if (s->owner)
+		return -EBUSY;
+	c->building = true;
+	pr_info(DRV_NAME ": DM6467 #%d: encoder %d (%ux%u) taken apart\n", c->idx,
+		k ? 206 : 106, s->w, s->h);
+	if (!s->detached)
+		chk(c, &err, "DeleteOutput", c->vch, "%x %u",
+		    s->hooked_vch2 ? s->vch2 : s->img2, c->proc);
+	if (s->vch2)
+		chk(c, &err, "SetEnable", s->vch2, "0");
+	chk(c, &err, "SetEnable", s->img2, "0");
+	chk(c, &err, "SetEnable", s->enc, "0");
+	msleep(200);	/* the pictures in the branch */
+	if (s->vch2)
+		chk(c, &err, "ChangeState", s->vch2, "3");
+	chk(c, &err, "ChangeState", s->img2, "3");
+	chk(c, &err, "ChangeState", s->enc, "3");
+	if (s->enc == c->dbuf_owner) {
+		/* its buffers for ProxyReturnBuf go with it; the other encoder asks again */
+		unsigned int i, n = c->ndbuf;
+
+		spin_lock(&c->lock);
+		c->ndbuf = 0;
+		spin_unlock(&c->lock);
+		for (i = 0; i < n; i++)
+			chk(c, &err, "ProxyFreeMem", s->enc, "%x", c->dbuf[i]);
+		c->dbuf_owner = 0;
+	}
+	mod_free(c, &err, s->enc);
+	mod_free(c, &err, s->img2);
+	if (s->vch2)
+		mod_free(c, &err, s->vch2);
+	if (!err && c->slot[!k].created && !c->ndbuf)
+		chain_dbufs(c, c->slot[!k].enc);
+	s->created = false;
+	s->paused = false;
+	s->hooked_vch2 = false;
+	s->detached = false;
+	s->vch2 = s->img2 = s->enc = 0;
+	s->au_len = 0;
+	s->au_bad = false;
+	if (err) {
+		pr_err(DRV_NAME ": DM6467 #%d: the branch did not come apart (%d)\n", c->idx, err);
+		c->broken = true;
+	}
+	return err;
+}
 
 /*
  * An encoder branch reused with other parameters, without freeing anything
