@@ -63,8 +63,7 @@
 
 #define DRV_NAME		"hdx-dm6467-enc"
 #define ENC_NCHIPS		2		/* the DM6467 #0 and #1 see the HDAM */
-#define ENC_NSLOTS		3		/* encoders per chip: [106], [206] (§8.37) and the split [306] */
-#define SPLIT_SLOT		2		/* the split encoder: made once, hooked or not (§14) */
+#define ENC_NSLOTS		2		/* encoders per chip (§8.37) */
 #define ENC_MAX_NODES		6
 #define ENC_NUM_INPUTS		3		/* the three PixelWorks */
 #define KNUTE_OUT_HDAM		4
@@ -74,10 +73,6 @@
 #define COOKIE_REMMSG		(COOKIE_BASE + 0xfe)
 #define COOKIE_UNPACK0		(COOKIE_BASE + 0xff)	/* the output of H26xEncoder[106] */
 #define COOKIE_UNPACK1		(COOKIE_BASE + 0xfd)	/* the output of H26xEncoder[206] */
-#define COOKIE_UNPACK2		(COOKIE_BASE + 0xfb)	/* the output of H26xEncoder[306] */
-
-static const u32 enc_cookies[] = { COOKIE_UNPACK0, COOKIE_UNPACK1, COOKIE_UNPACK2 };
-#define ENC_INST(k)		(100 * ((k) + 1) + 6)	/* 106, 206, 306 */
 
 #define POOL_PAGE		4096
 #define NDBUF			64	/* one per slot of the DaVinci's data ring */
@@ -877,7 +872,7 @@ static void pair_fast_update(int type)
 	unsigned int k;
 
 	for (k = 0; k < ENC_NCHIPS; k++)
-		fast_update(&enc_chips[k], &enc_chips[k].slot[SPLIT_SLOT], type);
+		fast_update(&enc_chips[k], &enc_chips[k].slot[0], type);
 }
 
 static void pair_flush(struct enc_pair *p, struct enc_section *drop, unsigned int *nd)
@@ -1027,8 +1022,7 @@ static void au_complete(struct enc_chip *c, int k)
 	s->aus++;
 	s->bytes += len;
 	if (c->mode == MODE_SPLIT) {
-		if (k == SPLIT_SLOT)
-			pair_section(c, s->au, len);
+		pair_section(c, s->au, len);
 		goto out;
 	}
 	spin_lock(&c->lock);
@@ -1194,7 +1188,7 @@ static void chip_data(void *priv, u32 phys, u32 len)
 	head[0x40] = '\0';
 	if (sscanf(head, "%*x %*u CALL %*s %x", &dst) != 1)
 		dst = 0;
-	k = dst == COOKIE_UNPACK2 ? 2 : dst == COOKIE_UNPACK1 ? 1 : 0;
+	k = dst == COOKIE_UNPACK1 ? 1 : 0;
 
 	buf = b + 0x40;
 	desclen = buf[8] | buf[9] << 8;
@@ -1617,13 +1611,13 @@ static void chain_dbufs(struct enc_chip *c, u32 h);
 static int chain_encoder(struct enc_chip *c, int *err, int k)
 {
 	struct enc_slot *s = &c->slot[k];
-	unsigned int w = s->w, h = s->h, inst = 100 * (k + 1), ck = 0x10 * (k + 1);
+	unsigned int w = s->w, h = s->h, inst = k ? 200 : 100, ck = k ? 0x20 : 0x10;
 	const char *wt = "enc1 6 32768 1 1 0 0";	/* both in enc1: PLCMV is not reentrant */
 	char fnv[128], fbs[128];
 	int smode;
 
 	c->building = true;
-	s->cookie = enc_cookies[k];
+	s->cookie = k ? COOKIE_UNPACK1 : COOKIE_UNPACK0;
 	/* the split chain goes without VideoChannel[100] (§8.35: no decimation) */
 	if (c->mode != MODE_SPLIT)
 		s->vch2 = mk(c, err, "VideoChannel", COOKIE_BASE + ck, inst);
@@ -1777,8 +1771,7 @@ static void small_default(unsigned int sw, unsigned int sh, unsigned int *w, uns
 static void branch_pause(struct enc_chip *c, int k);
 static int slot_reconfig(struct enc_chip *c, int k, int mode, int section, unsigned int w,
 			 unsigned int h, unsigned int fps, unsigned int profile, unsigned int bitrate);
-static void slot_detach(struct enc_chip *c, int *err, int k);
-static void slot_attach(struct enc_chip *c, int *err, int k);
+static int branch_teardown(struct enc_chip *c, int k);
 static void chip_pause(struct enc_chip *c);
 
 /* A chain for a chip alone: the capture and two encoders */
@@ -1804,26 +1797,18 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 			if (x->mode != MODE_SPLIT || !x->built)
 				continue;
 			/*
-			 * the split encoder off the capture (kept), the full-size one of
-			 * the chip alone back on it, or made if it never was
+			 * the split encoder reused as the full-size one of a chip alone;
+			 * made for the split, it has no VideoChannel[100]: the decimation
+			 * then in VideoChannel[7]
 			 */
-			slot_detach(x, &err, SPLIT_SLOT);
-			chk(x, &err, "SetFrameRate", x->vch, "%u", hz);
-			if (err)
-				break;
-			x->mode = MODE_SINGLE;
-			if (x->slot[0].created) {
-				slot_attach(x, &err, 0);
-				if (x == c && k == 0 && (x->slot[0].w != w || x->slot[0].h != h ||
-							 x->slot[0].profile != profile))
-					err = err ?: slot_reconfig(x, 0, MODE_SINGLE, 0, w, h, fps,
-								   profile, bitrate);
-			} else {
-				slot_defaults(&x->slot[0], sw, sh, min(hz, 30u),
-					      x == c && k == 0 ? profile : 100,
-					      x == c && k == 0 ? bitrate : 4000000);
-				chain_encoder(x, &err, 0);
-			}
+			chk(x, &err, "SetFrameRate", x->vch, "%u",
+			    x->slot[0].vch2 ? hz : min(hz, 30u));
+			if (!err)
+				x->mode = MODE_SINGLE;
+			if (!err)
+				err = slot_reconfig(x, 0, MODE_SINGLE, 0, sw, sh, min(hz, 30u),
+						    x == c && k == 0 ? profile : 100,
+						    x == c && k == 0 ? bitrate : 4000000);
 		}
 		if (!err && k == 1) {
 			if (c->slot[1].created)
@@ -1927,9 +1912,15 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 
 			chip_pause(c);
 			/* the second encoder off the capture (kept, not freed: §12) */
-			/* the encoders of the chip alone off the capture (kept, §14) */
-			slot_detach(c, &err, 0);
-			slot_detach(c, &err, 1);
+			if (c->slot[1].created) {
+				struct enc_slot *s1 = &c->slot[1];
+
+				chk(c, &err, "DeleteOutput", c->vch, "%x %u",
+				    s1->hooked_vch2 ? s1->vch2 : s1->img2, c->proc);
+				chk(c, &err, "SetEnable", s1->enc, "0");
+				s1->hooked_vch2 = false;
+				s1->detached = true;
+			}
 			chk(c, &err, "SetFrameRate", c->vch, "60");
 			if (err)
 				break;
@@ -1938,18 +1929,14 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 			c->wait_idr = false;
 			c->idr_count = 0;
 			/*
-			 * The split encoder [306]: made the first time (with nothing
-			 * freed before), afterwards only hooked again.  A reused encoder
-			 * did not split (§13); one made after freeing another only
-			 * worked once per chip (§14).
+			 * Into the split, a new encoder: one reused (closed and opened
+			 * with the section changed) gave no picture (§13), one made anew
+			 * after freeing the old one did (§12).
 			 */
-			if (c->slot[SPLIT_SLOT].created) {
-				slot_attach(c, &err, SPLIT_SLOT);
-				chk(c, &err, "SetRate", c->slot[SPLIT_SLOT].enc, "%u", bitrate / 2);
-			} else {
-				slot_defaults(&c->slot[SPLIT_SLOT], sw, sh, hz, profile, bitrate / 2);
-				chain_encoder(c, &err, SPLIT_SLOT);
-			}
+			if (!err)
+				err = branch_teardown(c, 0);
+			slot_defaults(&c->slot[0], sw, sh, hz, profile, bitrate / 2);
+			chain_encoder(c, &err, 0);
 		}
 		if (!err) {
 			enc_pair.log2_mfn = 0;
@@ -1985,14 +1972,14 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 		c->src_w = sw;
 		c->src_h = sh;
 		c->src_hz = hz;
-		slot_defaults(&c->slot[SPLIT_SLOT], sw, sh, hz, profile, bitrate / 2);
+		slot_defaults(&c->slot[0], sw, sh, hz, profile, bitrate / 2);
 		c->wait_idr = false;
 		c->idr_count = 0;
 		pr_info(DRV_NAME ": DM6467 #%d: split chain (section %d of 2) for %ux%u@%u\n",
 			c->idx, c->section, sw, sh, hz);
 		err = 0;
 		chain_capture(c, &err, 60, 4);
-		chain_encoder(c, &err, SPLIT_SLOT);
+		chain_encoder(c, &err, 0);
 		if (err) {
 			c->broken = true;
 			return err;
@@ -2025,12 +2012,12 @@ static void chip_pause(struct enc_chip *c)
 	if (!c->built || !c->capturing || c->broken)
 		return;
 	for (k = 0; k < ENC_NSLOTS; k++)
-		if (c->slot[k].created && !c->slot[k].detached && (resume_fix & 1))
+		if (c->slot[k].created && (resume_fix & 1))
 			chk(c, &err, "SetRate", c->slot[k].enc, "64000");
 	err = 0;
 	chk(c, &err, "SetEnable", c->vin, "0");
 	for (k = 0; k < ENC_NSLOTS && !idle_keep_enc; k++)
-		if (c->slot[k].created && !c->slot[k].detached)
+		if (c->slot[k].created)
 			chk(c, &err, "SetEnable", c->slot[k].enc, "0");
 	c->capturing = false;
 	/* nothing streams: the rings at the slow pace */
@@ -2046,7 +2033,7 @@ static int chip_resume(struct enc_chip *c)
 	if (c->capturing)
 		return 0;
 	for (k = 0; k < ENC_NSLOTS && !idle_keep_enc; k++)
-		if (c->slot[k].created && !c->slot[k].detached)
+		if (c->slot[k].created)
 			chk(c, &err, "SetEnable", c->slot[k].enc, "1");
 	for (k = 0; k < ENC_NSLOTS; k++) {
 		struct enc_slot *s = &c->slot[k];
@@ -2155,43 +2142,65 @@ static int branch_resume(struct enc_chip *c, int k)
 }
 
 
-
-/* an encoder off VideoChannel[7] and disabled, kept as it is (no close, no free) */
-static void slot_detach(struct enc_chip *c, int *err, int k)
+/*
+ * Only an encoder branch taken apart: the capture keeps running (taking the
+ * capture apart and building it again hangs armavc, §10).  The branch is
+ * unhooked from VideoChannel[7] first, so that no picture flows into it.
+ * Used only to enter the split: a reused encoder does not split (§13).
+ */
+static int branch_teardown(struct enc_chip *c, int k)
 {
 	struct enc_slot *s = &c->slot[k];
+	int err = 0;
 
-	if (*err || !s->created || s->detached)
-		return;
-	chk(c, err, "DeleteOutput", c->vch, "%x %u", s->hooked_vch2 ? s->vch2 : s->img2, c->proc);
-	if (s->hooked_vch2)
-		chk(c, err, "SetEnable", s->vch2, "0");
-	chk(c, err, "SetEnable", s->img2, "0");
-	chk(c, err, "SetEnable", s->enc, "0");
-	if (!*err) {
-		s->detached = true;
-		s->paused = false;
-		s->au_len = 0;
+	if (!s->created)
+		return 0;
+	if (s->owner)
+		return -EBUSY;
+	c->building = true;
+	pr_info(DRV_NAME ": DM6467 #%d: encoder %d (%ux%u) taken apart\n", c->idx,
+		k ? 206 : 106, s->w, s->h);
+	if (!s->detached)
+		chk(c, &err, "DeleteOutput", c->vch, "%x %u",
+		    s->hooked_vch2 ? s->vch2 : s->img2, c->proc);
+	if (s->vch2)
+		chk(c, &err, "SetEnable", s->vch2, "0");
+	chk(c, &err, "SetEnable", s->img2, "0");
+	chk(c, &err, "SetEnable", s->enc, "0");
+	msleep(200);	/* the pictures in the branch */
+	if (s->vch2)
+		chk(c, &err, "ChangeState", s->vch2, "3");
+	chk(c, &err, "ChangeState", s->img2, "3");
+	chk(c, &err, "ChangeState", s->enc, "3");
+	if (s->enc == c->dbuf_owner) {
+		/* its buffers for ProxyReturnBuf go with it; the other encoder asks again */
+		unsigned int i, n = c->ndbuf;
+
+		spin_lock(&c->lock);
+		c->ndbuf = 0;
+		spin_unlock(&c->lock);
+		for (i = 0; i < n; i++)
+			chk(c, &err, "ProxyFreeMem", s->enc, "%x", c->dbuf[i]);
+		c->dbuf_owner = 0;
 	}
-}
-
-/* and back on it, as it was */
-static void slot_attach(struct enc_chip *c, int *err, int k)
-{
-	struct enc_slot *s = &c->slot[k];
-
-	if (*err || !s->created || !s->detached)
-		return;
-	chk(c, err, "SetEnable", s->enc, "1");
-	chk(c, err, "SetEnable", s->img2, "1");
-	if (s->hooked_vch2) {
-		chk(c, err, "SetEnable", s->vch2, "1");
-		chk(c, err, "AddOutput", c->vch, "%x %u", s->vch2, c->proc);
-	} else {
-		chk(c, err, "AddOutput", c->vch, "%x %u", s->img2, c->proc);
+	mod_free(c, &err, s->enc);
+	mod_free(c, &err, s->img2);
+	if (s->vch2)
+		mod_free(c, &err, s->vch2);
+	if (!err && c->slot[!k].created && !c->ndbuf)
+		chain_dbufs(c, c->slot[!k].enc);
+	s->created = false;
+	s->paused = false;
+	s->hooked_vch2 = false;
+	s->detached = false;
+	s->vch2 = s->img2 = s->enc = 0;
+	s->au_len = 0;
+	s->au_bad = false;
+	if (err) {
+		pr_err(DRV_NAME ": DM6467 #%d: the branch did not come apart (%d)\n", c->idx, err);
+		c->broken = true;
 	}
-	if (!*err)
-		s->detached = false;
+	return err;
 }
 
 /*
@@ -2218,7 +2227,7 @@ static int slot_reconfig(struct enc_chip *c, int k, int mode, int section, unsig
 		return -EBUSY;
 	c->building = true;
 	pr_info(DRV_NAME ": DM6467 #%d: encoder %d %ux%u -> %ux%u%s, reused\n", c->idx,
-		ENC_INST(k), s->w, s->h, w, h, mode == MODE_SPLIT ? " (split)" : "");
+		k ? 206 : 106, s->w, s->h, w, h, mode == MODE_SPLIT ? " (split)" : "");
 	/* off the capture, then closed */
 	if (s->detached)
 		;
@@ -2286,7 +2295,7 @@ static int slot_create_live(struct enc_chip *c, int k, unsigned int w, unsigned 
 	slot_defaults(&c->slot[k], w, h, fps, profile, bitrate);
 	c->slot[k].paused = false;
 	pr_info(DRV_NAME ": DM6467 #%d: encoder %d at %ux%u on the running chain\n", c->idx,
-		ENC_INST(k), w, h);
+		k ? 206 : 106, w, h);
 	chain_encoder(c, &err, k);
 	if (err)
 		c->broken = true;
@@ -2415,7 +2424,7 @@ static int enc_take_unit(struct enc_node *n)
 			return -EBUSY;
 		if (!(c0->mode == MODE_SPLIT && c1->mode == MODE_SPLIT && c0->built && c1->built &&
 		      !c0->broken && !c1->broken && c0->src_w == sw && c0->src_h == sh &&
-		      c0->src_hz == hz && c0->slot[SPLIT_SLOT].profile == prof)) {
+		      c0->src_hz == hz && c0->slot[0].profile == prof)) {
 			ret = pair_build(sw, sh, hz, prof, n->bitrate);
 			if (ret)
 				return ret;
@@ -2423,7 +2432,7 @@ static int enc_take_unit(struct enc_node *n)
 		for (k = 0; k < ENC_NCHIPS; k++) {
 			int err = 0;
 
-			chk(&enc_chips[k], &err, "SetRate", enc_chips[k].slot[SPLIT_SLOT].enc, "%d",
+			chk(&enc_chips[k], &err, "SetRate", enc_chips[k].slot[0].enc, "%d",
 			    n->bitrate / 2);
 			if (err)
 				return err;
@@ -2498,7 +2507,7 @@ static int enc_take_unit(struct enc_node *n)
 		return ret;
 started:
 	dev_info(&n->vdev.dev, "streaming H.264 %ux%u@%u on the DM6467 #%d, encoder %d\n",
-		 w, h, fps, c->idx, ENC_INST(slot));
+		 w, h, fps, c->idx, slot ? 206 : 106);
 	return 0;
 }
 
@@ -2555,7 +2564,7 @@ static void enc_rate_work(struct work_struct *w)
 	} else if (n->mode == MODE_SPLIT) {
 		for (k = 0; k < ENC_NCHIPS; k++) {
 			err = 0;
-			chk(&enc_chips[k], &err, "SetRate", enc_chips[k].slot[SPLIT_SLOT].enc, "%d",
+			chk(&enc_chips[k], &err, "SetRate", enc_chips[k].slot[0].enc, "%d",
 			    n->bitrate / 2);
 		}
 	}
@@ -2968,10 +2977,9 @@ static int enc_status_show(struct seq_file *m, void *unused)
 			if (!s->created)
 				continue;
 			seq_printf(m, "  H26xEncoder[%d]: %ux%u@%u profile %u %u b/s, %lu AUs %lu KiB, %lu long NALs joined, %s\n",
-				   ENC_INST(i), s->w, s->h, s->fps, s->profile, s->bitrate, s->aus,
+				   i ? 206 : 106, s->w, s->h, s->fps, s->profile, s->bitrate, s->aus,
 				   s->bytes / 1024, s->joins, s->owner ?
 				   video_device_node_name(&s->owner->vdev) :
-				   s->detached ? "(off the capture)" :
 				   s->paused ? "(no stream, paused)" : "(no stream)");
 		}
 	}
