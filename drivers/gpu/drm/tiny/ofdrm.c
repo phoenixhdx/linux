@@ -578,12 +578,23 @@ struct ofdrm_device {
 	 * hsi_lock serializa el camino de la imagen de las dos fuentes: el
 	 * fb de firmware (screen_base) es UN solo buffer intermedio para los
 	 * dos CRTC, y el registro de pagina HSI de cada OSD se toca alrededor
-	 * de cada copia.  staging_owner dice de que fuente es el contenido
-	 * actual de screen_base (-1 = de ninguna): si es de la otra, el
-	 * siguiente frame se compone entero, no solo las filas dañadas.
+	 * de cada copia.
+	 *
+	 * row_owner[y] dice de que fuente es la fila y de screen_base
+	 * (OFDRM_ROW_NONE = de ninguna): el staging es "por fuente" fila a
+	 * fila.  Un cuadro de una fuente compone sus rectangulos dañados y,
+	 * enteras, sólo las filas que va a llevar al OSD y que hoy tienen
+	 * contenido de la otra fuente (ofdrm_blit_rows()).  Antes era un solo
+	 * dueño para todo el buffer: con dos monitores, cada DIRTYFB alternaba
+	 * de fuente y se componía y copiaba al OSD el plano entero (doc 47
+	 * §4.2, §7.1).
 	 */
 	struct mutex hsi_lock;
-	int staging_owner;
+	u8 *row_owner;
+	unsigned int stg_rows;		/* filas de screen_base (alto del fb de firmware) */
+
+	/* el "background" (logo de fábrica) de los 9450: -1 = sin tocar, 0 = apagado, 1 = encendido */
+	int bg_state;
 
 	/* colormap */
 	void __iomem *cmap_base;
@@ -1166,6 +1177,19 @@ module_param(fpga_rw_bar, ulong, 0444);
 MODULE_PARM_DESC(fpga_rw_bar, "phys del BAR1 de la ControlFPGA (comm regs del escalador 9450); 0 = sin escalador");
 
 /*
+ * El logo de Polycom que se ve al encender en los dos DVI es el "background"
+ * de cada Gennum 9450, que lo saca de su propia flash (catálogo 20 §7).
+ * vhad.ko lo apaga con TurnOffBackground = 0x11d [0x10, 0]
+ * (re/out/vhad.c:757).  Con scaler_bg_off el driver lo manda a los dos 9450
+ * al tomar la pantalla (probe) y después de cada SetMode, así se ve la
+ * consola (la bandera) y no el logo.  En vivo: "background off|on" en
+ * /dev/hdxvideo.  Apagado por defecto hasta probarlo en el equipo.
+ */
+static bool scaler_bg_off;
+module_param(scaler_bg_off, bool, 0444);
+MODULE_PARM_DESC(scaler_bg_off, "apagar el background (logo de fabrica) de los dos 9450 al tomar la pantalla y tras cada SetMode");
+
+/*
  * Contadores del scanout: dicen cuantos bytes de video movio la CPU y
  * cuantos movio el motor eLo DMA.  Se leen en
  * /sys/module/ofdrm/parameters/{scanout_cpu_bytes,scanout_dma_bytes}.
@@ -1202,6 +1226,40 @@ static const void *ofdrm_staging_ptr(const struct ofdrm_device *odev)
 	return odev->screen_base.is_iomem ?
 	       (const void __force *)odev->screen_base.vaddr_iomem :
 	       odev->screen_base.vaddr;
+}
+
+/*
+ * El staging por fuente, fila a fila (ver row_owner en ofdrm_device).
+ * Todo con hsi_lock.
+ */
+#define OFDRM_ROW_NONE	0xff
+
+static void ofdrm_rows_set(struct ofdrm_device *odev, int y0, int y1, u8 owner)
+{
+	y0 = max(y0, 0);
+	y1 = min_t(int, y1, odev->stg_rows);
+	if (y1 > y0)
+		memset(odev->row_owner + y0, owner, y1 - y0);
+}
+
+static bool ofdrm_rows_owned(const struct ofdrm_device *odev, int y0, int y1, u8 owner)
+{
+	y0 = max(y0, 0);
+	y1 = min_t(int, y1, odev->stg_rows);
+	for (; y0 < y1; y0++)
+		if (odev->row_owner[y0] != owner)
+			return false;
+	return true;
+}
+
+/* Las filas de la fuente dejan de valer (el staging ya no tiene su imagen). */
+static void ofdrm_rows_drop(struct ofdrm_device *odev, u8 owner)
+{
+	unsigned int y;
+
+	for (y = 0; y < odev->stg_rows; y++)
+		if (odev->row_owner[y] == owner)
+			odev->row_owner[y] = OFDRM_ROW_NONE;
 }
 
 /* Registros de control HSI dentro de BAR0+0xa000: OSD0 ctrl = +2 words. */
@@ -1281,7 +1339,8 @@ static void ofdrm_scanout_hsi_rot(struct ofdrm_device *odev,
 {
 	unsigned int dw = (rot & 1) ? h : w;	/* ancho del OSD girado */
 	unsigned int dh = (rot & 1) ? w : h;	/* alto del OSD girado */
-	unsigned int stride = osd_stride ? osd_stride : dw * bpp;
+	/* el 9450 lee el OSD con el pitch del fb (1920 px), como el camino sin girar */
+	unsigned int stride = osd_stride ? osd_stride : odev->pitch;
 	const void __iomem *src = (const void __iomem __force *)ofdrm_staging_ptr(odev);
 	void __iomem *osd = osrc->osd;
 	unsigned int fb_pitch = odev->pitch;
@@ -1538,6 +1597,18 @@ static int ofdrm_scanout_dma(struct ofdrm_device *odev,
  * (OSD0 para MAIN, OSD1 para SEC), paginando con su registro de pagina.  Se
  * llama con hsi_lock tomado.
  */
+/*
+ * Si ofdrm_scanout_hsi() usa el doble buffer del OSD para esta fuente (y por
+ * lo tanto lleva también las filas del cuadro anterior, prev_y0..prev_y1).
+ */
+static bool ofdrm_osd_flips(const struct ofdrm_device *odev,
+			    const struct ofdrm_source *osrc)
+{
+	unsigned int os = osd_stride ? osd_stride : odev->pitch;
+
+	return os == odev->pitch && odev->fpga_rw && osrc->scaler_w;
+}
+
 static void ofdrm_scanout_hsi(struct ofdrm_device *odev,
 			      struct ofdrm_source *osrc, int y0, int y1)
 {
@@ -1564,7 +1635,7 @@ static void ofdrm_scanout_hsi(struct ofdrm_device *odev,
 		 * cuadro y las del anterior (que la zona oculta todavia no tiene)
 		 * y despues se le dice al 9450 que la muestre.
 		 */
-		bool flip = odev->fpga_rw && osrc->scaler_w;
+		bool flip = ofdrm_osd_flips(odev, osrc);
 		unsigned int back = osrc->osd_front ^ 1;
 		int c0 = y0, c1 = y1;
 		u32 row0 = 0;
@@ -1699,6 +1770,23 @@ static int ofdrm_9450_cmd(struct ofdrm_device *odev, unsigned int ch, u16 op,
 	return (((r >> 24) & 0xff) | ((r >> 8) & 0xff00)) & 0xffff;
 }
 
+/*
+ * El "background" del 9450 "ch" (el logo de fábrica de su flash, catálogo
+ * 20 §7): 0x11d [0x10, on].  Apagarlo es TurnOffBackground de vhad.ko
+ * (re/out/vhad.c:757); "on" = 1 es por simetría con las otras sub-órdenes
+ * del 0x11d ([0x14, on], [1, on]): no está en vhad.ko.
+ */
+#define HSI_9450_BACKGROUND	0x10	/* 0x11d [0x10, on] */
+
+static int ofdrm_9450_background(struct ofdrm_device *odev, unsigned int ch, bool on)
+{
+	u16 bg[2] = { HSI_9450_BACKGROUND, on };
+
+	if (!odev->fpga_rw)
+		return -ENODEV;
+	return ofdrm_9450_cmd(odev, ch, 0x11d, bg, 2);
+}
+
 /* Tabla modo->código 9450 (col1 de vidmodetable de vhad.ko), resolución exacta. */
 static u16 ofdrm_9450_mode_code(unsigned int w, unsigned int h)
 {
@@ -1748,6 +1836,9 @@ static void ofdrm_set_scaler(struct ofdrm_source *src, unsigned int w,
 	src->scaler_h = h;
 	src->win_valid = false;		/* el SetMode puede haberla movido */
 	odev->n_setmode++;
+	/* por si el SetMode vuelve a prender el background */
+	if (odev->bg_state >= 0)
+		ofdrm_9450_background(odev, src->index, odev->bg_state);
 	drm_info(&odev->dev, "escalador 9450 #%u: salida %ux%u (code 0x%x)\n",
 		 src->index, w, h, code);
 	return;
@@ -1848,6 +1939,39 @@ static void ofdrm_blit_damage(struct ofdrm_device *odev,
 		*y1 = dst_clip.y2;
 }
 
+/*
+ * Compone enteras (todo el ancho del plano) las filas [y0,y1) del staging
+ * que no son de la fuente "owner", y las marca suyas.  Las coordenadas del
+ * fb y las del staging coinciden (el plano empieza en 0,0; igual que en
+ * ofdrm_blit_damage()).  Con hsi_lock.
+ */
+static void ofdrm_blit_rows(struct ofdrm_device *odev,
+			    struct drm_plane_state *plane_state,
+			    u8 owner, int y0, int y1)
+{
+	struct drm_rect full = drm_plane_state_src(plane_state);
+	int x0 = full.x1 >> 16, w = drm_rect_width(&full) >> 16;
+	int d0 = INT_MAX, d1 = 0;	/* no se usan: las filas las elige el que llama */
+	int y, e;
+
+	y0 = max(y0, plane_state->dst.y1);
+	y1 = min(y1, plane_state->dst.y2);
+	y1 = min_t(int, y1, odev->stg_rows);
+	for (y = max(y0, 0); y < y1; y = e) {
+		struct drm_rect r;
+
+		if (odev->row_owner[y] == owner) {
+			e = y + 1;
+			continue;
+		}
+		for (e = y + 1; e < y1 && odev->row_owner[e] != owner; e++)
+			;
+		drm_rect_init(&r, x0, y, w, e - y);
+		ofdrm_blit_damage(odev, plane_state, &r, &d0, &d1);
+		ofdrm_rows_set(odev, y, e, owner);
+	}
+}
+
 static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 						     struct drm_atomic_state *state)
 {
@@ -1905,31 +2029,74 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	    (plane_state->rotation & DRM_MODE_ROTATE_MASK) == DRM_MODE_ROTATE_0 &&
 	    !plane_state->src_x && !plane_state->src_y) {
 		ret = ofdrm_scanout_dma(odev, src, fb, 0, fb->height);
-		if (!ret)
+		if (!ret) {
+			/* el staging no tiene este cuadro */
+			ofdrm_rows_drop(odev, src->index);
 			goto out_unlock;
+		}
 		pr_warn_ratelimited("scanout por DMA fallo (%d); sigo por la CPU\n",
 				    ret);
 	}
 
-	/*
-	 * El fb de firmware es un solo buffer para las dos fuentes: si lo
-	 * ultimo que se compuso en el era de la otra fuente, las filas no
-	 * dañadas no son de esta, y hay que componer el plano entero.
-	 */
-	if (odev->staging_owner != (int)src->index) {
-		struct drm_rect full = drm_plane_state_src(plane_state);
+	if ((plane_state->rotation & DRM_MODE_ROTATE_MASK) != DRM_MODE_ROTATE_0) {
+		/*
+		 * Girado se reescribe el OSD entero desde el staging: tiene
+		 * que tener el plano entero de esta fuente.
+		 */
+		if (!ofdrm_rows_owned(odev, plane_state->dst.y1,
+				      plane_state->dst.y2, src->index)) {
+			struct drm_rect full = drm_plane_state_src(plane_state);
 
-		drm_rect_init(&damage, full.x1 >> 16, full.y1 >> 16,
-			      drm_rect_width(&full) >> 16,
-			      drm_rect_height(&full) >> 16);
-		ofdrm_blit_damage(odev, plane_state, &damage, &y0, &y1);
+			drm_rect_init(&damage, full.x1 >> 16, full.y1 >> 16,
+				      drm_rect_width(&full) >> 16,
+				      drm_rect_height(&full) >> 16);
+			ofdrm_blit_damage(odev, plane_state, &damage, &y0, &y1);
+			ofdrm_rows_set(odev, plane_state->dst.y1,
+				       plane_state->dst.y2, src->index);
+		} else {
+			drm_atomic_helper_damage_iter_init(&iter, old_plane_state,
+							   plane_state);
+			drm_atomic_for_each_plane_damage(&iter, &damage)
+				ofdrm_blit_damage(odev, plane_state, &damage,
+						  &y0, &y1);
+		}
 	} else {
+		/*
+		 * El staging por fuente (row_owner): primero las filas dañadas,
+		 * después las que ofdrm_scanout_hsi() va a llevar al OSD (las
+		 * dañadas y, con el doble buffer, las del cuadro anterior, todo
+		 * el rango entre medio).  Las que hoy son de la otra fuente se
+		 * componen enteras; en las que ya son de esta basta el daño.
+		 */
+		int d0 = INT_MAX, d1 = 0, n0, n1;
+
 		drm_atomic_helper_damage_iter_init(&iter, old_plane_state,
 						   plane_state);
-		drm_atomic_for_each_plane_damage(&iter, &damage)
-			ofdrm_blit_damage(odev, plane_state, &damage, &y0, &y1);
+		drm_atomic_for_each_plane_damage(&iter, &damage) {
+			struct drm_rect c = plane_state->dst;
+
+			if (drm_rect_intersect(&c, &damage)) {
+				d0 = min(d0, c.y1);
+				d1 = max(d1, c.y2);
+			}
+		}
+		if (d1 > d0) {
+			n0 = d0;
+			n1 = d1;
+			if (scanout_osd && !odev->osd_hidden[src->index] &&
+			    ofdrm_osd_flips(odev, src)) {
+				n0 = min(n0, src->prev_y0);
+				n1 = max(n1, src->prev_y1);
+			}
+			ofdrm_blit_rows(odev, plane_state, src->index, n0, n1);
+
+			drm_atomic_helper_damage_iter_init(&iter, old_plane_state,
+							   plane_state);
+			drm_atomic_for_each_plane_damage(&iter, &damage)
+				ofdrm_blit_damage(odev, plane_state, &damage,
+						  &y0, &y1);
+		}
 	}
-	odev->staging_owner = src->index;
 
 	/*
 	 * Puente de scanout: empujar las filas que cambiaron al OSD de la
@@ -1942,27 +2109,29 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 	/* con la ruta "video" el OSD de esta fuente queda transparente */
 	if (scanout_osd && y1 > y0 && !odev->osd_hidden[src->index]) {
 		unsigned int rot = plane_state->rotation & DRM_MODE_ROTATE_MASK;
+		/*
+		 * Girado se gira el plano (el modo del monitor), no el fb de
+		 * firmware entero: con 1920x1080 un monitor de 1280x1024 veía
+		 * columnas y filas del staging fuera de su plano (de la otra
+		 * fuente) y la imagen corrida.
+		 */
+		unsigned int rw = drm_rect_width(&plane_state->dst);
+		unsigned int rh = drm_rect_height(&plane_state->dst);
 
 		switch (rot) {
 		case DRM_MODE_ROTATE_0:
 			ofdrm_scanout_hsi(odev, src, y0, y1);
 			break;
 		case DRM_MODE_ROTATE_90:
-			ofdrm_scanout_hsi_rot(odev, src, 1,
-					      odev->mode.hdisplay,
-					      odev->mode.vdisplay,
+			ofdrm_scanout_hsi_rot(odev, src, 1, rw, rh,
 					      odev->format->cpp[0]);
 			break;
 		case DRM_MODE_ROTATE_180:
-			ofdrm_scanout_hsi_rot(odev, src, 2,
-					      odev->mode.hdisplay,
-					      odev->mode.vdisplay,
+			ofdrm_scanout_hsi_rot(odev, src, 2, rw, rh,
 					      odev->format->cpp[0]);
 			break;
 		case DRM_MODE_ROTATE_270:
-			ofdrm_scanout_hsi_rot(odev, src, 3,
-					      odev->mode.hdisplay,
-					      odev->mode.vdisplay,
+			ofdrm_scanout_hsi_rot(odev, src, 3, rw, rh,
 					      odev->format->cpp[0]);
 			break;
 		}
@@ -2006,8 +2175,13 @@ static void ofdrm_primary_plane_helper_atomic_disable(struct drm_plane *plane,
 		iosys_map_memset(&dst, 0, 0, linepixels * dst_format->cpp[0]);
 		iosys_map_incr(&dst, dst_pitch);
 	}
-	/* el fb de firmware ya no tiene el frame de ninguna fuente */
-	odev->staging_owner = -1;
+	/*
+	 * Esas filas ya no tienen la imagen de ninguna fuente (las de la
+	 * otra tampoco: quedaron en negro), y lo que quede de esta tampoco
+	 * sirve para el próximo cuadro.
+	 */
+	ofdrm_rows_set(odev, dst_clip.y1, dst_clip.y2, OFDRM_ROW_NONE);
+	ofdrm_rows_drop(odev, to_ofdrm_source_plane(plane)->index);
 	mutex_unlock(&odev->hsi_lock);
 
 	drm_dev_exit(idx);
@@ -3588,15 +3762,20 @@ static void ofdrm_osd_show_src(struct ofdrm_device *odev, unsigned int i)
 {
 	struct ofdrm_source *src = &odev->sources[i];
 
+	struct drm_plane_state *ps = src->plane.state;
+
 	if (!odev->osd_hidden[i])
 		return;
 	odev->osd_hidden[i] = false;
-	if (odev->staging_owner != (int)i)
+	if (!ps || !ps->visible)
 		return;
 	mutex_lock(&odev->hsi_lock);
-	src->prev_y0 = 0;
-	src->prev_y1 = odev->mode.vdisplay;
-	ofdrm_scanout_hsi(odev, src, 0, odev->mode.vdisplay);
+	/* sólo si el staging tiene todavía la imagen entera de esta fuente */
+	if (ofdrm_rows_owned(odev, ps->dst.y1, ps->dst.y2, i)) {
+		src->prev_y0 = 0;
+		src->prev_y1 = odev->mode.vdisplay;
+		ofdrm_scanout_hsi(odev, src, 0, odev->mode.vdisplay);
+	}
 	mutex_unlock(&odev->hsi_lock);
 }
 
@@ -3636,6 +3815,7 @@ static const char * const ofdrm_route_names[] = { "auto", "manual", "video" };
  *   osd show|hide             la consola encima del video, o transparente
  *   reapply                   reprograma todo con el modo actual (el único
  *                             comando que vuelve a poner el modo del 9450)
+ *   background off|on         el logo de fábrica de los dos 9450 (0x11d [0x10, x])
  *
  * Varios comandos en una sola escritura, separados por ';' o '\n', se
  * aplican juntos: primero se actualiza el estado y después el hardware una
@@ -3697,6 +3877,22 @@ static int ofdrm_ctl_one(struct ofdrm_device *odev, char *cmd, bool *dirty,
 		*osd = 0;
 	} else if (!strcmp(cmd, "reapply")) {
 		*full = true;
+	} else if (!strcmp(cmd, "background off") || !strcmp(cmd, "background on")) {
+		bool on = !strcmp(cmd, "background on");
+		int r;
+
+		if (!odev->fpga_rw)
+			return -ENODEV;
+		odev->bg_state = on;
+		/* el 0x11d no se cruza con un SetFrameBuffer del doble buffer */
+		mutex_lock(&odev->hsi_lock);
+		for (i = 0; i < ARRAY_SIZE(odev->sources); i++) {
+			r = ofdrm_9450_background(odev, i, on);
+			if (r < 0)
+				drm_warn(&odev->dev, "escalador 9450 #%u: background %s: %d\n",
+					 i, on ? "on" : "off", r);
+		}
+		mutex_unlock(&odev->hsi_lock);
 	} else {
 		return -EINVAL;
 	}
@@ -3774,6 +3970,8 @@ static ssize_t ofdrm_ctl_read(struct file *f, char __user *ubuf, size_t n, loff_
 	len += scnprintf(buf + len, sizeof(buf) - len, "\nosd %s %s\n",
 			 odev->osd_hidden[0] ? "hide" : "show",
 			 odev->osd_hidden[1] ? "hide" : "show");
+	len += scnprintf(buf + len, sizeof(buf) - len, "background %s\n",
+			 odev->bg_state < 0 ? "-" : odev->bg_state ? "on" : "off");
 	len += scnprintf(buf + len, sizeof(buf) - len,
 			 "count setmode %u txmode %u route %u window %u xbar %u\n",
 			 odev->n_setmode, odev->n_txmode, odev->n_route, odev->n_win,
@@ -4015,7 +4213,7 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 	mutex_init(&odev->xbar_lock);
 	mutex_init(&odev->hsi_lock);
 	init_completion(&odev->scanout_done);
-	odev->staging_owner = -1;
+	odev->bg_state = -1;
 
 	/*
 	 * Las ventanas OSD de la FPGA (BAR2/BAR3) salen del device tree
@@ -4193,6 +4391,11 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 	 */
 
 	iosys_map_set_vaddr_iomem(&odev->screen_base, screen_base);
+	odev->stg_rows = height;
+	odev->row_owner = devm_kmalloc(&pdev->dev, height, GFP_KERNEL);
+	if (!odev->row_owner)
+		return ERR_PTR(-ENOMEM);
+	memset(odev->row_owner, OFDRM_ROW_NONE, height);
 	odev->mode = ofdrm_mode(width, height);
 	odev->format = format;
 	odev->pitch = linebytes;
@@ -4246,6 +4449,14 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 					odev->fpga_rw = NULL;
 				} else {
 					drm_info(dev, "escalador 9450 en BAR1 0x%lx, listo\n", fpga_rw_bar);
+					if (scaler_bg_off) {
+						int r0 = ofdrm_9450_background(odev, 0, false);
+						int r1 = ofdrm_9450_background(odev, 1, false);
+
+						odev->bg_state = 0;
+						drm_info(dev, "escalador 9450: background apagado (#0 %d, #1 %d)\n",
+							 r0, r1);
+					}
 				}
 			}
 		}
