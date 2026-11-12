@@ -65,8 +65,9 @@
 
 #define HDXSRTP_CTL_ADDR	0x87FE0000u	/* DSP address of the block */
 #define HDXSRTP_MAGIC		0x50545253u	/* "SRTP" */
-#define HDXSRTP_VERSION		4u	/* 2: cparm.pt/abs_off/ext_len/ext[]; 3: the status only by PCI
-					 * master (hdxsrtp_stat); 4: Opus (oin[] ring, stat2, ostat copies) */
+#define HDXSRTP_VERSION		5u	/* 2: cparm.pt/abs_off/ext_len/ext[]; 3: the status only by PCI
+					 * master (hdxsrtp_stat); 4: Opus (oin[] ring, stat2, ostat copies);
+					 * 5: HDXSRTP_J_HDR (the header of each context in the entry) */
 
 #define HDXSRTP_NCTX		80		/* contexts (an SSRC of a viewer): 40 viewers x video + audio */
 #define HDXSRTP_NIN		64		/* input ring */
@@ -94,6 +95,16 @@
 #define HDXSRTP_JOB_OPUS_DEC	2	/* plain RTP/Opus (or lost) -> PCM */
 #define HDXSRTP_J_PLAIN		(1u << 8)	/* type flag: also the plain RTP (ENC) */
 #define HDXSRTP_J_RAW		(1u << 9)	/* v4 DEC: the input is a bare Opus packet, not RTP */
+/*
+ * v5 SRTP: the entry carries the sequence and timestamp of each context (VideoRoom, doc 52: the
+ * plugin rewrites them per subscriber).  The buffer is n records of 8 bytes and then the RTP
+ * (at 8n); arg = n; the mask (ctx_lo/hi/x) is ignored: the contexts are those of the records.
+ * Record k: word 0 = context | seq_out << 16, word 1 = ts_out (little-endian words).  For each
+ * record the DSP sets seq_off = seq_out - seq_in and ts_off = ts_out - ts_in of that context
+ * (it needs HDXSRTP_F_SEQ | HDXSRTP_F_TS) and protects the RTP for it, in record order.
+ */
+#define HDXSRTP_J_HDR		(1u << 10)
+#define HDXSRTP_HDR_REC		8	/* bytes of a record */
 #define HDXSRTP_NOIN		16	/* v4: the Opus ring oin[] (separate: it never blocks SRTP) */
 #define HDXSRTP_OPUS_MAXIN	3840	/* v4: the largest Opus input (20 ms stereo PCM) */
 
@@ -102,6 +113,7 @@
 #define HDXSRTP_CAP_OPUS_ENC	(1u << 1)
 #define HDXSRTP_CAP_OPUS_DEC	(1u << 2)
 #define HDXSRTP_CAP_PREEMPT	(1u << 3)	/* v4: SRTP preempts Opus (timer interrupt) */
+#define HDXSRTP_CAP_HDR		(1u << 4)	/* v5: HDXSRTP_J_HDR */
 
 /* v2: ohdr.ctx of the slots that are not SRTP of a context: PLAIN | channel (v4: | PCM) */
 #define HDXSRTP_CTX_PLAIN	0x8000u
