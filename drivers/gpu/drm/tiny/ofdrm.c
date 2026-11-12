@@ -472,6 +472,15 @@ struct ofdrm_source {
 	 */
 	unsigned int osd_front;		/* zona que se ve: 0 o 1 */
 	int prev_y0, prev_y1;		/* filas escritas en el cuadro anterior */
+	/*
+	 * Cambios de zona que todavía tienen que llevar el cuadro entero: la
+	 * zona oculta sólo está "un cuadro atrasada" (prev_y0..prev_y1) en el
+	 * régimen normal.  Después de borrar el OSD (osd hide, ruta de video),
+	 * de un SetMode, del arranque o de que el motor par escribiera la
+	 * ventana, las dos zonas pueden tener cualquier cosa: los dos cambios
+	 * de zona siguientes van enteros.
+	 */
+	unsigned int full_flips;
 
 	/*
 	 * El motor peer-to-peer (el puente 104c:9065 de TI) puede escribir
@@ -1609,6 +1618,35 @@ static bool ofdrm_osd_flips(const struct ofdrm_device *odev,
 	return os == odev->pitch && odev->fpga_rw && osrc->scaler_w;
 }
 
+/*
+ * Las filas [*c0,*c1) que ofdrm_scanout_hsi() lleva al OSD para un cuadro
+ * con las filas dañadas [y0,y1): con el doble buffer, también las del
+ * cuadro anterior (la zona oculta va un cuadro atrasada), o todas si la
+ * zona oculta no tiene el cuadro (full_flips).  El staging tiene que tener
+ * todas esas filas de la fuente (ofdrm_blit_rows()).
+ */
+static void ofdrm_osd_span(const struct ofdrm_device *odev,
+			   const struct ofdrm_source *osrc, int y0, int y1,
+			   int *c0, int *c1)
+{
+	*c0 = y0;
+	*c1 = y1;
+	if (!ofdrm_osd_flips(odev, osrc))
+		return;
+	*c0 = min(*c0, osrc->prev_y0);
+	*c1 = max(*c1, osrc->prev_y1);
+	if (osrc->full_flips) {
+		*c0 = 0;
+		*c1 = max_t(int, *c1, odev->mode.vdisplay);
+	}
+}
+
+/* La zona oculta (y la que se ve) no tienen el cuadro: los dos próximos cambios van enteros. */
+static void ofdrm_osd_stale(struct ofdrm_source *osrc)
+{
+	osrc->full_flips = 2;
+}
+
 static void ofdrm_scanout_hsi(struct ofdrm_device *odev,
 			      struct ofdrm_source *osrc, int y0, int y1)
 {
@@ -1645,11 +1683,12 @@ static void ofdrm_scanout_hsi(struct ofdrm_device *odev,
 		dma_addr_t sdma;
 
 		if (flip) {
-			c0 = min(y0, osrc->prev_y0);
-			c1 = max(y1, osrc->prev_y1);
+			ofdrm_osd_span(odev, osrc, y0, y1, &c0, &c1);
 			osrc->prev_y0 = y0;
 			osrc->prev_y1 = y1;
 			row0 = back * OFDRM_OSD_FLIP_ROWS;
+			if (osrc->full_flips)
+				osrc->full_flips--;
 		}
 		a   = (u32)osd_base + (row0 + (u32)c0) * os;
 		end = (u32)osd_base + (row0 + (u32)c1) * os;
@@ -1836,6 +1875,7 @@ static void ofdrm_set_scaler(struct ofdrm_source *src, unsigned int w,
 	src->scaler_h = h;
 	src->win_valid = false;		/* el SetMode puede haberla movido */
 	odev->n_setmode++;
+	ofdrm_osd_stale(src);		/* otro ancho activo: las zonas, enteras */
 	/* por si el SetMode vuelve a prender el background */
 	if (odev->bg_state >= 0)
 		ofdrm_9450_background(odev, src->index, odev->bg_state);
@@ -2070,6 +2110,13 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 		 */
 		int d0 = INT_MAX, d1 = 0, n0, n1;
 
+		/*
+		 * Otro fb en el plano (otro dueño del DRM, el mixer que vuelve,
+		 * fbcon): las zonas del OSD tienen el anterior, van enteras.
+		 */
+		if (!old_plane_state || old_plane_state->fb != fb)
+			ofdrm_osd_stale(src);
+
 		drm_atomic_helper_damage_iter_init(&iter, old_plane_state,
 						   plane_state);
 		drm_atomic_for_each_plane_damage(&iter, &damage) {
@@ -2083,11 +2130,8 @@ static void ofdrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 		if (d1 > d0) {
 			n0 = d0;
 			n1 = d1;
-			if (scanout_osd && !odev->osd_hidden[src->index] &&
-			    ofdrm_osd_flips(odev, src)) {
-				n0 = min(n0, src->prev_y0);
-				n1 = max(n1, src->prev_y1);
-			}
+			if (scanout_osd && !odev->osd_hidden[src->index])
+				ofdrm_osd_span(odev, src, d0, d1, &n0, &n1);
 			ofdrm_blit_rows(odev, plane_state, src->index, n0, n1);
 
 			drm_atomic_helper_damage_iter_init(&iter, old_plane_state,
@@ -3591,6 +3635,8 @@ static void ofdrm_osd_clear(struct ofdrm_device *odev, struct ofdrm_source *src,
 	ofdrm_restore_hsi_page(odev, src);
 	src->prev_y0 = 0;
 	src->prev_y1 = rows;
+	/* las dos zonas quedaron en cero: los dos próximos cambios de zona, enteros */
+	ofdrm_osd_stale(src);
 	mutex_unlock(&odev->hsi_lock);
 }
 
@@ -3770,7 +3816,11 @@ static void ofdrm_osd_show_src(struct ofdrm_device *odev, unsigned int i)
 	if (!ps || !ps->visible)
 		return;
 	mutex_lock(&odev->hsi_lock);
-	/* sólo si el staging tiene todavía la imagen entera de esta fuente */
+	ofdrm_osd_stale(src);
+	/*
+	 * Sólo si el staging tiene todavía la imagen entera de esta fuente;
+	 * si no, el próximo cuadro (y el siguiente) la llevan entera.
+	 */
 	if (ofdrm_rows_owned(odev, ps->dst.y1, ps->dst.y2, i)) {
 		src->prev_y0 = 0;
 		src->prev_y1 = odev->mode.vdisplay;
@@ -4535,9 +4585,10 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 
 		src->odev = odev;
 		src->index = i;
-		/* la zona oculta del OSD arranca sin nada: el primer cuadro va entero */
+		/* las zonas del OSD arrancan sin nada: los dos primeros cuadros, enteros */
 		src->prev_y0 = 0;
 		src->prev_y1 = height;
+		src->full_flips = 2;
 
 		primary_plane = &src->plane;
 		ret = drm_universal_plane_init(dev, primary_plane, 0, &ofdrm_primary_plane_funcs,
@@ -5215,6 +5266,9 @@ static int ofdrm_ioctl_scanout_owner(struct drm_device *dev, void *data,
 	 * que deja su contador de bytes de CPU en cero.
 	 */
 	if (args->engine == HDX_ENGINE_NONE) {
+		/* la ventana la escribió el motor par: las zonas, enteras */
+		if (src->p2p)
+			ofdrm_osd_stale(src);
 		src->p2p = false;
 		src->p2p_addr = 0;
 		src->p2p_len = 0;
