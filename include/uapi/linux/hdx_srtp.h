@@ -79,6 +79,32 @@ struct hdx_srtp_stats {
 	__u32 w[24];		/* struct hdxsrtp_stat (the copy the DSP writes in the host), then 0 */
 };
 
+/*
+ * v6: /dev/hdx-srtp-vr, the VideoRoom partition (doc 52 §14): Janus.  Its ring, buffers, output
+ * slots and status are in the memory of the host, mapped by mmap(0, map_size):
+ *   ctl_off:  the control chunk: the ring (nring struct hdxsrtp_in, little-endian), the word
+ *             "entries queued" (head_off), the word "slots returned" (otail_off), the status
+ *             (stat_off, struct hdxsrtp_p1stat written by the DSP);
+ *   buf_off:  nbufs buffers of slot_size bytes (bus address: buf_bus[i / bufs_per_chunk] +
+ *             (i % bufs_per_chunk) * slot_size); the process writes there the SRTP to decrypt (DEC:
+ *             the plain RTP comes back in place) or the plain RTP and the records (FAN);
+ *   slot_off: nslots output slots (struct hdxsrtp_ohdr + SRTP), in the ring order of the DSP.
+ * The process writes the entries and then the head word (with a barrier); the DSP polls it.
+ * HDX_SRTP_IOC_CTX on this device loads an output context (ctx_lo..ctx_hi: the ones the daemon is
+ * not using; -EBUSY if it is); HDX_SRTP_IOC_ICTX an input context (idx < HDXSRTP_NICTX; cparm:
+ * profile, the REMOTE master key and salt).  The engine boots with the first open of either device.
+ */
+struct hdx_srtp_vr_info {
+	__u32 map_size;
+	__u32 ctl_off, nring, head_off, otail_off, stat_off;
+	__u32 buf_off, nbufs, slot_size, bufs_per_chunk;
+	__u32 slot_off, nslots;
+	__u32 nctx, nictx;
+	__u32 fw_version, caps;
+	__u32 buf_bus[16];		/* bus addresses of the chunks of buffers */
+	__u32 rsvd[8];
+};
+
 #define HDX_SRTP_IOC_MAGIC	'S'
 #define HDX_SRTP_IOC_INFO	_IOR(HDX_SRTP_IOC_MAGIC, 0, struct hdx_srtp_info)
 #define HDX_SRTP_IOC_CTX	_IOW(HDX_SRTP_IOC_MAGIC, 1, struct hdx_srtp_ctx)
@@ -86,5 +112,7 @@ struct hdx_srtp_stats {
 #define HDX_SRTP_IOC_RETURN	_IOW(HDX_SRTP_IOC_MAGIC, 3, __u32)
 #define HDX_SRTP_IOC_STATS	_IOR(HDX_SRTP_IOC_MAGIC, 4, struct hdx_srtp_stats)
 #define HDX_SRTP_IOC_OPUS_CFG	_IOWR(HDX_SRTP_IOC_MAGIC, 5, struct hdx_srtp_opus_cfg)
+#define HDX_SRTP_IOC_VR_INFO	_IOR(HDX_SRTP_IOC_MAGIC, 6, struct hdx_srtp_vr_info)
+#define HDX_SRTP_IOC_ICTX	_IOW(HDX_SRTP_IOC_MAGIC, 7, struct hdx_srtp_ctx)
 
 #endif

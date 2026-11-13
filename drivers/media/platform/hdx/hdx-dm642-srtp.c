@@ -60,9 +60,27 @@ struct chunk {
 	dma_addr_t bus;
 };
 
+/* v6: the VideoRoom partition (doc 52 §14), all in the host: control chunk + buffers + slots */
+#define VR_NRING	128
+#define VR_BUF_CH	8			/* 8 x 32 = 256 buffers */
+#define VR_SLOT_CH	8			/* 256 output slots */
+#define VR_NCH		(1 + VR_BUF_CH + VR_SLOT_CH)
+/* the control chunk: the descriptor (for the DSP), the ring, the head word, the o_tail word, the status */
+#define VR_DESC_OFF	0x0000
+#define VR_RING_OFF	0x1000
+#define VR_HEAD_OFF	0x2000
+#define VR_OTAIL_OFF	0x2040
+#define VR_STAT_OFF	0x2080
+
+enum { OWN_NONE, OWN_MAIN, OWN_VR };
+
 static struct {
 	struct mutex lock;
-	bool open;
+	bool open;			/* /dev/hdx-srtp (the daemon) */
+	bool vr_open;			/* /dev/hdx-srtp-vr (Janus) */
+	unsigned int users;		/* the engine runs while > 0 */
+	u8 owner[HDXSRTP_NCTX];		/* who loaded each output context */
+	struct chunk vch[VR_NCH];
 	struct rproc *rproc;
 	struct device *dma;
 	char prev_fw[64];
@@ -195,6 +213,7 @@ static int engine_start(void)
 	}
 	S.rproc = r;
 	S.dma = &dm642_rproc_link(r)->pdev->dev;
+	memset(S.owner, 0, sizeof(S.owner));
 	strscpy(S.prev_fw, r->firmware ?: "", sizeof(S.prev_fw));
 	ret = alloc_mem();
 	if (ret)
@@ -246,6 +265,69 @@ err_put:
 
 /* ------------------------------------------------------------------ */
 
+/* partition 0 again (the daemon reopened while Janus kept the engine): its rings from zero */
+static int p0_restart(void)
+{
+	ctl_wr(HDXSRTP_OFF(o_tail), 0);
+	ctl_wr(HDXSRTP_OFF(i_head), 0);
+	S.i_head = 0;
+	S.oi_head = 0;
+	ctl_wr(HDXSRTP_OFF(oi_head), 0);
+	return command(HDXSRTP_CMD_START, 0, 1000);
+}
+
+static int engine_get(void)
+{
+	int ret = S.users ? 0 : engine_start();
+
+	if (!ret)
+		S.users++;
+	return ret;
+}
+
+static void engine_put(void)
+{
+	if (S.users && !--S.users) {
+		engine_stop();
+		pr_info(DRV_NAME ": DM642 #%d released\n", dsp);
+	}
+}
+
+/* an output context: the owner is the device that loaded it (-EBUSY if it is the other's) */
+static long ctx_load(int who, const struct hdx_srtp_ctx *c)
+{
+	__le32 w[32];
+	unsigned int i;
+	long ret;
+
+	if (c->idx >= HDXSRTP_NCTX)
+		return -EINVAL;
+	if (S.owner[c->idx] != OWN_NONE && S.owner[c->idx] != who)
+		return -EBUSY;
+	for (i = 0; i < 32; i++)
+		w[i] = cpu_to_le32(c->cparm[i]);
+	dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(cparm) +
+			      c->idx * sizeof(struct hdxsrtp_cparm), w, sizeof(w));
+	ret = command(HDXSRTP_CMD_CTX_LOAD, c->idx, 200);
+	S.owner[c->idx] = c->cparm[0] ? who : OWN_NONE;
+	return ret;
+}
+
+/* the contexts a device left loaded: dropped when it closes */
+static void ctx_drop_all(int who)
+{
+	struct hdx_srtp_ctx c;
+	unsigned int i;
+
+	memset(&c, 0, sizeof(c));
+	for (i = 0; i < HDXSRTP_NCTX; i++) {
+		if (S.owner[i] != who)
+			continue;
+		c.idx = i;
+		ctx_load(who, &c);
+	}
+}
+
 static int srtp_open(struct inode *ino, struct file *f)
 {
 	int ret;
@@ -254,7 +336,14 @@ static int srtp_open(struct inode *ino, struct file *f)
 	if (S.open) {
 		ret = -EBUSY;
 	} else {
-		ret = engine_start();
+		bool was = S.users > 0;
+
+		ret = engine_get();
+		if (!ret && was) {
+			ret = p0_restart();
+			if (ret)
+				engine_put();
+		}
 		if (!ret)
 			S.open = true;
 	}
@@ -266,9 +355,10 @@ static int srtp_release(struct inode *ino, struct file *f)
 {
 	mutex_lock(&S.lock);
 	if (S.open) {
-		engine_stop();
 		S.open = false;
-		pr_info(DRV_NAME ": DM642 #%d released\n", dsp);
+		if (S.users > 1)
+			ctx_drop_all(OWN_MAIN);	/* Janus keeps the engine */
+		engine_put();
 	}
 	mutex_unlock(&S.lock);
 	return 0;
@@ -381,22 +471,12 @@ static long srtp_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	}
 	case HDX_SRTP_IOC_CTX: {
 		struct hdx_srtp_ctx c;
-		__le32 w[32];
-		unsigned int i;
 
 		if (copy_from_user(&c, u, sizeof(c))) {
 			ret = -EFAULT;
 			break;
 		}
-		if (c.idx >= HDXSRTP_NCTX) {
-			ret = -EINVAL;
-			break;
-		}
-		for (i = 0; i < 32; i++)
-			w[i] = cpu_to_le32(c.cparm[i]);
-		dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(cparm) +
-				      c.idx * sizeof(struct hdxsrtp_cparm), w, sizeof(w));
-		ret = command(HDXSRTP_CMD_CTX_LOAD, c.idx, 200);
+		ret = ctx_load(OWN_MAIN, &c);
 		break;
 	}
 	case HDX_SRTP_IOC_QUEUE: {
@@ -477,14 +557,247 @@ static struct miscdevice srtp_misc = {
 	.mode = 0600,
 };
 
+
+/* ------------------------------------------------------------------ v6: /dev/hdx-srtp-vr */
+
+static void vr_free(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < VR_NCH; i++)
+		if (S.vch[i].cpu) {
+			dma_free_coherent(S.dma, CHUNK, S.vch[i].cpu, S.vch[i].bus);
+			S.vch[i].cpu = NULL;
+		}
+}
+
+static int vr_alloc(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < VR_NCH; i++) {
+		S.vch[i].cpu = dma_alloc_coherent(S.dma, CHUNK, &S.vch[i].bus, GFP_KERNEL);
+		if (!S.vch[i].cpu) {
+			vr_free();
+			return -ENOMEM;
+		}
+		memset(S.vch[i].cpu, 0, CHUNK);
+	}
+	return 0;
+}
+
+/* the input contexts of the partition: all dropped */
+static void ictx_drop_all(void)
+{
+	__le32 w[32];
+	unsigned int i;
+
+	memset(w, 0, sizeof(w));
+	for (i = 0; i < HDXSRTP_NICTX; i++) {
+		dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(icparm) +
+				      i * sizeof(struct hdxsrtp_cparm), w, sizeof(w));
+		command(HDXSRTP_CMD_ICTX_LOAD, i, 200);
+	}
+}
+
+static int vr_open(struct inode *ino, struct file *f)
+{
+	struct hdxsrtp_p1desc *d;
+	unsigned int i;
+	int ret;
+
+	mutex_lock(&S.lock);
+	if (S.vr_open) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = engine_get();
+	if (ret)
+		goto out;
+	if (!(ST(caps) & HDXSRTP_CAP_DEC)) {
+		dev_info(S.dma, DRV_NAME ": DM642 #%d: the firmware has no VideoRoom partition (v6)\n", dsp);
+		ret = -EOPNOTSUPP;
+		goto err_put;
+	}
+	ret = vr_alloc();
+	if (ret)
+		goto err_put;
+	/* the descriptor, little-endian words (the DSP reads it with its PCI master) */
+	d = S.vch[0].cpu + VR_DESC_OFF;
+	d->ring_addr = cpu_to_le32(S.vch[0].bus + VR_RING_OFF);
+	d->nring = cpu_to_le32(VR_NRING);
+	d->head_addr = cpu_to_le32(S.vch[0].bus + VR_HEAD_OFF);
+	d->otail_addr = cpu_to_le32(S.vch[0].bus + VR_OTAIL_OFF);
+	d->stat_addr = cpu_to_le32(S.vch[0].bus + VR_STAT_OFF);
+	d->nslots = cpu_to_le32(VR_SLOT_CH * SPC);
+	d->nchunk = cpu_to_le32(VR_SLOT_CH);
+	for (i = 0; i < VR_SLOT_CH; i++)
+		d->chunk[i] = cpu_to_le32(S.vch[1 + VR_BUF_CH + i].bus);
+	wmb();
+	ret = command(HDXSRTP_CMD_P1_START, S.vch[0].bus + VR_DESC_OFF, 500);
+	if (ret) {
+		vr_free();
+		goto err_put;
+	}
+	S.vr_open = true;
+	dev_info(S.dma, DRV_NAME ": DM642 #%d: VideoRoom partition open\n", dsp);
+	goto out;
+err_put:
+	engine_put();
+out:
+	mutex_unlock(&S.lock);
+	return ret;
+}
+
+static int vr_release(struct inode *ino, struct file *f)
+{
+	mutex_lock(&S.lock);
+	if (S.vr_open) {
+		command(HDXSRTP_CMD_P1_STOP, 0, 500);
+		if (S.users > 1) {
+			ctx_drop_all(OWN_VR);
+			ictx_drop_all();
+		}
+		S.vr_open = false;
+		/* the DSP may still be reading the ring: STOP is acked between entries */
+		vr_free();
+		engine_put();
+	}
+	mutex_unlock(&S.lock);
+	return 0;
+}
+
+static int vr_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	unsigned long a = vma->vm_start;
+	unsigned int i;
+	int ret = 0;
+
+	if (vma->vm_pgoff || vma->vm_end - vma->vm_start > (unsigned long)VR_NCH * CHUNK)
+		return -EINVAL;
+	mutex_lock(&S.lock);
+	for (i = 0; i < VR_NCH && a < vma->vm_end && S.vr_open; i++, a += CHUNK) {
+		unsigned long n = min_t(unsigned long, CHUNK, vma->vm_end - a);
+
+		ret = remap_pfn_range(vma, a, page_to_pfn(virt_to_page(S.vch[i].cpu)), n,
+				      vma->vm_page_prot);
+		if (ret)
+			break;
+	}
+	mutex_unlock(&S.lock);
+	return S.vr_open ? ret : -ENODEV;
+}
+
+static long vr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	void __user *u = (void __user *)arg;
+	long ret = 0;
+
+	mutex_lock(&S.lock);
+	if (!S.vr_open) {
+		ret = -ENODEV;
+		goto out;
+	}
+	switch (cmd) {
+	case HDX_SRTP_IOC_VR_INFO: {
+		struct hdx_srtp_vr_info in;
+		unsigned int i;
+
+		memset(&in, 0, sizeof(in));
+		in.map_size = VR_NCH * CHUNK;
+		in.ctl_off = 0;
+		in.nring = VR_NRING;
+		in.head_off = VR_HEAD_OFF;
+		in.otail_off = VR_OTAIL_OFF;
+		in.stat_off = VR_STAT_OFF;
+		in.buf_off = CHUNK;
+		in.nbufs = VR_BUF_CH * SPC;
+		in.slot_size = HDXSRTP_SLOT;
+		in.bufs_per_chunk = SPC;
+		in.slot_off = (1 + VR_BUF_CH) * CHUNK;
+		in.nslots = VR_SLOT_CH * SPC;
+		in.nctx = HDXSRTP_NCTX;
+		in.nictx = HDXSRTP_NICTX;
+		in.fw_version = ST(version);
+		in.caps = ST(caps);
+		for (i = 0; i < VR_BUF_CH; i++)
+			in.buf_bus[i] = S.vch[1 + i].bus;
+		/* the ring is at ctl_off + 0x1000 (VR_RING_OFF) */
+		in.rsvd[0] = VR_RING_OFF;
+		if (copy_to_user(u, &in, sizeof(in)))
+			ret = -EFAULT;
+		break;
+	}
+	case HDX_SRTP_IOC_CTX: {
+		struct hdx_srtp_ctx c;
+
+		if (copy_from_user(&c, u, sizeof(c)))
+			ret = -EFAULT;
+		else
+			ret = ctx_load(OWN_VR, &c);
+		break;
+	}
+	case HDX_SRTP_IOC_ICTX: {
+		struct hdx_srtp_ctx c;
+		__le32 w[32];
+		unsigned int i;
+
+		if (copy_from_user(&c, u, sizeof(c))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (c.idx >= HDXSRTP_NICTX) {
+			ret = -EINVAL;
+			break;
+		}
+		for (i = 0; i < 32; i++)
+			w[i] = cpu_to_le32(c.cparm[i]);
+		dm642_rproc_mem_write(S.rproc, HDXSRTP_CTL_ADDR + HDXSRTP_OFF(icparm) +
+				      c.idx * sizeof(struct hdxsrtp_cparm), w, sizeof(w));
+		ret = command(HDXSRTP_CMD_ICTX_LOAD, c.idx, 200);
+		break;
+	}
+	default:
+		ret = -ENOTTY;
+	}
+out:
+	mutex_unlock(&S.lock);
+	return ret;
+}
+
+static const struct file_operations vr_fops = {
+	.owner = THIS_MODULE,
+	.open = vr_open,
+	.release = vr_release,
+	.mmap = vr_mmap,
+	.unlocked_ioctl = vr_ioctl,
+	.llseek = noop_llseek,
+};
+
+static struct miscdevice vr_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "hdx-srtp-vr",
+	.fops = &vr_fops,
+	.mode = 0600,
+};
+
 static int __init hdx_srtp_init(void)
 {
+	int ret;
+
 	mutex_init(&S.lock);
-	return misc_register(&srtp_misc);
+	ret = misc_register(&srtp_misc);
+	if (ret)
+		return ret;
+	ret = misc_register(&vr_misc);
+	if (ret)
+		misc_deregister(&srtp_misc);
+	return ret;
 }
 
 static void __exit hdx_srtp_exit(void)
 {
+	misc_deregister(&vr_misc);
 	misc_deregister(&srtp_misc);
 }
 

@@ -65,9 +65,10 @@
 
 #define HDXSRTP_CTL_ADDR	0x87FE0000u	/* DSP address of the block */
 #define HDXSRTP_MAGIC		0x50545253u	/* "SRTP" */
-#define HDXSRTP_VERSION		5u	/* 2: cparm.pt/abs_off/ext_len/ext[]; 3: the status only by PCI
+#define HDXSRTP_VERSION		6u	/* 2: cparm.pt/abs_off/ext_len/ext[]; 3: the status only by PCI
 					 * master (hdxsrtp_stat); 4: Opus (oin[] ring, stat2, ostat copies);
-					 * 5: HDXSRTP_J_HDR (the header of each context in the entry) */
+					 * 5: HDXSRTP_J_HDR (the header of each context in the entry);
+					 * 6: the VideoRoom partition (doc 52 §14): DEC, P1_*, ICTX */
 
 #define HDXSRTP_NCTX		80		/* contexts (an SSRC of a viewer): 40 viewers x video + audio */
 #define HDXSRTP_NIN		64		/* input ring */
@@ -88,6 +89,9 @@
 #define HDXSRTP_CMD_CTX_LOAD	3	/* cmd_arg = context index */
 #define HDXSRTP_CMD_BENCH	4	/* cmd_arg = iterations; results in bench[] */
 #define HDXSRTP_CMD_OPUS_CFG	5	/* v2: cmd_arg = Opus channel (ocfg[]) */
+#define HDXSRTP_CMD_P1_START	6	/* v6: cmd_arg = bus address of struct hdxsrtp_p1desc */
+#define HDXSRTP_CMD_P1_STOP	7
+#define HDXSRTP_CMD_ICTX_LOAD	8	/* v6: cmd_arg = input context (icparm[]) */
 
 /* v2: in[].type */
 #define HDXSRTP_JOB_SRTP	0	/* protect one RTP packet for the contexts of the mask */
@@ -105,6 +109,59 @@
  */
 #define HDXSRTP_J_HDR		(1u << 10)
 #define HDXSRTP_HDR_REC		8	/* bytes of a record */
+
+/*
+ * v6: the VideoRoom partition ("p1", doc 52 §14): a second client of the engine (Janus) whose ring,
+ * input buffers, output slots and status are ALL in the memory of the host.  The DSP polls the head
+ * of the ring with its PCI master; the host never writes the DSP per packet.
+ *  - CMD_P1_START, cmd_arg = bus address of a struct hdxsrtp_p1desc (in the host); CMD_P1_STOP.
+ *  - CMD_ICTX_LOAD, cmd_arg = i: the input context i from icparm[i] (profile, master key and salt
+ *    of the REMOTE side); profile 0 drops it.  Its SSRC streams (ROC, replay window) start empty.
+ *  - p1 entries (struct hdxsrtp_in, little-endian words in the host ring):
+ *    type HDXSRTP_JOB_DEC: addr/len = one SRTP packet, arg = the input context: the DSP verifies it,
+ *      decrypts it and writes the plain RTP IN PLACE (addr), then one slot with only the head:
+ *      ohdr.len = plain length, ohdr.ctx = arg | (HDXSRTP_O_DEC | status << 8) << 16;
+ *    type HDXSRTP_JOB_SRTP | HDXSRTP_J_HDRX: addr/len = the plain RTP, ctx_lo = bus address of the
+ *      records (as J_HDR), arg = n: one SRTP slot per record, like J_HDR.
+ *  - Slots: slot i is at chunk[i / HDXSRTP_P1_SPC] + (i % HDXSRTP_P1_SPC) * HDXSRTP_SLOT; the DSP
+ *    uses one only when o_head - o_tail < nslots (o_tail: a word of the host it reads when needed).
+ *  - After each entry the DSP writes struct hdxsrtp_p1stat at stat_addr (o_head, i_tail).
+ */
+#define HDXSRTP_JOB_DEC		3	/* v6, p1 only */
+#define HDXSRTP_J_HDRX		(1u << 11)	/* v6, p1: the records at ctx_lo, not before the RTP */
+#define HDXSRTP_NICTX		16	/* input contexts (publishers) */
+#define HDXSRTP_NISTREAM	8	/* SSRC streams per input context */
+#define HDXSRTP_P1_SPC		32	/* slots per 64 KiB chunk */
+#define HDXSRTP_P1_MAXCH	16
+/* DEC status (ohdr.ctx bits 24..31) */
+#define HDXSRTP_DEC_OK		0
+#define HDXSRTP_DEC_AUTH	1	/* the tag did not verify: the buffer is unchanged */
+#define HDXSRTP_DEC_REPLAY	2	/* repeated or older than the window: unchanged */
+#define HDXSRTP_DEC_NOCTX	3	/* no such input context or no room for the SSRC: unchanged */
+#define HDXSRTP_DEC_BAD		4	/* not RTP / too short: unchanged */
+
+struct hdxsrtp_p1desc {
+	unsigned int ring_addr;		/* bus address of the entries (struct hdxsrtp_in) */
+	unsigned int nring;		/* entries (a power of 2, <= 256) */
+	unsigned int head_addr;		/* bus address of the word "entries queued" (host) */
+	unsigned int otail_addr;	/* bus address of the word "slots returned" (host) */
+	unsigned int stat_addr;		/* bus address of struct hdxsrtp_p1stat (DSP writes) */
+	unsigned int nslots;		/* <= nchunk * HDXSRTP_P1_SPC */
+	unsigned int nchunk;
+	unsigned int rsvd;
+	unsigned int chunk[HDXSRTP_P1_MAXCH];	/* bus addresses of the 64 KiB chunks of slots */
+};
+
+struct hdxsrtp_p1stat {
+	unsigned int o_head;		/* slots written */
+	unsigned int i_tail;		/* entries done */
+	unsigned int st_dec;		/* DEC done (all) */
+	unsigned int st_dec_bad;	/* DEC that did not verify */
+	unsigned int st_fan;		/* SRTP slots written */
+	unsigned int heartbeat;
+	unsigned int busy_ticks;
+	unsigned int magic;		/* HDXSRTP_MAGIC: the partition is running */
+};
 #define HDXSRTP_NOIN		16	/* v4: the Opus ring oin[] (separate: it never blocks SRTP) */
 #define HDXSRTP_OPUS_MAXIN	3840	/* v4: the largest Opus input (20 ms stereo PCM) */
 
@@ -114,6 +171,7 @@
 #define HDXSRTP_CAP_OPUS_DEC	(1u << 2)
 #define HDXSRTP_CAP_PREEMPT	(1u << 3)	/* v4: SRTP preempts Opus (timer interrupt) */
 #define HDXSRTP_CAP_HDR		(1u << 4)	/* v5: HDXSRTP_J_HDR */
+#define HDXSRTP_CAP_DEC		(1u << 5)	/* v6: the VideoRoom partition, DEC, ICTX */
 
 /* v2: ohdr.ctx of the slots that are not SRTP of a context: PLAIN | channel (v4: | PCM) */
 #define HDXSRTP_CTX_PLAIN	0x8000u
@@ -154,6 +212,7 @@
 
 /* ohdr.flags */
 #define HDXSRTP_O_ERROR		(1u << 0)	/* not RTP v2 / too short: len = 0 */
+#define HDXSRTP_O_DEC		(1u << 1)	/* v6: the result of a DEC (status in bits 8..15 of the flags) */
 
 struct hdxsrtp_in {
 	unsigned int addr;		/* bus address of the RTP packet (4-aligned) */
@@ -344,6 +403,7 @@ struct hdxsrtp_ctl {
 	struct hdxsrtp_ocfg ocfg[HDXSRTP_NOPUS];	/* v2: 0x3e00..0x3fff */
 	struct hdxsrtp_ostat ostat[HDXSRTP_NOPUS];	/* v2: 0x4000..0x40ff (not read by the host) */
 	struct hdxsrtp_in oin[HDXSRTP_NOIN];		/* v4: 0x4100..0x42ff, the Opus ring */
+	struct hdxsrtp_cparm icparm[HDXSRTP_NICTX];	/* v6: 0x4300..0x4aff, the input contexts */
 };
 
 #define HDXSRTP_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxsrtp_ctl, f))
