@@ -65,10 +65,11 @@
 
 #define HDXSRTP_CTL_ADDR	0x87FE0000u	/* DSP address of the block */
 #define HDXSRTP_MAGIC		0x50545253u	/* "SRTP" */
-#define HDXSRTP_VERSION		6u	/* 2: cparm.pt/abs_off/ext_len/ext[]; 3: the status only by PCI
+#define HDXSRTP_VERSION		7u	/* 2: cparm.pt/abs_off/ext_len/ext[]; 3: the status only by PCI
 					 * master (hdxsrtp_stat); 4: Opus (oin[] ring, stat2, ostat copies);
 					 * 5: HDXSRTP_J_HDR (the header of each context in the entry);
-					 * 6: the VideoRoom partition (doc 52 §14): DEC, P1_*, ICTX */
+					 * 6: the VideoRoom partition (doc 52 §14): DEC, P1_*, ICTX;
+					 * 7: stereo Opus decoders (HDXSRTP_CAP_OPUS_DEC2, HDXSRTP_O_MORE) */
 
 #define HDXSRTP_NCTX		80		/* contexts (an SSRC of a viewer): 40 viewers x video + audio */
 #define HDXSRTP_NIN		64		/* input ring */
@@ -172,6 +173,7 @@ struct hdxsrtp_p1stat {
 #define HDXSRTP_CAP_PREEMPT	(1u << 3)	/* v4: SRTP preempts Opus (timer interrupt) */
 #define HDXSRTP_CAP_HDR		(1u << 4)	/* v5: HDXSRTP_J_HDR */
 #define HDXSRTP_CAP_DEC		(1u << 5)	/* v6: the VideoRoom partition, DEC, ICTX */
+#define HDXSRTP_CAP_OPUS_DEC2	(1u << 6)	/* v7: stereo decoders (the PCM in several slots, O_MORE) */
 
 /* v2: ohdr.ctx of the slots that are not SRTP of a context: PLAIN | channel (v4: | PCM) */
 #define HDXSRTP_CTX_PLAIN	0x8000u
@@ -186,7 +188,10 @@ struct hdxsrtp_p1stat {
 #define HDXSRTP_OF_LOWDELAY	(1u << 5)	/* OPUS_APPLICATION_RESTRICTED_LOWDELAY */
 #define HDXSRTP_OF_CVBR		(1u << 6)	/* constrained VBR */
 /* ocfg.rsvd[0] = OPUS_SET_MAX_BANDWIDTH (0 = none), rsvd[1] = expected loss in % (FEC);
- * ostat.rsvd = the last libopus error.  Decoders: mono (a 20 ms frame, 1920 B, fits in a slot) */
+ * ostat.rsvd = the last libopus error.  Decoders: mono (a 20 ms frame, 1920 B, fits in a slot);
+ * v7 (HDXSRTP_CAP_OPUS_DEC2) also stereo: a PCM longer than a slot (20 ms stereo = 3840 B) goes in
+ * consecutive slots of the same job, all but the last with HDXSRTP_O_MORE; the host concatenates
+ * them.  A PCM that fits in one slot (mono 20 ms) is one slot without O_MORE, as before. */
 
 #define HDXSRTP_NOPUS		8	/* Opus channels: 1-2 encoders, 3+ decoders */
 
@@ -213,6 +218,7 @@ struct hdxsrtp_p1stat {
 /* ohdr.flags */
 #define HDXSRTP_O_ERROR		(1u << 0)	/* not RTP v2 / too short: len = 0 */
 #define HDXSRTP_O_DEC		(1u << 1)	/* v6: the result of a DEC (status in bits 8..15 of the flags) */
+#define HDXSRTP_O_MORE		(1u << 2)	/* v7: Opus PCM that continues in the next slot (CAP_OPUS_DEC2) */
 
 struct hdxsrtp_in {
 	unsigned int addr;		/* bus address of the RTP packet (4-aligned) */
