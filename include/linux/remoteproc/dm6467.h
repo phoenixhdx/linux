@@ -94,6 +94,8 @@ int dm6467_rproc_send_data_ring(struct dm6467 *d, const u32 *bufs, unsigned int 
 				const void *buf, size_t len);
 void *dm6467_rproc_rxpool(struct dm6467 *d, u32 *phys, size_t *size);
 void *dm6467_rproc_rxpool_seg(struct dm6467 *d, int seg, u32 *phys, size_t *size);
+int dm6467_rproc_rxpool_alloc(struct dm6467 *d, int seg);
+size_t dm6467_rproc_rxpool_size(struct dm6467 *d, int seg);
 size_t dm6467_rproc_log_pos(struct dm6467 *d);
 bool dm6467_rproc_log_find(struct dm6467 *d, size_t pos, const char *pat);
 int dm6467_rproc_reboot(struct dm6467 *d);

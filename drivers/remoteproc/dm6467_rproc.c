@@ -140,6 +140,20 @@ MODULE_PARM_DESC(rx_pool_kb, "KiB of host memory for the buffers the DaVinci sen
 static unsigned int rx_pool2_kb = 1024;
 module_param(rx_pool2_kb, uint, 0444);
 MODULE_PARM_DESC(rx_pool2_kb, "KiB of a second piece of pool for the in-kernel client");
+
+/*
+ * The pieces of the pool are allocated when something is going to use them
+ * (dm6467_rproc_rxpool_alloc(), DHD_IOC_RXPOOL, mmap), and kept until the
+ * device goes: the DaVinci holds their addresses.  Only an encoder uses
+ * them, so the chips that do not encode (the third one never does) cost
+ * nothing.  They come from the CMA, whose pages can be moved out of the way
+ * also long after the boot; if there is no room the stream that needed them
+ * fails with ENOMEM and the next one tries again.  rx_pool_lazy=0: both
+ * pieces at probe, as it used to be.
+ */
+static bool rx_pool_lazy = true;
+module_param(rx_pool_lazy, bool, 0444);
+MODULE_PARM_DESC(rx_pool_lazy, "allocate the pool of the DaVinci when it is needed, not at probe");
 MODULE_PARM_DESC(ti_console, "copy the kernel console of the ti stack to the host's log");
 
 static bool park_on_remove = true;
@@ -345,6 +359,7 @@ struct dm6467 {
 	void *rxpool2;			/* more of them, for the in-kernel client */
 	dma_addr_t rxpool2_dma;
 	size_t rxpool2_size;
+	struct mutex rxpool_lock;	/* the allocation of the pieces */
 
 	char *log;			/* the last LOG_BYTES of its printf */
 	size_t log_head;
@@ -1775,21 +1790,48 @@ static __poll_t dm6467_poll_fop(struct file *f, poll_table *wait)
 	       EPOLLOUT | EPOLLWRNORM;
 }
 
+/* A piece of the pool (0: the one of /dev/dhdN, 1: the extra one), allocated once */
+static int dm6467_rxpool_get(struct dm6467 *d, int seg)
+{
+	void **va = seg ? &d->rxpool2 : &d->rxpool;
+	dma_addr_t *dma = seg ? &d->rxpool2_dma : &d->rxpool_dma;
+	size_t size = seg ? d->rxpool2_size : d->rxpool_size;
+	int ret = 0;
+
+	if (!size)
+		return -ENOMEM;
+	mutex_lock(&d->rxpool_lock);
+	if (!*va) {
+		*va = dmam_alloc_coherent(&d->pdev->dev, size, dma, GFP_KERNEL);
+		if (*va) {
+			dev_info(&d->pdev->dev, "piece %d of the host pool: %zu KiB at %pad\n",
+				 seg, size / SZ_1K, dma);
+		} else {
+			dev_warn(&d->pdev->dev, "no %zu KiB for piece %d of the host pool\n",
+				 size / SZ_1K, seg);
+			ret = -ENOMEM;
+		}
+	}
+	mutex_unlock(&d->rxpool_lock);
+	return ret;
+}
+
 static long dm6467_ioctl_rx(struct dm6467 *d, unsigned int cmd, void __user *arg)
 {
 	unsigned long flags;
+	int ret;
 
 	/* the pool and the data ring belong to the in-kernel client then */
 	if (READ_ONCE(d->kc_ops))
 		return -EBUSY;
 	if (cmd == DHD_IOC_RXPOOL) {
-		struct dhd_rxpool p = {
-			.phys = d->rxpool_dma,
-			.size = d->rxpool_size,
-		};
+		struct dhd_rxpool p;
 
-		if (!d->rxpool)
-			return -ENOMEM;
+		ret = dm6467_rxpool_get(d, 0);
+		if (ret)
+			return ret;
+		p.phys = d->rxpool_dma;
+		p.size = d->rxpool_size;
 		return copy_to_user(arg, &p, sizeof(p)) ? -EFAULT : 0;
 	}
 	if (cmd == DHD_IOC_RXDATA) {
@@ -1810,11 +1852,13 @@ static long dm6467_ioctl_rx(struct dm6467 *d, unsigned int cmd, void __user *arg
 static int dm6467_mmap(struct file *f, struct vm_area_struct *vma)
 {
 	struct dm6467 *d = dm_of_file(f);
+	int ret;
 
-	if (!d->rxpool)
-		return -ENOMEM;
 	if (READ_ONCE(d->kc_ops))
 		return -EBUSY;
+	ret = dm6467_rxpool_get(d, 0);
+	if (ret)
+		return ret;
 	return dma_mmap_coherent(&d->pdev->dev, vma, d->rxpool, d->rxpool_dma,
 				 d->rxpool_size);
 }
@@ -2022,28 +2066,60 @@ EXPORT_SYMBOL_GPL(dm6467_rproc_send_data_ring);
  * @phys: where the DaVinci writes
  * @size: their size
  *
- * Return: the kernel address, or NULL.  Only for the attached client.
+ * Return: the kernel address, or NULL if it is not allocated yet
+ * (dm6467_rproc_rxpool_alloc()).  Only for the attached client.
  */
 void *dm6467_rproc_rxpool(struct dm6467 *d, u32 *phys, size_t *size)
 {
-	*phys = d->rxpool_dma;
-	*size = d->rxpool_size;
-	return d->rxpool;
+	return dm6467_rproc_rxpool_seg(d, 0, phys, size);
 }
 EXPORT_SYMBOL_GPL(dm6467_rproc_rxpool);
 
-/* The pieces of the pool: 0 the one of /dev/dhdN, 1 the extra one (NULL: none) */
+/* The pieces of the pool: 0 the one of /dev/dhdN, 1 the extra one (NULL: not there) */
 void *dm6467_rproc_rxpool_seg(struct dm6467 *d, int seg, u32 *phys, size_t *size)
 {
-	if (seg == 0)
-		return dm6467_rproc_rxpool(d, phys, size);
-	if (seg != 1 || !d->rxpool2)
+	void *va = NULL;
+
+	if (seg != 0 && seg != 1)
 		return NULL;
-	*phys = d->rxpool2_dma;
-	*size = d->rxpool2_size;
-	return d->rxpool2;
+	mutex_lock(&d->rxpool_lock);
+	if (seg == 0 && d->rxpool) {
+		*phys = d->rxpool_dma;
+		*size = d->rxpool_size;
+		va = d->rxpool;
+	} else if (seg == 1 && d->rxpool2) {
+		*phys = d->rxpool2_dma;
+		*size = d->rxpool2_size;
+		va = d->rxpool2;
+	}
+	mutex_unlock(&d->rxpool_lock);
+	return va;
 }
 EXPORT_SYMBOL_GPL(dm6467_rproc_rxpool_seg);
+
+/**
+ * dm6467_rproc_rxpool_alloc - make sure a piece of the pool is there
+ * @d: the DM6467
+ * @seg: the piece (0 or 1)
+ *
+ * May sleep (the CMA moves pages away).  A piece stays until the device goes.
+ *
+ * Return: 0, or -ENOMEM (no memory, or a piece of size 0).
+ */
+int dm6467_rproc_rxpool_alloc(struct dm6467 *d, int seg)
+{
+	if (seg != 0 && seg != 1)
+		return -EINVAL;
+	return dm6467_rxpool_get(d, seg);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_rxpool_alloc);
+
+/* The size of a piece of the pool, allocated or not (0: there is no such piece) */
+size_t dm6467_rproc_rxpool_size(struct dm6467 *d, int seg)
+{
+	return seg == 0 ? d->rxpool_size : seg == 1 ? d->rxpool2_size : 0;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_rxpool_size);
 
 /* The position of the end of its printf log, for dm6467_rproc_log_find() */
 size_t dm6467_rproc_log_pos(struct dm6467 *d)
@@ -2337,24 +2413,16 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	d->log = devm_kzalloc(dev, LOG_BYTES, GFP_KERNEL);
 
 	/*
-	 * The buffers of the DaVinci -> host direction: allocated now, while
-	 * the memory is not fragmented.  Without them only that direction is
-	 * missing.
+	 * The buffers of the DaVinci -> host direction: see rx_pool_lazy.
+	 * Without them only that direction is missing.
 	 */
+	mutex_init(&d->rxpool_lock);
 	d->rxpool_size = PAGE_ALIGN((size_t)rx_pool_kb * SZ_1K);
-	if (d->rxpool_size)
-		d->rxpool = dmam_alloc_coherent(dev, d->rxpool_size, &d->rxpool_dma,
-						GFP_KERNEL);
-	if (d->rxpool_size && !d->rxpool)
-		dev_warn(dev, "no %zu KiB for the host buffers of the DaVinci\n",
-			 d->rxpool_size / SZ_1K);
 	d->rxpool2_size = PAGE_ALIGN((size_t)rx_pool2_kb * SZ_1K);
-	if (d->rxpool2_size)
-		d->rxpool2 = dmam_alloc_coherent(dev, d->rxpool2_size, &d->rxpool2_dma,
-						 GFP_KERNEL);
-	if (d->rxpool2_size && !d->rxpool2)
-		dev_warn(dev, "no %zu KiB for the second piece of the pool\n",
-			 d->rxpool2_size / SZ_1K);
+	if (!rx_pool_lazy) {
+		dm6467_rxpool_get(d, 0);
+		dm6467_rxpool_get(d, 1);
+	}
 
 	pci_set_drvdata(pdev, d);
 
