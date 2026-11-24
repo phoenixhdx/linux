@@ -168,6 +168,21 @@ static bool rebranch = true;
 module_param(rebranch, bool, 0644);
 MODULE_PARM_DESC(rebranch, "change an encoder (size, profile, alone <-> split with the same source) by taking apart only its branch, the capture stays (no reset)");
 
+/*
+ * The order of the modules of an encoder branch in their task (funcOrder of
+ * SetWorkTask).  armavc's ChanWorkTask runs, at each event, the work function
+ * of every channel of the task once, in the order of its list; a buffer passed
+ * to a channel of the same task is only queued (no event).  With funcOrder 0
+ * for all, the list is the order of the SetWorkTask calls (encoder, ImageProc,
+ * VideoChannel): each picture went one stage per picture of the capture, two
+ * pictures (67 ms at 30 Hz) waiting in VideoChannel[x00] and ImageProc[x01]
+ * ("queued:1" in channel dump).  1/2/3 puts them in the order of the data.
+ * Measured 2026-11-24 (720p30, DM6467 #1): VPIF -> V4L2 129 -> 66 ms.
+ */
+static bool task_order = true;
+module_param(task_order, bool, 0644);
+MODULE_PARM_DESC(task_order, "the modules of an encoder branch in the order of the data in their task (else 2 pictures more of latency); for new chains");
+
 static unsigned int rpc_timeout_ms = 20000;
 module_param(rpc_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(rpc_timeout_ms, "how long an answer of armavc is waited for");
@@ -1704,7 +1719,8 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 {
 	struct enc_slot *s = &c->slot[k];
 	unsigned int w = s->w, h = s->h, inst = k ? 200 : 100, ck = k ? 0x20 : 0x10;
-	const char *wt = "enc1 6 32768 1 1 0 0";	/* both in enc1: PLCMV is not reentrant */
+	/* all in enc1 (PLCMV is not reentrant), funcOrder o, 2o, 3o (task_order) */
+	int o = task_order ? 1 : 0;
 	char fnv[128], fbs[128];
 	int smode;
 
@@ -1724,7 +1740,7 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	vfmt(fbs, sizeof(fbs), 1, w, h, w, w, kBitstream);
 	smode = c->mode != MODE_SPLIT ? 1 : c->section == 1 ? 2 : 3;
 
-	chk(c, err, "SetWorkTask", s->enc, "%s", wt);
+	chk(c, err, "SetWorkTask", s->enc, "enc1 6 32768 1 1 %d 0", 3 * o);
 	chk(c, err, "SetClassification", s->enc, "1");
 	chk(c, err, "SetCurrentSection", s->enc, "%d %d", c->mode == MODE_SPLIT ? c->section : 1,
 	    c->mode == MODE_SPLIT ? 2 : 1);
@@ -1749,7 +1765,7 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	chk(c, err, "SetOutputFormat", s->enc, "%s", fbs);
 	chk(c, err, "AddOutput", s->enc, "%x 0", s->cookie);
 
-	chk(c, err, "SetWorkTask", s->img2, "%s", wt);
+	chk(c, err, "SetWorkTask", s->img2, "enc1 6 32768 1 1 %d 0", 2 * o);
 	chk(c, err, "SetMinResParameters", s->img2, "0 %u %u", w, h);
 	chk(c, err, "SetIMParameters", s->img2, "0");
 	if (w == c->src_w && h == c->src_h)
@@ -1763,7 +1779,7 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	chk(c, err, "SetEnable", s->img2, "1");
 	if (s->vch2) {
 		chk(c, err, "AddOutput", s->vch2, "%x %u", s->img2, c->proc);
-		chk(c, err, "SetWorkTask", s->vch2, "%s", wt);
+		chk(c, err, "SetWorkTask", s->vch2, "enc1 6 32768 1 1 %d 0", o);
 		chk(c, err, "SetFrameRate", s->vch2, "%u", s->fps);
 		chk(c, err, "ChangeState", s->vch2, "1");
 		/* as the factory: the encoder disabled while it is hooked */
