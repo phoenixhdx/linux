@@ -73,12 +73,17 @@ MODULE_PARM_DESC(cap_flow_r, "Flow of the IPS tap for the right channel of captu
  * "capture IDs" of its audio probes, in the order they were added: the tap
  * sends nothing until the shell arms some ("aprobe testpoint probe <n>",
  * "aprobe capmode on"; "aprobe testpoint list" names them).  By default
- * three stereo pairs, one per capture PCM device (flows 2k, 2k + 1):
+ * four stereo pairs, one per capture PCM device (flows 2k, 2k + 1):
  *   0  VCR/DVD out L/R (6/7): the near-end send mix (the mics after the
  *      canceller and the mute, plus the test tone), without the WavPlayers
  *      (the remote guests): what goes to the far end;
- *   1  Line In L/R (8/9);
- *   2  VCR/DVD in L/R (4/5).
+ *   1  Line In L/R (8/9): measured 2026-11-24, the RCA pair of the panel
+ *      (a laptop's headphone output there: Line In, not LapTop);
+ *   2  VCR/DVD in L/R (4/5);
+ *   3  LapTop L/R (2/3): the PC audio input next to the DVI-I (INFERIDO:
+ *      the minijack; the "mediain" meter), for the DVI input stream
+ *      (docs/arquitectura/18 §2).  Appended last so the flows of the
+ *      others do not move.
  * Measured on the HDX 7000 (2026-10-29): 48 kHz, 50 buffers of 960 samples
  * a second per flow.
  *
@@ -87,13 +92,13 @@ MODULE_PARM_DESC(cap_flow_r, "Flow of the IPS tap for the right channel of captu
  * programs record the same source at once (hdx-mediad, which does not go
  * through alsa-lib, and arecord), with no dsnoop and no CPU of its own.
  */
-#define HDX_TM_CAP_SRCS		3
+#define HDX_TM_CAP_SRCS		4
 static const char *const hdx_tm_cap_names[HDX_TM_CAP_SRCS] = {
-	"Sala (mezcla de envío)", "Line In", "VCR In",
+	"Sala (mezcla de envío)", "Line In", "VCR In", "LapTop",
 };
-static const unsigned int hdx_tm_cap_nsub[HDX_TM_CAP_SRCS] = { 4, 2, 2 };
-#define HDX_TM_CAP_SUBS		8	/* the sum of hdx_tm_cap_nsub */
-static char *cap_probes = "6,7,8,9,4,5";
+static const unsigned int hdx_tm_cap_nsub[HDX_TM_CAP_SRCS] = { 4, 2, 2, 2 };
+#define HDX_TM_CAP_SUBS		10	/* the sum of hdx_tm_cap_nsub */
+static char *cap_probes = "6,7,8,9,4,5,2,3";
 module_param(cap_probes, charp, 0444);
 MODULE_PARM_DESC(cap_probes,
 		 "Test points of the DSP armed for the tap (aprobe testpoint list), in flow order; empty: none");
@@ -127,7 +132,7 @@ struct hdx_tm_mic {
 	spinlock_t cap_lock;
 	unsigned int tap_pcm_users;	/* capture subdevices prepared */
 	struct hdx_tm_cap {
-		unsigned int src;	/* 0 the room, 1 Line In, 2 VCR In */
+		unsigned int src;	/* 0 the room, 1 Line In, 2 VCR In, 3 LapTop */
 		struct snd_pcm_substream *ss;
 		bool running, prepared;
 		snd_pcm_uframes_t ptr;	/* frames written into the buffer */
@@ -733,7 +738,7 @@ static snd_pcm_uframes_t hdx_tm_cap_pointer(struct snd_pcm_substream *ss)
 
 /*
  * The capture PCM devices: device 0 (shared with the WavPlayers) is the
- * room, devices 1 and 2 (capture only) Line In and VCR In; each with
+ * room, devices 1, 2 and 3 (capture only) Line In, VCR In and LapTop; each with
  * hdx_tm_cap_nsub[] subdevices that get the same audio.
  */
 int hdx_tm_cap_pcms_new(struct hdx_tm *chip)

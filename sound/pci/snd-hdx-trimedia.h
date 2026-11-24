@@ -367,7 +367,7 @@ extern const struct snd_pcm_ops hdx_tm_capture_ops;
 /*
  * The capture: PCM device 0 is the room (the send mix), with
  * HDX_TM_CAP_SUBDEVS subdevices that get the same audio; devices 1 (Line
- * In) and 2 (VCR In) are made by hdx_tm_cap_pcms_new() (mic.c).
+ * In), 2 (VCR In) and 3 (LapTop) are made by hdx_tm_cap_pcms_new() (mic.c).
  */
 #define HDX_TM_CAP_SUBDEVS	4
 int hdx_tm_cap_pcms_new(struct hdx_tm *chip);
