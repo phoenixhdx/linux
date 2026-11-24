@@ -240,6 +240,46 @@ MODULE_PARM_DESC(rootfs, "root filesystem image of the Polycom stack (default: t
 #define DM_CON_SIZE		0x8000
 #define DM_CON_LEN		(DM_CON_DATA + DM_CON_SIZE)
 
+/*
+ * ti: the cooperative reset (doc 33 section 10).  Two pages of the link area
+ * of the DaVinci's DDR: CTL, where the host asks (cmd, arg, seq) and hdxctl.ko
+ * on the DaVinci answers (state, ack, rc), and PARK, where the DaVinci's ARM
+ * waits, with its MMU and caches off and nothing of the chip mastering the
+ * PCI bus, for the host to reload its images and write "GO!!" and where to
+ * jump (U-Boot): a warm boot with no reset, the chip never leaves the bus.
+ */
+#define DM_TI_CTL		0x878FE000u
+#define DM_TI_PARK		0x878FF000u
+#define DM_CTL_MAGIC		0x4C544348	/* "HCTL" */
+#define DM_CTL_STATE		0x08		/* 0 idle 1 busy 2 done 3 error 4 quiescing 5 parking */
+#define DM_CTL_ACK		0x0C
+#define DM_CTL_RC		0x10
+#define DM_CTL_STEP		0x14
+#define DM_CTL_BEAT		0x18
+#define DM_CTL_SEQ		0x40		/* host: last, after cmd and arg */
+#define DM_CTL_CMD		0x44
+#define DM_CTL_ARG		0x48
+#define DM_CMD_APPS		1
+#define DM_CMD_DSP		2
+#define DM_CMD_PARK		3
+#define DM_PARK_PRKD		0x444B5250	/* "PRKD": in the loop */
+#define DM_PARK_GONE		0x454E4F47	/* "GONE": jumped */
+#define DM_PARK_GO		0x21214F47	/* "GO!!" */
+#define DM_PARK_QSCD		0x44435351	/* "QSCD": what the DaVinci saw when quiescing */
+#define DM_PARK_BEAT		0x04
+#define DM_PARK_GOW		0x08
+#define DM_PARK_ENTRY		0x0C
+/* what the host reads through BAR2 to check that the parked chip is quiet */
+#define DM_B2_EDMA_CCSTAT	0x00640
+#define DM_B2_EDMA_EER		0x01020
+#define DM_B2_EDMA_TCSTAT(n)	(0x10100 + 0x400 * (n))
+#define DM_B2_VPIF_CTRL(n)	(0x12004 + 4 * (n))
+#define DM_B2_PSC		0x41000
+#define DM_PSC_MDSTAT(n)	(0x800 + 4 * (n))
+#define DM_PSC_MDCTL(n)		(0xA00 + 4 * (n))
+#define DM_PCIHINTSET		0x020		/* in the PCI module page */
+#define DM_PCIBINTSET		0x030
+
 #define PRINTF_BYTES		0x8000
 /*
  * The terminal (dvterm): a pair of rings in host memory, right after the
@@ -399,6 +439,7 @@ struct dm6467 {
 	void __iomem *wdt;		/* BAR2: the watchdog timer */
 	bool gone;			/* unbound: no more access to the BARs */
 	bool in_reset;			/* the Max Reset: no access to its BARs */
+	bool parked;			/* ti: its ARM waits in PARK for a warm boot */
 };
 
 /*
@@ -547,6 +588,22 @@ MODULE_PARM_DESC(reset_settle_ms, "wait after the watchdog fires before the firs
 static unsigned int reset_bridge_retry = 0x00010000;
 module_param(reset_bridge_retry, uint, 0644);
 MODULE_PARM_DESC(reset_bridge_retry, "retry counter of the PI7C8150 above the DM6467 while one is reset (0: untouched; it is ~infinite, 0x01000000)");
+
+static unsigned int coop_timeout_s = 40;
+module_param(coop_timeout_s, uint, 0644);
+MODULE_PARM_DESC(coop_timeout_s, "ti: how long the DaVinci may take to quiesce and park (cooperative reset)");
+
+static unsigned int ti_boot_timeout_s = 60;
+module_param(ti_boot_timeout_s, uint, 0644);
+MODULE_PARM_DESC(ti_boot_timeout_s, "ti: how long to wait for the 'HDXT' of the DaVinci's init");
+
+static bool coop_strict = true;
+module_param(coop_strict, bool, 0644);
+MODULE_PARM_DESC(coop_strict, "ti: no warm boot of a parked DaVinci that does not look quiet through BAR2 (it is left parked, bus master off)");
+
+static bool coop_fallback;
+module_param(coop_fallback, bool, 0644);
+MODULE_PARM_DESC(coop_fallback, "ti: if the DaVinci does not park, reset it anyway with the Max Reset (and the rule); off: leave it as it is");
 
 /* the windows moved for a reset: put back when it ends */
 static struct dm_moved {
@@ -960,6 +1017,10 @@ static int dm6467_load_ti(struct dm6467 *d)
 
 	memset_io(d->mbox, 0, DM_TI_MBOX_LOG);
 	memset_io(d->link, 0, SZ_4K);
+	/* the cooperative reset: no stale request; PARK only if nobody waits there */
+	memset_io(d->link + (DM_TI_CTL - DM6467_LINK_BASE), 0, SZ_4K);
+	if (!d->parked)
+		memset_io(d->link + (DM_TI_PARK - DM6467_LINK_BASE), 0, 0x100);
 
 	/* where the DaVinci kernel's console goes (written before it boots) */
 	memset(d->con, 0, DM_CON_LEN);
@@ -1102,6 +1163,15 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	int ret;
 
 	d->ti = dm6467_wants_ti(d);
+	if (d->parked && d->ti) {
+		/*
+		 * Its ARM waits in PARK (cooperative reset): the DDR is up and the
+		 * chip was never reset, so no UBL, no release, no Max Reset.
+		 */
+		dev_info(&d->pdev->dev, "coop: warm boot: TI images into the DDR, the ARM stays parked\n");
+		return dm6467_load_ti(d);
+	}
+	d->parked = false;
 	ret = dm6467_release_ubl(d, fw);
 	if (ret)
 		return ret;
@@ -1403,18 +1473,39 @@ static int dm6467_start_ti(struct dm6467 *d)
 {
 	int i;
 
-	/* TI's own UBL jumps to the address at the end of the ARM RAM */
-	if (strstr(d->rproc->firmware, "ubl_dm646x"))
-		iowrite32(DM_ADDR_UBOOT, d->bar0 + DM_TI_ENTRY_REG);
-	iowrite32(1, d->bootcmplt + DM_BOOTCMPLT_REG);
-	for (i = 0; i < 600; i++) {
+	if (d->parked) {
+		void __iomem *pk = d->link + (DM_TI_PARK - DM6467_LINK_BASE);
+		u16 cmd;
+
+		/* its master back (the console ring comes first), then where to go */
+		pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
+		pci_write_config_word(d->pdev, PCI_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+		iowrite32(DM_ADDR_UBOOT, pk + DM_PARK_ENTRY);
+		wmb();
+		iowrite32(DM_PARK_GO, pk + DM_PARK_GOW);
+		d->parked = false;
+		for (i = 0; i < 100 && ioread32(pk) != DM_PARK_GONE; i++)
+			msleep(20);
+		if (ioread32(pk) != DM_PARK_GONE) {
+			dev_err(&d->pdev->dev, "coop: the parked ARM did not take the GO (PARK %08x, beat %u)\n",
+				ioread32(pk), ioread32(pk + DM_PARK_BEAT));
+			return -ETIMEDOUT;
+		}
+		dev_info(&d->pdev->dev, "coop: GO taken after %d ms: U-Boot at %08x\n", i * 20, DM_ADDR_UBOOT);
+	} else {
+		/* TI's own UBL jumps to the address at the end of the ARM RAM */
+		if (strstr(d->rproc->firmware, "ubl_dm646x"))
+			iowrite32(DM_ADDR_UBOOT, d->bar0 + DM_TI_ENTRY_REG);
+		iowrite32(1, d->bootcmplt + DM_BOOTCMPLT_REG);
+	}
+	for (i = 0; i < ti_boot_timeout_s * 10; i++) {
 		dm6467_ti_console(d);
 		if (ioread32(d->mbox) == DM_TI_MAGIC)
 			break;
 		msleep(100);
 	}
-	if (i == 600) {
-		dev_err(&d->pdev->dev, "no 'HDXT' from the ti stack in 60 s\n");
+	if (ioread32(d->mbox) != DM_TI_MAGIC) {
+		dev_err(&d->pdev->dev, "no 'HDXT' from the ti stack in %u s\n", ti_boot_timeout_s);
 		return -ETIMEDOUT;
 	}
 	dm6467_dvt_publish(d, d->mbox + DVT_DESC_TI);
@@ -1465,7 +1556,10 @@ static int dm6467_stop(struct rproc *rproc)
 	/* nothing goes to its rings any more (it may be reset next) */
 	if (!d->ti)
 		dm6467_forget_ipc(d);
-	dev_info(&d->pdev->dev, "stopped: the DM6467 keeps running until it is booted again (Max Reset)\n");
+	if (d->parked)
+		dev_info(&d->pdev->dev, "stopped: the DM6467's ARM waits parked for a warm boot\n");
+	else
+		dev_info(&d->pdev->dev, "stopped: the DM6467 keeps running until it is booted again (Max Reset)\n");
 	return 0;
 }
 
@@ -2277,6 +2371,266 @@ static const struct file_operations dm6467_fops = {
 /* -------------------------------------------------------------------- */
 /* state of the ti stack                                                 */
 
+/* -------------------------------------------------------------------- */
+/* ti: the cooperative reset (doc 33 section 10)                         */
+
+static DEFINE_MUTEX(dm6467_coop_lock);	/* one request at a time */
+
+static void __iomem *dm_ctl(struct dm6467 *d)
+{
+	return d->link + (DM_TI_CTL - DM6467_LINK_BASE);
+}
+
+static void __iomem *dm_park(struct dm6467 *d)
+{
+	return d->link + (DM_TI_PARK - DM6467_LINK_BASE);
+}
+
+/* hdxctl.ko is there and listening (the TI image has the cooperative reset) */
+static bool dm6467_ti_ctl_ok(struct dm6467 *d)
+{
+	return d->ti && d->ddr_up && !d->in_reset && !d->parked &&
+	       ioread32(d->mbox) == DM_TI_MAGIC && ioread32(dm_ctl(d)) == DM_CTL_MAGIC &&
+	       ioread32(dm_ctl(d) + 4) == 1;
+}
+
+/*
+ * A request to hdxctl.ko: cmd and arg, then seq.  Waits until it is taken and
+ * finished (state done/error: returns its rc, > 0 the step that failed) or,
+ * for DM_CMD_PARK, until its ARM says "PRKD" from the loop.  Only BAR4 (its
+ * DDR) is touched.
+ */
+static int dm6467_ti_cmd(struct dm6467 *d, u32 cmd, u32 arg, unsigned int timeout_ms, int *rc)
+{
+	void __iomem *c = dm_ctl(d), *pk = dm_park(d);
+	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
+	u32 seq = ioread32(c + DM_CTL_SEQ) + 1, st = 0, beat0 = ioread32(c + DM_CTL_BEAT);
+	unsigned int ms = 0;
+
+	if (!dm6467_ti_ctl_ok(d))
+		return -EOPNOTSUPP;
+	iowrite32(arg, c + DM_CTL_ARG);
+	iowrite32(cmd, c + DM_CTL_CMD);
+	wmb();
+	iowrite32(seq, c + DM_CTL_SEQ);
+	ioread32(c + DM_CTL_SEQ);	/* flush the posted writes */
+	do {
+		msleep(50);
+		ms += 50;
+		if (cmd == DM_CMD_PARK && ioread32(pk) == DM_PARK_PRKD) {
+			*rc = (int)ioread32(c + DM_CTL_RC);
+			return 0;
+		}
+		if (ioread32(c + DM_CTL_ACK) != seq) {
+			if (ms == 1000 && ioread32(c + DM_CTL_BEAT) == beat0)
+				dev_warn(&d->pdev->dev, "coop: hdxctl does not beat (CTL %08x)\n",
+					 ioread32(c));
+			continue;
+		}
+		st = ioread32(c + DM_CTL_STATE);
+		if (cmd != DM_CMD_PARK && (st == 2 || st == 3)) {
+			*rc = (int)ioread32(c + DM_CTL_RC);
+			return 0;
+		}
+		if (cmd == DM_CMD_PARK && st == 3) {	/* it did not park */
+			*rc = (int)ioread32(c + DM_CTL_RC);
+			return -EIO;
+		}
+	} while (time_before(jiffies, end));
+	dev_err(&d->pdev->dev, "coop: command %u not done in %u ms (ack %u/%u, state %u, step %u, PARK %08x)\n",
+		cmd, timeout_ms, ioread32(c + DM_CTL_ACK), seq, st, ioread32(c + DM_CTL_STEP), ioread32(pk));
+	return -ETIMEDOUT;
+}
+
+/*
+ * The parked chip, as seen from the host through BAR2 (its PSC first: the
+ * registers of a module that is off are not read): no outbound window, no
+ * interrupt to anybody, the EDMA and the VPIF quiet, the DSP in local reset,
+ * the loop alive.  Returns 0 if it looks quiet.
+ */
+static int dm6467_ti_check_parked(struct dm6467 *d)
+{
+	struct device *dev = &d->pdev->dev;
+	void __iomem *b2 = pci_iomap_range(d->pdev, 2, 0, 0x13000);
+	void __iomem *psc = pci_iomap_range(d->pdev, 2, DM_B2_PSC, 0x1000);
+	void __iomem *pk = dm_park(d);
+	u32 st[18] = { }, win = 0, hint, bint, cc = 0, eer = 0, tc = 0, vp = 0, beat;
+	int n, bad = 0;
+
+	if (!b2 || !psc) {
+		bad = -ENOMEM;
+		goto out;
+	}
+	for (n = 1; n < 18; n++)
+		st[n] = ioread32(psc + DM_PSC_MDSTAT(n)) & 0x1f;
+	for (n = 0; n < 32; n++)
+		if (ioread32(d->pci_regs + DM_PCIADDSUB(n)))
+			win |= BIT(n);
+	hint = ioread32(d->pci_regs + DM_PCIHINTSET);
+	bint = ioread32(d->pci_regs + DM_PCIBINTSET);
+	if (st[4] == 3) {
+		cc = ioread32(b2 + DM_B2_EDMA_CCSTAT);
+		eer = ioread32(b2 + DM_B2_EDMA_EER) | ioread32(b2 + DM_B2_EDMA_EER + 4);
+	}
+	for (n = 0; n < 4; n++)
+		if (st[5 + n] == 3)
+			tc |= ioread32(b2 + DM_B2_EDMA_TCSTAT(n));
+	if (st[16] == 3 && st[17] == 3)
+		for (n = 0; n < 4; n++)
+			vp |= ioread32(b2 + DM_B2_VPIF_CTRL(n));
+	beat = ioread32(pk + DM_PARK_BEAT);
+	msleep(100);
+	dev_info(dev, "coop: parked: PARK %08x beat %u -> %u; windows %08x, host/ARM int enables %08x/%08x; EDMA %s ccstat %08x eer %08x tcstat %08x; VPIF %s ctrl %08x; DSP %s mdctl %08x; MDSTAT 1-4,16,17 %u %u %u %u %u %u\n",
+		 ioread32(pk), beat, ioread32(pk + DM_PARK_BEAT), win, hint, bint,
+		 st[4] == 3 ? "on" : "off", cc, eer, tc, st[16] == 3 ? "on" : "off", vp,
+		 ioread32(psc + DM_PSC_MDCTL(1)) & BIT(8) ? "RUNNING" : "in reset",
+		 ioread32(psc + DM_PSC_MDCTL(1)), st[1], st[2], st[3], st[4], st[16], st[17]);
+	if (ioread32(pk + 0x20) == DM_PARK_QSCD)
+		dev_info(dev, "coop: the DaVinci saw: ccstat %08x tcstat %08x vpif %08x dsp mdctl %08x, %u us for the EDMA, %u window(s) open, mdstat1-4 %08x\n",
+			 ioread32(pk + 0x24), ioread32(pk + 0x28), ioread32(pk + 0x2c),
+			 ioread32(pk + 0x30), ioread32(pk + 0x34), ioread32(pk + 0x38),
+			 ioread32(pk + 0x3c));
+	if (ioread32(pk) != DM_PARK_PRKD || ioread32(pk + DM_PARK_BEAT) == beat)
+		bad |= 1;
+	if (win || hint || bint)
+		bad |= 2;
+	if ((cc & BIT(4)) || eer || (tc & 0x77))
+		bad |= 4;
+	if (vp & 0x1)
+		bad |= 8;
+	if (bad)
+		dev_err(dev, "coop: the parked DM6467 does not look quiet (%s%s%s%s)\n",
+			bad & 1 ? " loop" : "", bad & 2 ? " PCI" : "", bad & 4 ? " EDMA" : "",
+			bad & 8 ? " VPIF" : "");
+out:
+	if (psc)
+		pci_iounmap(d->pdev, psc);
+	if (b2)
+		pci_iounmap(d->pdev, b2);
+	return bad;
+}
+
+/*
+ * The cooperative reset of a DM6467 running the TI stack (doc 33 section 10):
+ *   1. hdxpci lets go (the detach with its ack, doc 33 section 2.5);
+ *   2. hdxctl.ko on the DaVinci stops its programs and modules, quiets the
+ *      DSP, EDMA, VPIF and its PCI module (windows to 0) and parks its ARM;
+ *   3. the host checks through BAR2 that it looks quiet and turns its bus
+ *      master off;
+ *   4. warm: rproc stop + start reloads the TI images through BAR4 and sends
+ *      the parked ARM to U-Boot (no reset at all: the chip never leaves the
+ *      bus); max: the same but through the Max Reset (and its rule), now with
+ *      a quiet chip.
+ * If it does not park: coop_fallback decides (Max Reset or nothing).
+ */
+static int dm6467_ti_coop(struct dm6467 *d, bool max)
+{
+	struct device *dev = &d->pdev->dev;
+	ktime_t t0 = ktime_get();
+	u16 cmd;
+	int ret, rc = 0;
+
+	if (!d->ti || d->rproc->state != RPROC_RUNNING || d->gone)
+		return -EINVAL;
+	if (!dm6467_ti_ctl_ok(d)) {
+		dev_err(dev, "coop: no hdxctl on the DaVinci (CTL %08x): not reset\n",
+			ioread32(dm_ctl(d)));
+		return -EOPNOTSUPP;
+	}
+	dev_info(dev, "coop: 1/5 %s reset: hdxpci lets go (detach with ack)\n", max ? "max" : "warm");
+	dm6467_del_link(d);
+	dev_info(dev, "coop: 2/5 quiesce and park (up to %u s)\n", coop_timeout_s);
+	ret = dm6467_ti_cmd(d, DM_CMD_PARK, 0, coop_timeout_s * 1000, &rc);
+	if (ret) {
+		dev_err(dev, "coop: the DaVinci did not park (%d, rc %d)\n", ret, rc);
+		goto not_parked;
+	}
+	dev_info(dev, "coop: 3/5 parked after %lld ms (quiesce rc %d)\n",
+		 ktime_ms_delta(ktime_get(), t0), rc);
+	ret = dm6467_ti_check_parked(d);
+	pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
+	pci_write_config_word(d->pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
+	pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
+	dev_info(dev, "coop: 4/5 its bus master off (command %04x)\n", cmd);
+	if (ret && coop_strict) {
+		d->parked = true;	/* inert: parked, no master; a cold boot brings it back */
+		dev_err(dev, "coop: left parked with its bus master off (coop_strict): cold boot, or coop_strict=0 and again\n");
+		return -EIO;
+	}
+	d->parked = !max;
+	dev_info(dev, "coop: 5/5 %s\n", max ? "Max Reset of the quiet chip and cold TI boot" :
+		 "warm boot: images through BAR4, GO to the parked ARM");
+	if (d->rproc->state == RPROC_RUNNING || d->rproc->state == RPROC_CRASHED)
+		rproc_shutdown(d->rproc);
+	ret = rproc_boot(d->rproc);
+	d->parked = false;
+	if (ret)
+		dev_err(dev, "coop: the boot after the cooperative reset failed (%d)\n", ret);
+	else
+		dev_info(dev, "coop: done in %lld ms\n", ktime_ms_delta(ktime_get(), t0));
+	return ret;
+
+not_parked:
+	if (ioread32(dm_park(d)) == DM_PARK_PRKD)
+		d->parked = true;
+	if (coop_fallback && !d->parked) {
+		dev_warn(dev, "coop: coop_fallback: Max Reset (with the rule) instead\n");
+		return dm6467_rproc_reboot(d);
+	}
+	if (ioread32(d->mbox) == DM_TI_MAGIC && !d->parked) {
+		dev_warn(dev, "coop: the DaVinci keeps running: hdxpci back\n");
+		dm6467_add_link(d);
+	}
+	return ret;
+}
+
+/* echo coop|coop-max|apps|dsp > /sys/bus/pci/devices/<bdf>/ti_reset */
+static ssize_t ti_reset_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct dm6467 *d = dev_get_drvdata(dev);
+	int ret, rc = 0;
+
+	if (!mutex_trylock(&dm6467_coop_lock))
+		return -EBUSY;
+	if (sysfs_streq(buf, "coop")) {
+		ret = dm6467_ti_coop(d, false);
+	} else if (sysfs_streq(buf, "coop-max")) {
+		ret = dm6467_ti_coop(d, true);
+	} else if (sysfs_streq(buf, "apps") || sysfs_streq(buf, "dsp")) {
+		u32 c = sysfs_streq(buf, "apps") ? DM_CMD_APPS : DM_CMD_DSP;
+
+		dev_info(dev, "coop: %s restart inside the DaVinci (no PCI)\n", c == DM_CMD_APPS ? "apps" : "dsp");
+		ret = dm6467_ti_cmd(d, c, 0, 60000, &rc);
+		if (!ret && rc)
+			ret = -EIO;
+		dev_info(dev, "coop: %s: %d (rc %d)\n", c == DM_CMD_APPS ? "apps" : "dsp", ret, rc);
+	} else {
+		ret = -EINVAL;
+	}
+	mutex_unlock(&dm6467_coop_lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_WO(ti_reset);
+
+/* The CTL and PARK pages, live */
+static ssize_t ti_ctl_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dm6467 *d = dev_get_drvdata(dev);
+	void __iomem *c = dm_ctl(d), *pk = dm_park(d);
+
+	if (!d->ti || !d->ddr_up || d->in_reset)
+		return sysfs_emit(buf, "off\n");
+	return sysfs_emit(buf, "ctl=%s state=%u ack=%u seq=%u rc=%d step=%u beat=%u park=%08x beat=%u%s\n",
+			  ioread32(c) == DM_CTL_MAGIC ? "HCTL" : "-", ioread32(c + DM_CTL_STATE),
+			  ioread32(c + DM_CTL_ACK), ioread32(c + DM_CTL_SEQ),
+			  (int)ioread32(c + DM_CTL_RC), ioread32(c + DM_CTL_STEP),
+			  ioread32(c + DM_CTL_BEAT), ioread32(pk), ioread32(pk + DM_PARK_BEAT),
+			  d->parked ? " parked" : "");
+}
+static DEVICE_ATTR_RO(ti_ctl);
+
+
 static ssize_t stack_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct dm6467 *d = dev_get_drvdata(dev);
@@ -2316,6 +2670,8 @@ static struct attribute *dm6467_attrs[] = {
 	&dev_attr_stack.attr,
 	&dev_attr_ipc_proc.attr,
 	&dev_attr_ti_status.attr,
+	&dev_attr_ti_reset.attr,
+	&dev_attr_ti_ctl.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(dm6467);
