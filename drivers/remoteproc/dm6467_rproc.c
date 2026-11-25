@@ -597,6 +597,15 @@ static unsigned int ti_boot_timeout_s = 60;
 module_param(ti_boot_timeout_s, uint, 0644);
 MODULE_PARM_DESC(ti_boot_timeout_s, "ti: how long to wait for the 'HDXT' of the DaVinci's init");
 
+/* where the DaVinci kernel's printk buffer is (System.map-dm6467-hdx of tools/davinci) */
+static unsigned int ti_klog_buf = 0x80409c40;	/* __log_buf */
+module_param(ti_klog_buf, uint, 0644);
+static unsigned int ti_klog_end = 0x8040978c;	/* log_end */
+module_param(ti_klog_end, uint, 0644);
+static unsigned int ti_klog_size = 16384;	/* CONFIG_LOG_BUF_SHIFT=14; 0: no dump */
+module_param(ti_klog_size, uint, 0644);
+MODULE_PARM_DESC(ti_klog_size, "ti: size of the DaVinci kernel's __log_buf (ti_klog_buf, ti_klog_end): its tail goes to the log when the 'HDXT' does not come");
+
 static bool coop_strict = true;
 module_param(coop_strict, bool, 0644);
 MODULE_PARM_DESC(coop_strict, "ti: no warm boot of a parked DaVinci that does not look quiet through BAR2 (it is left parked, bus master off)");
@@ -1468,6 +1477,77 @@ static void dm6467_ti_console(struct dm6467 *d)
 	}
 }
 
+/*
+ * ti: the 'HDXT' did not come.  What the host can still see without the
+ * DaVinci's help: its PSC (every module's state), BOOTSTAT, PARK, and the
+ * tail of its kernel's printk buffer read from its DDR through BAR4 (the
+ * console over PCI may have stopped before the kernel did; the D-cache is
+ * write-back, so the last lines may be missing).
+ */
+static void dm6467_ti_diag(struct dm6467 *d)
+{
+	struct device *dev = &d->pdev->dev;
+	void __iomem *psc = pci_iomap_range(d->pdev, 2, DM_B2_PSC, 0x1000);
+	char line[3 * 48 + 1], *buf;
+	u32 end, start, n, i, j;
+
+	if (psc) {
+		for (i = 0; i < 48; i++)
+			snprintf(line + 3 * i, 4, "%02x ", ioread32(psc + DM_PSC_MDSTAT(i)) & 0x1f);
+		dev_info(dev, "diag: MDSTAT 0-47: %s\n", line);
+		dev_info(dev, "diag: PTSTAT %08x MDCTL1 %08x MDCTL26-28 %08x %08x %08x\n",
+			 ioread32(psc + 0x128), ioread32(psc + DM_PSC_MDCTL(1)),
+			 ioread32(psc + DM_PSC_MDCTL(26)), ioread32(psc + DM_PSC_MDCTL(27)),
+			 ioread32(psc + DM_PSC_MDCTL(28)));
+		pci_iounmap(d->pdev, psc);
+	}
+	dev_info(dev, "diag: BOOTSTAT %08x PARK %08x beat %u, command %04x\n",
+		 ioread32(d->bootcmplt + DM_BOOTCMPLT_REG),
+		 ioread32(d->link + (DM_TI_PARK - DM6467_LINK_BASE)),
+		 ioread32(d->link + (DM_TI_PARK - DM6467_LINK_BASE) + DM_PARK_BEAT),
+		 ({ u16 c; pci_read_config_word(d->pdev, PCI_COMMAND, &c); c; }));
+	if (!ti_klog_size || (ti_klog_size & (ti_klog_size - 1)) || ti_klog_buf < DM_DDR_BASE ||
+	    ti_klog_end < DM_DDR_BASE || ti_klog_buf - DM_DDR_BASE + ti_klog_size > SZ_128M)
+		return;
+	{
+		void __iomem *b4 = pci_iomap_range(d->pdev, 4, ti_klog_end - DM_DDR_BASE, 4);
+
+		if (!b4)
+			return;
+		end = ioread32(b4);
+		pci_iounmap(d->pdev, b4);
+	}
+	n = min_t(u32, end, 1536);
+	buf = kmalloc(n + 1, GFP_KERNEL);
+	if (!buf)
+		return;
+	{
+		void __iomem *lb = pci_iomap_range(d->pdev, 4, ti_klog_buf - DM_DDR_BASE, ti_klog_size);
+
+		if (!lb) {
+			kfree(buf);
+			return;
+		}
+		start = end - n;
+		for (i = 0; i < n; i++)
+			buf[i] = ioread8(lb + ((start + i) & (ti_klog_size - 1)));
+		pci_iounmap(d->pdev, lb);
+	}
+	buf[n] = 0;
+	dev_info(dev, "diag: the DaVinci kernel's log_end %u; its last %u bytes:\n", end, n);
+	for (i = 0, j = 0; i <= n; i++) {
+		if (i == n || buf[i] == '\n') {
+			buf[i] = 0;
+			if (i > j)
+				dev_info(dev, "diag: klog: %s\n", buf + j);
+			j = i + 1;
+		} else if (buf[i] < 0x20 || buf[i] > 0x7e) {
+			buf[i] = '.';
+		}
+	}
+	kfree(buf);
+}
+
 /* ti: second release and the 'HDXT' of the DaVinci's init (up to 60 s) */
 static int dm6467_start_ti(struct dm6467 *d)
 {
@@ -1506,6 +1586,7 @@ static int dm6467_start_ti(struct dm6467 *d)
 	}
 	if (ioread32(d->mbox) != DM_TI_MAGIC) {
 		dev_err(&d->pdev->dev, "no 'HDXT' from the ti stack in %u s\n", ti_boot_timeout_s);
+		dm6467_ti_diag(d);
 		return -ETIMEDOUT;
 	}
 	dm6467_dvt_publish(d, d->mbox + DVT_DESC_TI);
@@ -2485,11 +2566,21 @@ static int dm6467_ti_check_parked(struct dm6467 *d)
 		 st[4] == 3 ? "on" : "off", cc, eer, tc, st[16] == 3 ? "on" : "off", vp,
 		 ioread32(psc + DM_PSC_MDCTL(1)) & BIT(8) ? "RUNNING" : "in reset",
 		 ioread32(psc + DM_PSC_MDCTL(1)), st[1], st[2], st[3], st[4], st[16], st[17]);
+	{
+		char l[3 * 48 + 1];
+
+		for (n = 0; n < 48; n++)
+			snprintf(l + 3 * n, 4, "%02x ", ioread32(psc + DM_PSC_MDSTAT(n)) & 0x1f);
+		dev_info(dev, "coop: parked: MDSTAT 0-47: %s\n", l);
+	}
 	if (ioread32(pk + 0x20) == DM_PARK_QSCD)
 		dev_info(dev, "coop: the DaVinci saw: ccstat %08x tcstat %08x vpif %08x dsp mdctl %08x, %u us for the EDMA, %u window(s) open, mdstat1-4 %08x\n",
 			 ioread32(pk + 0x24), ioread32(pk + 0x28), ioread32(pk + 0x2c),
 			 ioread32(pk + 0x30), ioread32(pk + 0x34), ioread32(pk + 0x38),
 			 ioread32(pk + 0x3c));
+	if (ioread32(pk + 0x20) == DM_PARK_QSCD)
+		dev_info(dev, "coop: U-Boot's modules it had to turn on %03x (bits: 14 15 16 17 20 21 26 27 28 31 34 35), PTSTAT %08x, MDSTAT 26-28 %06x\n",
+			 ioread32(pk + 0x40), ioread32(pk + 0x44), ioread32(pk + 0x48));
 	if (ioread32(pk) != DM_PARK_PRKD || ioread32(pk + DM_PARK_BEAT) == beat)
 		bad |= 1;
 	if (win || hint || bint)
