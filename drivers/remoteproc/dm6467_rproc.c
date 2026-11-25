@@ -628,6 +628,18 @@ static dma_addr_t dm_discard_dma;
 static struct device *dm_discard_dev;
 static u32 dm_discard_bus;		/* 8 MiB aligned, inside dm_discard */
 
+/*
+ * An outbound window that leads nowhere: the discard address.  A window at 0
+ * is NOT closed: it maps to PCI address 0, the PPC's low RAM (its kernel
+ * text and vectors); a stray write of the EDMA, HDVICP or DSP through it
+ * lands in the PPC's kernel (F2, 2026-11-25).  Both count as closed for the
+ * checks; the host's quiesce parks every window at discard_pci.
+ */
+static bool dm_win_open(u32 w)
+{
+	return w && (w & ~(DM_WIN_SIZE - 1)) != (discard_pci & ~(DM_WIN_SIZE - 1));
+}
+
 /* The PCI module of a DM6467 (BAR2 + 0x1A000), ours or not (only read, and the windows) */
 static void __iomem *dm_pci_module(struct pci_dev *o, bool *unmap)
 {
@@ -2616,7 +2628,7 @@ static int dm6467_ti_check_parked(struct dm6467 *d)
 	for (n = 1; n < 18; n++)
 		st[n] = ioread32(psc + DM_PSC_MDSTAT(n)) & 0x1f;
 	for (n = 0; n < 32; n++)
-		if (ioread32(d->pci_regs + DM_PCIADDSUB(n)))
+		if (dm_win_open(ioread32(d->pci_regs + DM_PCIADDSUB(n))))
 			win |= BIT(n);
 	hint = ioread32(d->pci_regs + DM_PCIHINTSET);
 	bint = ioread32(d->pci_regs + DM_PCIBINTSET);
@@ -2871,6 +2883,14 @@ static bool auto_recover;
 module_param(auto_recover, bool, 0644);
 MODULE_PARM_DESC(auto_recover, "the kernel itself safe-resets a DM6467 that died (else only reset_status says so and user space recovers it, pausing its users)");
 
+static unsigned int bridge_retry = 0x00010000;
+module_param(bridge_retry, uint, 0644);
+MODULE_PARM_DESC(bridge_retry, "retry counter of the PI7C8150 above the DM6467s, for good from the probe (0: untouched; the factory's 0x01000000 is ~infinite: a wedged DaVinci froze the PPC instead of giving a bus error)");
+
+static bool polycom_park_windows;
+module_param(polycom_park_windows, bool, 0644);
+MODULE_PARM_DESC(polycom_park_windows, "Polycom's stack: its outbound windows that are 0 go to discard_pci (a window at 0 reaches the PPC's RAM); off until it is measured with armavc");
+
 #define DM_B2_LEN		0x49000		/* BAR2 up to the AINTC */
 #define DM_B2_AINTC_EINT(n)	(0x48018 + 4 * (n))
 #define DM_B2_EDMA_ECR		0x01008
@@ -2926,6 +2946,7 @@ static struct dm_safe {
 	u32 beat;
 	unsigned long beat_t;
 	size_t logpos;
+	unsigned int ticks;
 	bool init;
 } dm_safe[DM_MAX];
 
@@ -2966,7 +2987,7 @@ static u32 dm6467_quiet_check(struct dm6467 *d, void __iomem *b2, bool log)
 	for (n = 1; n < 18; n++)
 		st[n] = ioread32(b2 + DM_B2_PSC + DM_PSC_MDSTAT(n)) & 0x1f;
 	for (n = 0; n < 32; n++)
-		if (ioread32(d->pci_regs + DM_PCIADDSUB(n)))
+		if (dm_win_open(ioread32(d->pci_regs + DM_PCIADDSUB(n))))
 			win |= BIT(n);
 	hint = ioread32(d->pci_regs + DM_PCIHINTSET);
 	bint = ioread32(d->pci_regs + DM_PCIBINTSET);
@@ -3082,10 +3103,10 @@ static u32 dm6467_host_quiesce(struct dm6467 *d)
 		iowrite32(0xf, b2 + DM_B2_VPIF_INTEN_CLR);
 		msleep(40);
 	}
-	/* 6. every outbound window to 0 */
-	DMR_TRACE(dev, "safe: the 32 outbound windows to 0");
+	/* 6. every outbound window to the discard address (0 would be the PPC's RAM) */
+	DMR_TRACE(dev, "safe: the 32 outbound windows to %08x", discard_pci & ~(DM_WIN_SIZE - 1));
 	for (n = 0; n < 32; n++)
-		iowrite32(0, d->pci_regs + DM_PCIADDSUB(n));
+		iowrite32(discard_pci & ~(DM_WIN_SIZE - 1), d->pci_regs + DM_PCIADDSUB(n));
 	ioread32(d->pci_regs + DM_PCIADDSUB(31));
 	/* 7. its bus master off, and let whatever was in flight drain */
 	pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
@@ -3295,7 +3316,10 @@ static void dm6467_health_work(struct work_struct *w)
 	}
 	if (health_ms && !s->fault[0] && (st == SR_IDLE || st == SR_UP) && d->running &&
 	    d->rproc->state == RPROC_RUNNING && !d->in_reset && !d->parked) {
-		if (d->ti) {
+		if (ioread32(d->bootcmplt + DM_BOOTCMPLT_REG) == 0xffffffff) {
+			/* its slave reads all ones: wedged (with bridge_retry finite) or gone */
+			dm6467_rproc_fault(d, "pci: the chip does not answer through BAR2 (wedged?)");
+		} else if (d->ti) {
 			void __iomem *c = dm_ctl(d);
 			u32 cst, beat;
 
@@ -3325,6 +3349,14 @@ static void dm6467_health_work(struct work_struct *w)
 			else if (dm6467_rproc_log_find(d, s->logpos, "Kernel panic"))
 				dm6467_rproc_fault(d, "polycom: kernel panic");
 			s->logpos = pos > 64 ? pos - 64 : 0;
+			if (polycom_park_windows && dm6467_rproc_ipc_up(d) && !(s->ticks++ % 5)) {
+				int n;
+
+				for (n = 0; n < 32; n++)
+					if (!ioread32(d->pci_regs + DM_PCIADDSUB(n)))
+						iowrite32(discard_pci & ~(DM_WIN_SIZE - 1),
+							  d->pci_regs + DM_PCIADDSUB(n));
+			}
 		}
 	} else if (st != SR_QUIESCE && st != SR_RESET && !s->fault[0] && !d->running) {
 		s->beat_t = jiffies;
@@ -3349,6 +3381,20 @@ static void dm6467_safe_init(struct dm6467 *d)
 	s->beat_t = jiffies;
 	INIT_DELAYED_WORK(&s->health, dm6467_health_work);
 	INIT_WORK(&s->recover, dm6467_safe_recover);
+	/* the bridge above: a target that answers "retry" forever must not keep the PPC */
+	{
+		struct pci_dev *br = d->pdev->bus->self;
+		u32 old;
+
+		if (bridge_retry && br && br->vendor == 0x12d8 && br->device == 0x8150) {
+			pci_read_config_dword(br, 0x78, &old);
+			if (old != bridge_retry) {
+				pci_write_config_dword(br, 0x78, bridge_retry);
+				dev_info(&d->pdev->dev, "safe: retry counter of %s %08x -> %08x (bridge_retry)\n",
+					 pci_name(br), old, bridge_retry);
+			}
+		}
+	}
 	/* every reset is the guarded one now: the remoteproc recovery may run */
 	d->rproc->recovery_disabled = false;
 	queue_delayed_work(dm6467_wq, &s->health, msecs_to_jiffies(5000));
