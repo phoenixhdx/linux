@@ -440,6 +440,7 @@ struct dm6467 {
 	bool gone;			/* unbound: no more access to the BARs */
 	bool in_reset;			/* the Max Reset: no access to its BARs */
 	bool parked;			/* ti: its ARM waits in PARK for a warm boot */
+	u32 ti_kdcrc;			/* ti: data CRC of the uImage loaded (its .syms) */
 };
 
 /*
@@ -604,7 +605,7 @@ static unsigned int ti_klog_end = 0x8040978c;	/* log_end */
 module_param(ti_klog_end, uint, 0644);
 static unsigned int ti_klog_size = 16384;	/* CONFIG_LOG_BUF_SHIFT=14; 0: no dump */
 module_param(ti_klog_size, uint, 0644);
-MODULE_PARM_DESC(ti_klog_size, "ti: size of the DaVinci kernel's __log_buf (ti_klog_buf, ti_klog_end): its tail goes to the log when the 'HDXT' does not come");
+MODULE_PARM_DESC(ti_klog_size, "ti: size of the DaVinci kernel's __log_buf: its tail goes to the log when the 'HDXT' does not come; the addresses come from <ti_kernel>.syms (same uImage data CRC), else from ti_klog_buf/ti_klog_end");
 
 static bool coop_strict = true;
 module_param(coop_strict, bool, 0644);
@@ -1059,6 +1060,7 @@ static int dm6467_load_ti(struct dm6467 *d)
 		return ret;
 
 	magic = dm_read_ddr32be(d, DM_TI_ADDR_KERNEL);
+	d->ti_kdcrc = dm_read_ddr32be(d, DM_TI_ADDR_KERNEL + 24);	/* ih_dcrc */
 	if (magic != 0x27051956) {
 		dev_err(&d->pdev->dev, "the DDR does not read back (0x%08x): the UBL did not run\n",
 			magic);
@@ -1484,12 +1486,14 @@ static void dm6467_ti_console(struct dm6467 *d)
  * console over PCI may have stopped before the kernel did; the D-cache is
  * write-back, so the last lines may be missing).
  */
+static void dm6467_ti_klog(struct dm6467 *d);
+
 static void dm6467_ti_diag(struct dm6467 *d)
 {
 	struct device *dev = &d->pdev->dev;
 	void __iomem *psc = pci_iomap_range(d->pdev, 2, DM_B2_PSC, 0x1000);
-	char line[3 * 48 + 1], *buf;
-	u32 end, start, n, i, j;
+	char line[3 * 48 + 1];
+	u32 i;
 
 	if (psc) {
 		for (i = 0; i < 48; i++)
@@ -1506,46 +1510,113 @@ static void dm6467_ti_diag(struct dm6467 *d)
 		 ioread32(d->link + (DM_TI_PARK - DM6467_LINK_BASE)),
 		 ioread32(d->link + (DM_TI_PARK - DM6467_LINK_BASE) + DM_PARK_BEAT),
 		 ({ u16 c; pci_read_config_word(d->pdev, PCI_COMMAND, &c); c; }));
-	if (!ti_klog_size || (ti_klog_size & (ti_klog_size - 1)) || ti_klog_buf < DM_DDR_BASE ||
-	    ti_klog_end < DM_DDR_BASE || ti_klog_buf - DM_DDR_BASE + ti_klog_size > SZ_128M)
-		return;
-	{
-		void __iomem *b4 = pci_iomap_range(d->pdev, 4, ti_klog_end - DM_DDR_BASE, 4);
+	dm6467_ti_klog(d);
+}
 
-		if (!b4)
-			return;
+/*
+ * The addresses of __log_buf and log_end of the uImage that was loaded: from
+ * "<ti_kernel>.syms" (tools/davinci/mksyms.sh: "dcrc <ih_dcrc>", "__log_buf
+ * <virt>", "log_end <virt>", "log_buf_len <bytes>"), only if its dcrc is the
+ * one of the image in the DDR; else the module parameters (built for one kernel).
+ */
+static void dm6467_ti_syms(struct dm6467 *d, u32 *buf, u32 *endp, u32 *size, char *from, size_t flen)
+{
+	const struct firmware *fw;
+	char *name, *t, *t0, *l;
+	u32 dcrc = 0, b = 0, e = 0, n = 0, v;
+	char key[32];
+
+	*buf = ti_klog_buf;
+	*endp = ti_klog_end;
+	*size = ti_klog_size;
+	strscpy(from, "module parameters", flen);
+	name = kasprintf(GFP_KERNEL, "%s.syms", ti_kernel);
+	if (!name)
+		return;
+	if (request_firmware_direct(&fw, name, &d->pdev->dev)) {
+		dev_info(&d->pdev->dev, "diag: no %s: __log_buf from the module parameters (may be another kernel)\n", name);
+		kfree(name);
+		return;
+	}
+	t0 = kstrndup(fw->data, fw->size, GFP_KERNEL);
+	release_firmware(fw);
+	t = t0;
+	while (t && (l = strsep(&t, "\n")) != NULL) {
+		if (sscanf(l, "%31s %x", key, &v) != 2)
+			continue;
+		if (!strcmp(key, "dcrc"))
+			dcrc = v;
+		else if (!strcmp(key, "__log_buf"))
+			b = v - 0xC0000000u + DM_DDR_BASE;
+		else if (!strcmp(key, "log_end"))
+			e = v - 0xC0000000u + DM_DDR_BASE;
+		else if (!strcmp(key, "log_buf_len"))
+			n = v;
+	}
+	if (dcrc != d->ti_kdcrc || !b || !e) {
+		dev_info(&d->pdev->dev, "diag: %s is for another uImage (dcrc %08x, loaded %08x)\n",
+			 name, dcrc, d->ti_kdcrc);
+	} else {
+		*buf = b;
+		*endp = e;
+		if (n)
+			*size = n;
+		strscpy(from, name, flen);
+	}
+	kfree(t0);
+	kfree(name);
+}
+
+/*
+ * The DaVinci kernel's printk buffer, read through BAR4.  log_end may be
+ * stale (write-back D-cache: a hot variable can stay in the cache), so the
+ * text is also taken from the buffer itself: the last non-NUL bytes (a fresh
+ * kernel has not wrapped its 16 KiB yet).
+ */
+static void dm6467_ti_klog(struct dm6467 *d)
+{
+	struct device *dev = &d->pdev->dev;
+	void __iomem *lb, *b4;
+	u32 buf, endp, size, end = 0, last, n, i, j;
+	char from[96];
+	char *t;
+
+	dm6467_ti_syms(d, &buf, &endp, &size, from, sizeof(from));
+	if (!size || (size & (size - 1)) || size > SZ_1M || buf < DM_DDR_BASE ||
+	    endp < DM_DDR_BASE || buf - DM_DDR_BASE + size > SZ_128M)
+		return;
+	b4 = pci_iomap_range(d->pdev, 4, endp - DM_DDR_BASE, 4);
+	if (b4) {
 		end = ioread32(b4);
 		pci_iounmap(d->pdev, b4);
 	}
-	n = min_t(u32, end, 1536);
-	buf = kmalloc(n + 1, GFP_KERNEL);
-	if (!buf)
+	t = kvmalloc(size + 1, GFP_KERNEL);
+	lb = pci_iomap_range(d->pdev, 4, buf - DM_DDR_BASE, size);
+	if (!t || !lb) {
+		kvfree(t);
+		if (lb)
+			pci_iounmap(d->pdev, lb);
 		return;
-	{
-		void __iomem *lb = pci_iomap_range(d->pdev, 4, ti_klog_buf - DM_DDR_BASE, ti_klog_size);
-
-		if (!lb) {
-			kfree(buf);
-			return;
-		}
-		start = end - n;
-		for (i = 0; i < n; i++)
-			buf[i] = ioread8(lb + ((start + i) & (ti_klog_size - 1)));
-		pci_iounmap(d->pdev, lb);
 	}
-	buf[n] = 0;
-	dev_info(dev, "diag: the DaVinci kernel's log_end %u; its last %u bytes:\n", end, n);
-	for (i = 0, j = 0; i <= n; i++) {
-		if (i == n || buf[i] == '\n') {
-			buf[i] = 0;
+	memcpy_fromio(t, lb, size);
+	pci_iounmap(d->pdev, lb);
+	for (last = size; last && !t[last - 1]; last--)
+		;
+	dev_info(dev, "diag: DaVinci __log_buf %08x (%s): log_end %u, %u bytes of text in the buffer\n",
+		 buf, from, end, last);
+	n = min_t(u32, last, 2048);
+	for (i = last - n; i < last; i++)
+		if (t[i] != '\n' && (t[i] < 0x20 || t[i] > 0x7e))
+			t[i] = '.';
+	for (i = last - n, j = i; i <= last; i++) {
+		if (i == last || t[i] == '\n') {
+			t[i] = 0;
 			if (i > j)
-				dev_info(dev, "diag: klog: %s\n", buf + j);
+				dev_info(dev, "diag: klog: %s\n", t + j);
 			j = i + 1;
-		} else if (buf[i] < 0x20 || buf[i] > 0x7e) {
-			buf[i] = '.';
 		}
 	}
-	kfree(buf);
+	kvfree(t);
 }
 
 /* ti: second release and the 'HDXT' of the DaVinci's init (up to 60 s) */
@@ -2621,7 +2692,30 @@ static int dm6467_ti_coop(struct dm6467 *d, bool max)
 	u16 cmd;
 	int ret, rc = 0;
 
-	if (!d->ti || d->rproc->state != RPROC_RUNNING || d->gone)
+	if (!d->ti || d->gone)
+		return -EINVAL;
+	/*
+	 * Already quiet or dead to its software: left parked (coop_strict), or
+	 * offline after a boot that failed (e.g. a warm boot without 'HDXT').
+	 * Max Reset only (the 2026-11-25 recoveries), with its bus master off
+	 * first and the rule.
+	 */
+	if (max && d->started && (d->parked || d->rproc->state == RPROC_OFFLINE ||
+				  d->rproc->state == RPROC_CRASHED)) {
+		dev_info(dev, "coop: the DM6467 is %s: bus master off and Max Reset (with the rule)\n",
+			 d->parked ? "parked" : "offline");
+		pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
+		pci_write_config_word(d->pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
+		d->parked = false;
+		dm6467_del_link(d);
+		if (d->rproc->state == RPROC_RUNNING || d->rproc->state == RPROC_CRASHED)
+			rproc_shutdown(d->rproc);
+		ret = rproc_boot(d->rproc);
+		dev_info(dev, "coop: %s in %lld ms (%d)\n", ret ? "failed" : "done",
+			 ktime_ms_delta(ktime_get(), t0), ret);
+		return ret;
+	}
+	if (d->rproc->state != RPROC_RUNNING)
 		return -EINVAL;
 	if (!dm6467_ti_ctl_ok(d)) {
 		dev_err(dev, "coop: no hdxctl on the DaVinci (CTL %08x): not reset\n",
@@ -2675,7 +2769,7 @@ not_parked:
 	return ret;
 }
 
-/* echo coop|coop-max|apps|dsp > /sys/bus/pci/devices/<bdf>/ti_reset */
+/* echo coop|coop-warm|apps|dsp > /sys/bus/pci/devices/<bdf>/ti_reset (coop-max = coop) */
 static ssize_t ti_reset_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
@@ -2684,10 +2778,12 @@ static ssize_t ti_reset_store(struct device *dev, struct device_attribute *attr,
 
 	if (!mutex_trylock(&dm6467_coop_lock))
 		return -EBUSY;
-	if (sysfs_streq(buf, "coop")) {
-		ret = dm6467_ti_coop(d, false);
-	} else if (sysfs_streq(buf, "coop-max")) {
+	if (sysfs_streq(buf, "coop") || sysfs_streq(buf, "coop-max")) {
+		/* quiesce, park, bus master off, Max Reset with the rule (doc 33 §10.10) */
 		ret = dm6467_ti_coop(d, true);
+	} else if (sysfs_streq(buf, "coop-warm")) {
+		/* experimental: the warm boot through U-Boot, no reset (§10.9) */
+		ret = dm6467_ti_coop(d, false);
 	} else if (sysfs_streq(buf, "apps") || sysfs_streq(buf, "dsp")) {
 		u32 c = sysfs_streq(buf, "apps") ? DM_CMD_APPS : DM_CMD_DSP;
 
