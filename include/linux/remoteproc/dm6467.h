@@ -71,12 +71,19 @@ struct dm6467;
  * @data: a record of the host's data ring: the DaVinci filled @len bytes of
  *	the host pool at @phys (e.g. "CALL Input" + BufT + the data)
  *
- * Both are called from the work that polls the rings (process context, one
- * at a time).  They may send, but must not wait for an answer.
+ * @reset: optional: the chip is about to be reset (@up false: whatever ran
+ *	on it is lost) or the safe reset ended (@up true; it may have failed,
+ *	see dm6467_rproc_ipc_up()).  Called from the task doing the reset,
+ *	which may be the client's own (dm6467_rproc_reboot()): it must not take
+ *	a lock held around that call nor wait for the DaVinci.
+ *
+ * @msg and @data are called from the work that polls the rings (process
+ * context, one at a time).  They may send, but must not wait for an answer.
  */
 struct dm6467_client_ops {
 	void (*msg)(void *priv, const char *msg, size_t len);
 	void (*data)(void *priv, u32 phys, u32 len);
+	void (*reset)(void *priv, bool up);
 };
 
 struct dm6467 *dm6467_rproc_get(int idx);
@@ -99,6 +106,8 @@ size_t dm6467_rproc_rxpool_size(struct dm6467 *d, int seg);
 size_t dm6467_rproc_log_pos(struct dm6467 *d);
 bool dm6467_rproc_log_find(struct dm6467 *d, size_t pos, const char *pat);
 int dm6467_rproc_reboot(struct dm6467 *d);
+int dm6467_rproc_safe_reset(struct dm6467 *d, const char *why);
+void dm6467_rproc_fault(struct dm6467 *d, const char *why);
 int dm6467_rproc_windows(struct dm6467 *d, u32 *win, int n);
 int dm6467_rproc_addr_owner(u32 addr);
 

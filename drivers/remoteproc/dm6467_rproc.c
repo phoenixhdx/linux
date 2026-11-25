@@ -986,17 +986,25 @@ static void dm6467_forget_ipc(struct dm6467 *d)
 	d->prd = 0;
 }
 
+/* the safe reset (doc 33 section 11): the only way to the Max Reset */
+static int dm6467_reset_guarded(struct dm6467 *d);
+static int dm6467_safe_reset(struct dm6467 *d, const char *why, bool automatic);
+static void dm6467_safe_init(struct dm6467 *d);
+static void dm6467_safe_exit(struct dm6467 *d);
+
 /* The UBL into the ARM RAM and the first release: the UBL brings up the DDR. */
 static int dm6467_release_ubl(struct dm6467 *d, const struct firmware *fw)
 {
 	u32 bootstat = ioread32(d->bootcmplt + DM_BOOTCMPLT_REG);
+	int ret;
 
 	if (d->started || (bootstat & DM_BOOTSTAT_BC)) {
 		/* released before (by us or by a previous load of the driver) */
 		dev_info(&d->pdev->dev, "already released (BOOTSTAT %08x): Max Reset first\n",
 			 bootstat);
-		if (dm6467_hw_reset(d))
-			return -EBUSY;
+		ret = dm6467_reset_guarded(d);
+		if (ret)
+			return ret;
 		d->started = false;
 		d->ddr_up = false;
 		dm6467_forget_ipc(d);
@@ -2410,16 +2418,8 @@ EXPORT_SYMBOL_GPL(dm6467_rproc_log_find);
  */
 int dm6467_rproc_reboot(struct dm6467 *d)
 {
-	int ret;
-
-	if (d->gone)
-		return -ENODEV;
-	if (d->rproc->state == RPROC_RUNNING || d->rproc->state == RPROC_CRASHED)
-		rproc_shutdown(d->rproc);
-	ret = rproc_boot(d->rproc);
-	if (ret)
-		dev_err(&d->pdev->dev, "boot after the reset failed (%d)\n", ret);
-	return ret;
+	/* the safe reset (doc 33 section 11): quiet and checked before the Max Reset */
+	return dm6467_safe_reset(d, "client", false);
 }
 EXPORT_SYMBOL_GPL(dm6467_rproc_reboot);
 
@@ -2817,6 +2817,612 @@ static ssize_t ti_ctl_show(struct device *dev, struct device_attribute *attr, ch
 }
 static DEVICE_ATTR_RO(ti_ctl);
 
+/* -------------------------------------------------------------------- */
+/* The safe reset (doc 33 section 11): quiet, verified, then Max Reset   */
+
+/*
+ * Measured 2026-11-25 on the HDX: a DM6467 that is quiet (no outbound
+ * window, no interrupt enabled towards the host or the ARM, EDMA and VPIF
+ * stopped, the DSP in local reset) and whose bus master is off can take the
+ * Max Reset without hanging the PPC.  The three hangs of doc 40 section 15
+ * were resets of chips that were not quiet.  So every Max Reset of this
+ * driver goes through dm6467_reset_guarded(): first the chip is made quiet
+ * from the host through BAR2 (whatever runs on it: the TI stack, Polycom's,
+ * or a hung ARM), then that is checked through BAR2, and only a quiet chip
+ * is reset.  For the TI stack, when hdxctl answers, the chip quiets and
+ * parks itself first (doc 33 section 10) and the host does the same on top.
+ *
+ * dm6467_safe_reset() is the whole thing (clients told, host side stopped,
+ * the guarded Max Reset and the boot of the configured stack) with a limit
+ * of attempts, a status in sysfs (reset_status) and uevents.  Health: a
+ * running chip is looked at every health_ms; a fault goes to reset_status
+ * (and a uevent); user space (hdx-watchdog, hdx-dm-reset) recovers it with
+ * its users paused, or the kernel does with auto_recover=1.
+ */
+static unsigned int safe_tries = 2;
+module_param(safe_tries, uint, 0644);
+MODULE_PARM_DESC(safe_tries, "attempts of one safe reset (quiesce, Max Reset, boot)");
+
+static unsigned int safe_lock_after = 3;
+module_param(safe_lock_after, uint, 0644);
+MODULE_PARM_DESC(safe_lock_after, "failed safe resets in a row after which the automatic ones are refused (echo clear > safe_reset)");
+
+static bool reset_require_quiet = true;
+module_param(reset_require_quiet, bool, 0644);
+MODULE_PARM_DESC(reset_require_quiet, "no Max Reset of a chip that does not look quiet through BAR2 (it is left inert: bus master off)");
+
+static unsigned int quiet_settle_ms = 200;
+module_param(quiet_settle_ms, uint, 0644);
+MODULE_PARM_DESC(quiet_settle_ms, "after the quiesce and the bus master off, before the check (and the Max Reset)");
+
+static bool quiet_aintc = true;
+module_param(quiet_aintc, bool, 0644);
+MODULE_PARM_DESC(quiet_aintc, "the host's quiesce also turns off the ARM's interrupt controller (a running ARM stops touching the chip)");
+
+static unsigned int health_ms = 1000;
+module_param(health_ms, uint, 0644);
+MODULE_PARM_DESC(health_ms, "how often a running DM6467 is looked at (0: never)");
+
+static unsigned int health_beat_s = 15;
+module_param(health_beat_s, uint, 0644);
+MODULE_PARM_DESC(health_beat_s, "ti: seconds without a beat of an idle hdxctl that make the chip dead");
+
+static bool auto_recover;
+module_param(auto_recover, bool, 0644);
+MODULE_PARM_DESC(auto_recover, "the kernel itself safe-resets a DM6467 that died (else only reset_status says so and user space recovers it, pausing its users)");
+
+#define DM_B2_LEN		0x49000		/* BAR2 up to the AINTC */
+#define DM_B2_AINTC_EINT(n)	(0x48018 + 4 * (n))
+#define DM_B2_EDMA_ECR		0x01008
+#define DM_B2_EDMA_EECR		0x01028
+#define DM_B2_EDMA_SECR		0x01040
+#define DM_B2_EDMA_IECR		0x01058
+#define DM_B2_EDMA_ICR		0x01070
+#define DM_B2_EDMA_QEECR	0x01088
+#define DM_B2_EDMA_QSECR	0x01094
+#define DM_B2_VPIF_INTEN_CLR	0x12028
+#define DM_PCISTATCLR		0x014
+#define DM_PCIHINTCLR		0x024
+#define DM_PCIBINTCLR		0x034
+
+/* what dm6467_quiet_check() found (reset_status: bad=) */
+#define DMQ_WIN		BIT(0)	/* an outbound window open */
+#define DMQ_INT		BIT(1)	/* an interrupt enabled to the host or the ARM */
+#define DMQ_EDMA	BIT(2)
+#define DMQ_VPIF	BIT(3)
+#define DMQ_DSP		BIT(4)	/* the DSP out of local reset */
+#define DMQ_MASTER	BIT(5)	/* its bus master on */
+#define DMQ_DEAD	BIT(6)	/* it does not answer (configuration or BAR2) */
+
+enum { SR_IDLE, SR_QUIESCE, SR_RESET, SR_UP, SR_FAILED, SR_INERT };
+static const char * const sr_names[] = { "idle", "quiescing", "resetting", "up", "failed", "inert" };
+
+static const char *dm_rproc_state(struct rproc *r)
+{
+	static const char * const n[] = {
+		[RPROC_OFFLINE] = "offline", [RPROC_SUSPENDED] = "suspended",
+		[RPROC_RUNNING] = "running", [RPROC_CRASHED] = "crashed",
+		[RPROC_ATTACHED] = "attached",
+		[RPROC_DETACHED] = "detached",
+	};
+
+	return r->state < ARRAY_SIZE(n) && n[r->state] ? n[r->state] : "invalid";
+}
+
+static struct dm_safe {
+	struct dm6467 *d;
+	struct mutex lock;		/* one safe reset of the chip at a time */
+	int state;
+	const char *path;		/* how it was quieted: coop, host */
+	char why[48];			/* who asked */
+	char fault[80];			/* health: empty = fine */
+	unsigned int resets, fails, consec, faults;
+	int last_rc;
+	u32 last_bad;
+	unsigned int last_ms, last_tries;
+	time64_t last_t;
+	struct delayed_work health;
+	struct work_struct recover;
+	u32 beat;
+	unsigned long beat_t;
+	size_t logpos;
+	bool init;
+} dm_safe[DM_MAX];
+
+static struct dm_safe *dm_safe_of(struct dm6467 *d)
+{
+	return d->idx >= 0 && d->idx < DM_MAX && dm_safe[d->idx].d == d ? &dm_safe[d->idx] : NULL;
+}
+
+static void dm6467_safe_uevent(struct dm6467 *d, const char *ev, const char *why)
+{
+	char e1[32], e2[16], e3[96];
+	char *envp[] = { e1, e2, e3, NULL };
+
+	snprintf(e1, sizeof(e1), "DM6467_EVENT=%s", ev);
+	snprintf(e2, sizeof(e2), "DM6467_IDX=%d", d->idx);
+	snprintf(e3, sizeof(e3), "DM6467_WHY=%s", why ?: "");
+	kobject_uevent_env(&d->pdev->dev.kobj, KOBJ_CHANGE, envp);
+}
+
+/*
+ * Is the chip quiet?  Through the configuration space and BAR2, the PSC
+ * first: the registers of a module that is off are not read.
+ */
+static u32 dm6467_quiet_check(struct dm6467 *d, void __iomem *b2, bool log)
+{
+	struct device *dev = &d->pdev->dev;
+	u32 st[18] = { }, win = 0, hint, bint, cc = 0, eer = 0, tc = 0, vp = 0, id = 0, md, bad = 0;
+	u16 cmd = 0;
+	int n;
+
+	pci_read_config_dword(d->pdev, PCI_VENDOR_ID, &id);
+	pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
+	if (id != 0xb002104c || ioread32(b2 + DM_B2_PSC + DM_PSC_MDSTAT(0)) == 0xffffffff) {
+		if (log)
+			dev_err(dev, "safe: the chip does not answer (id %08x)\n", id);
+		return DMQ_DEAD;
+	}
+	for (n = 1; n < 18; n++)
+		st[n] = ioread32(b2 + DM_B2_PSC + DM_PSC_MDSTAT(n)) & 0x1f;
+	for (n = 0; n < 32; n++)
+		if (ioread32(d->pci_regs + DM_PCIADDSUB(n)))
+			win |= BIT(n);
+	hint = ioread32(d->pci_regs + DM_PCIHINTSET);
+	bint = ioread32(d->pci_regs + DM_PCIBINTSET);
+	if (st[4] == 3) {
+		cc = ioread32(b2 + DM_B2_EDMA_CCSTAT);
+		eer = ioread32(b2 + DM_B2_EDMA_EER) | ioread32(b2 + DM_B2_EDMA_EER + 4);
+	}
+	for (n = 0; n < 4; n++)
+		if (st[5 + n] == 3)
+			tc |= ioread32(b2 + DM_B2_EDMA_TCSTAT(n));
+	if (st[16] == 3 && st[17] == 3)
+		for (n = 0; n < 4; n++)
+			vp |= ioread32(b2 + DM_B2_VPIF_CTRL(n));
+	md = ioread32(b2 + DM_B2_PSC + DM_PSC_MDCTL(1));
+	if (win)
+		bad |= DMQ_WIN;
+	if (hint || bint)
+		bad |= DMQ_INT;
+	if ((cc & BIT(4)) || eer || (tc & 0x77))
+		bad |= DMQ_EDMA;
+	if (vp & 0x1)
+		bad |= DMQ_VPIF;
+	if (st[1] == 3 && (md & BIT(8)))
+		bad |= DMQ_DSP;
+	if (cmd & PCI_COMMAND_MASTER)
+		bad |= DMQ_MASTER;
+	if (log)
+		dev_info(dev, "safe: check: windows %08x, host/ARM int enables %08x/%08x; EDMA %s ccstat %08x eer %08x tcstat %08x; VPIF %s ctrl %08x; DSP %s mdctl %08x; command %04x => %s (bad %02x)\n",
+			 win, hint, bint, st[4] == 3 ? "on" : "off", cc, eer, tc,
+			 st[16] == 3 ? "on" : "off", vp, md & BIT(8) ? "RUNNING" : "in reset", md,
+			 cmd, bad ? "NOT quiet" : "quiet", bad);
+	return bad;
+}
+
+/*
+ * The host quiets the chip by itself, through BAR2: what hdxctl does from
+ * the inside (doc 33 section 10.3), for a chip that cannot cooperate
+ * (Polycom's stack, a hung ARM, a TI kernel half booted).  Then its bus
+ * master off, quiet_settle_ms, and the check.  Returns the check (0: quiet).
+ */
+static u32 dm6467_host_quiesce(struct dm6467 *d)
+{
+	struct device *dev = &d->pdev->dev;
+	void __iomem *b2, *psc;
+	u32 st[18] = { }, md, cc = 0, tc = 0, id = 0, bad;
+	unsigned int us = 0;
+	u16 cmd;
+	int n;
+
+	pci_read_config_dword(d->pdev, PCI_VENDOR_ID, &id);
+	if (id != 0xb002104c) {
+		dev_err(dev, "safe: no DM6467 in the configuration space (%08x): not touched\n", id);
+		return DMQ_DEAD;
+	}
+	b2 = pci_iomap_range(d->pdev, 2, 0, DM_B2_LEN);
+	if (!b2)
+		return DMQ_DEAD;
+	psc = b2 + DM_B2_PSC;
+	DMR_TRACE(dev, "safe: BAR2: PSC MDSTAT");
+	if (ioread32(psc + DM_PSC_MDSTAT(0)) == 0xffffffff) {
+		dev_err(dev, "safe: BAR2 does not answer: not touched\n");
+		pci_iounmap(d->pdev, b2);
+		return DMQ_DEAD;
+	}
+	for (n = 1; n < 18; n++)
+		st[n] = ioread32(psc + DM_PSC_MDSTAT(n)) & 0x1f;
+	/* 1. nobody interrupts anybody: the host's INTA, the host's doorbells to the ARM */
+	DMR_TRACE(dev, "safe: interrupt enables to the host and the ARM off");
+	iowrite32(0xffffffff, d->pci_regs + DM_PCIHINTCLR);
+	iowrite32(0xffffffff, d->pci_regs + DM_PCIBINTCLR);
+	iowrite32(0x0f000000, d->pci_regs + DM_PCISTATCLR);
+	/* 2. the ARM without interrupts: its kernel stops (no tick), so does what it drives */
+	if (quiet_aintc) {
+		DMR_TRACE(dev, "safe: the ARM's AINTC off");
+		iowrite32(0, b2 + DM_B2_AINTC_EINT(0));
+		iowrite32(0, b2 + DM_B2_AINTC_EINT(1));
+	}
+	/* 3. the DSP in local reset */
+	DMR_TRACE(dev, "safe: the DSP in local reset");
+	md = ioread32(psc + DM_PSC_MDCTL(1));
+	iowrite32(md & ~BIT(8), psc + DM_PSC_MDCTL(1));
+	/* 4. the EDMA: no new event; what is in flight ends by itself */
+	if (st[4] == 3) {
+		DMR_TRACE(dev, "safe: EDMA events off");
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_EECR);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_EECR + 4);
+		iowrite32(0xff, b2 + DM_B2_EDMA_QEECR);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_ECR);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_ECR + 4);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_SECR);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_SECR + 4);
+		iowrite32(0xff, b2 + DM_B2_EDMA_QSECR);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_IECR);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_IECR + 4);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_ICR);
+		iowrite32(0xffffffff, b2 + DM_B2_EDMA_ICR + 4);
+		for (us = 0; us < 50000; us += 1000) {
+			cc = ioread32(b2 + DM_B2_EDMA_CCSTAT);
+			tc = 0;
+			for (n = 0; n < 4; n++)
+				if (st[5 + n] == 3)
+					tc |= ioread32(b2 + DM_B2_EDMA_TCSTAT(n));
+			if (!(cc & BIT(4)) && !(tc & 0x77))
+				break;
+			usleep_range(1000, 1200);
+		}
+	}
+	/* 5. the VPIF: the four channels off (capture and display master the DDR) */
+	if (st[16] == 3 && st[17] == 3) {
+		DMR_TRACE(dev, "safe: VPIF channels off");
+		for (n = 0; n < 4; n++)
+			iowrite32(ioread32(b2 + DM_B2_VPIF_CTRL(n)) & ~1, b2 + DM_B2_VPIF_CTRL(n));
+		iowrite32(0xf, b2 + DM_B2_VPIF_INTEN_CLR);
+		msleep(40);
+	}
+	/* 6. every outbound window to 0 */
+	DMR_TRACE(dev, "safe: the 32 outbound windows to 0");
+	for (n = 0; n < 32; n++)
+		iowrite32(0, d->pci_regs + DM_PCIADDSUB(n));
+	ioread32(d->pci_regs + DM_PCIADDSUB(31));
+	/* 7. its bus master off, and let whatever was in flight drain */
+	pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
+	pci_write_config_word(d->pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
+	dev_info(dev, "safe: host quiesce done (EDMA %u us, ccstat %08x tcstat %08x; command %04x -> %04x), settling %u ms\n",
+		 us, cc, tc, cmd, cmd & ~PCI_COMMAND_MASTER, quiet_settle_ms);
+	msleep(quiet_settle_ms);
+	bad = dm6467_quiet_check(d, b2, true);
+	pci_iounmap(d->pdev, b2);
+	return bad;
+}
+
+/*
+ * The only way to the Max Reset: quiet first (dm6467_host_quiesce) and
+ * checked; a chip that is not quiet is not reset (reset_require_quiet) and
+ * stays inert (bus master off).
+ */
+static int dm6467_reset_guarded(struct dm6467 *d)
+{
+	struct dm_safe *s = dm_safe_of(d);
+	u32 bad;
+	int round;
+
+	/* a running ARM (or its stack) may open something again: up to three rounds */
+	for (round = 1; ; round++) {
+		bad = dm6467_host_quiesce(d);
+		if (!bad || (bad & DMQ_DEAD) || round == 3)
+			break;
+		dev_warn(&d->pdev->dev, "safe: not quiet after round %d (bad %02x): again\n", round, bad);
+	}
+	if (s)
+		s->last_bad = bad;
+	if (bad & DMQ_DEAD) {
+		dev_err(&d->pdev->dev, "safe: the chip does not answer: no Max Reset (cold boot)\n");
+		return -EIO;
+	}
+	if (bad && reset_require_quiet) {
+		dev_err(&d->pdev->dev, "safe: the chip is not quiet (bad %02x): no Max Reset; left inert, bus master off\n",
+			bad);
+		return -EBUSY;
+	}
+	if (bad)
+		dev_warn(&d->pdev->dev, "safe: not quiet (bad %02x) but reset_require_quiet=0: Max Reset anyway\n",
+			 bad);
+	return dm6467_hw_reset(d);
+}
+
+/* ti with hdxctl answering: the chip quiets and parks itself (doc 33 section 10) */
+static int dm6467_safe_park(struct dm6467 *d)
+{
+	struct device *dev = &d->pdev->dev;
+	int ret, rc = 0;
+
+	if (!d->ti || d->rproc->state != RPROC_RUNNING || !dm6467_ti_ctl_ok(d))
+		return -EOPNOTSUPP;
+	mutex_lock(&dm6467_coop_lock);
+	dev_info(dev, "safe: hdxpci lets go, quiesce and park by hdxctl (up to %u s)\n", coop_timeout_s);
+	dm6467_del_link(d);
+	ret = dm6467_ti_cmd(d, DM_CMD_PARK, 0, coop_timeout_s * 1000, &rc);
+	if (!ret)
+		dm6467_ti_check_parked(d);
+	else
+		dev_warn(dev, "safe: it did not park (%d, rc %d): the host quiets it\n", ret, rc);
+	mutex_unlock(&dm6467_coop_lock);
+	/* parked or not, the Max Reset follows: no warm boot here */
+	d->parked = false;
+	return ret;
+}
+
+static void dm6467_safe_tell_client(struct dm6467 *d, bool up)
+{
+	mutex_lock(&d->kc_lock);
+	if (d->kc_ops && d->kc_ops->reset)
+		d->kc_ops->reset(d->kc_priv, up);
+	mutex_unlock(&d->kc_lock);
+}
+
+/**
+ * dm6467_safe_reset - the safe reset of a DM6467 and the boot of its stack
+ * @d: the DM6467
+ * @why: who asks (reset_status, the log, the uevent)
+ * @automatic: from a fault: refused after safe_lock_after failures in a row
+ *
+ * The in-kernel client gets ->reset(false) before and ->reset(true) after
+ * (also when it failed).  Blocks up to ~safe_tries * 100 s.
+ */
+static int dm6467_safe_reset(struct dm6467 *d, const char *why, bool automatic)
+{
+	struct dm_safe *s = dm_safe_of(d);
+	struct device *dev = &d->pdev->dev;
+	ktime_t t0 = ktime_get();
+	unsigned int t;
+	int ret = -EIO;
+
+	if (!s || d->gone)
+		return -ENODEV;
+	if (automatic && safe_lock_after && s->consec >= safe_lock_after) {
+		dev_err(dev, "safe: %u failed resets in a row: no automatic one (%s); echo clear > safe_reset\n",
+			s->consec, why);
+		return -EPERM;
+	}
+	if (!mutex_trylock(&s->lock))
+		return -EBUSY;
+	strscpy(s->why, why, sizeof(s->why));
+	s->resets++;
+	s->path = "host";
+	s->last_bad = 0;
+	dev_info(dev, "safe: reset of DM6467 #%d (%s, stack %s, %s)\n", d->idx, why,
+		 dm6467_wants_ti(d) ? "ti" : "polycom", dm_rproc_state(d->rproc));
+	dm6467_safe_uevent(d, "reset-start", why);
+	dm6467_safe_tell_client(d, false);
+	for (t = 1; t <= max(1u, safe_tries); t++) {
+		s->last_tries = t;
+		WRITE_ONCE(s->state, SR_QUIESCE);
+		if (t == 1 && !dm6467_safe_park(d))
+			s->path = "coop";
+		/* the host stops looking at it (work, rings, hdxpci) */
+		if (d->rproc->state == RPROC_RUNNING || d->rproc->state == RPROC_CRASHED)
+			rproc_shutdown(d->rproc);
+		WRITE_ONCE(s->state, SR_RESET);
+		/* load -> dm6467_release_ubl -> dm6467_reset_guarded -> boot */
+		ret = rproc_boot(d->rproc);
+		dev_info(dev, "safe: attempt %u/%u: %d (quiet check %02x)\n", t, max(1u, safe_tries),
+			 ret, s->last_bad);
+		if (!ret || (s->last_bad && reset_require_quiet))
+			break;	/* a chip that does not quiet is not tried again */
+	}
+	s->last_rc = ret;
+	s->last_ms = ktime_ms_delta(ktime_get(), t0);
+	s->last_t = ktime_get_real_seconds();
+	if (!ret) {
+		s->consec = 0;
+		s->fault[0] = 0;
+		s->beat_t = jiffies;
+		s->logpos = dm6467_rproc_log_pos(d);
+		WRITE_ONCE(s->state, SR_UP);
+		dev_info(dev, "safe: DM6467 #%d up again in %u ms (%s)\n", d->idx, s->last_ms, s->path);
+	} else {
+		s->fails++;
+		s->consec++;
+		WRITE_ONCE(s->state, s->last_bad && reset_require_quiet ? SR_INERT : SR_FAILED);
+		dev_err(dev, "safe: DM6467 #%d not recovered (%d) after %u ms, %u in a row\n", d->idx,
+			ret, s->last_ms, s->consec);
+	}
+	dm6467_safe_tell_client(d, true);
+	dm6467_safe_uevent(d, ret ? "reset-failed" : "reset-done", why);
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
+/* A client (e.g. the encoder: armavc does not answer) says the chip is dead */
+void dm6467_rproc_fault(struct dm6467 *d, const char *why)
+{
+	struct dm_safe *s = dm_safe_of(d);
+
+	if (!s || s->fault[0] || READ_ONCE(s->state) == SR_QUIESCE || READ_ONCE(s->state) == SR_RESET)
+		return;
+	snprintf(s->fault, sizeof(s->fault), "%s", why);
+	s->faults++;
+	dev_err(&d->pdev->dev, "health: DM6467 #%d: %s\n", d->idx, s->fault);
+	dm6467_safe_uevent(d, "fault", s->fault);
+	if (auto_recover)
+		queue_work(system_long_wq, &s->recover);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_fault);
+
+/**
+ * dm6467_rproc_safe_reset - the safe reset, for a client
+ * @d: the DM6467
+ * @why: who asks
+ *
+ * Must not be called from a callback.
+ */
+int dm6467_rproc_safe_reset(struct dm6467 *d, const char *why)
+{
+	return dm6467_safe_reset(d, why, false);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_safe_reset);
+
+static void dm6467_safe_recover(struct work_struct *w)
+{
+	struct dm_safe *s = container_of(w, struct dm_safe, recover);
+	char why[96];
+
+	snprintf(why, sizeof(why), "auto: %s", s->fault);
+	dm6467_safe_reset(s->d, why, true);
+}
+
+/* A running chip that stopped living */
+static void dm6467_health_work(struct work_struct *w)
+{
+	struct dm_safe *s = container_of(to_delayed_work(w), struct dm_safe, health);
+	struct dm6467 *d = s->d;
+	int st = READ_ONCE(s->state);
+
+	if (d->gone)
+		return;
+	/* booted again by another way (remoteproc start, recovery): it is up */
+	if ((st == SR_INERT || st == SR_FAILED) && d->running && d->rproc->state == RPROC_RUNNING &&
+	    mutex_trylock(&s->lock)) {
+		st = SR_UP;
+		WRITE_ONCE(s->state, st);
+		s->fault[0] = 0;
+		s->beat_t = jiffies;
+		s->logpos = dm6467_rproc_log_pos(d);
+		mutex_unlock(&s->lock);
+	}
+	if (health_ms && !s->fault[0] && (st == SR_IDLE || st == SR_UP) && d->running &&
+	    d->rproc->state == RPROC_RUNNING && !d->in_reset && !d->parked) {
+		if (d->ti) {
+			void __iomem *c = dm_ctl(d);
+			u32 cst, beat;
+
+			if (ioread32(d->mbox) != DM_TI_MAGIC) {
+				dm6467_rproc_fault(d, "ti: the mailbox lost its HDXT");
+			} else if (ioread32(c) == DM_CTL_MAGIC) {
+				beat = ioread32(c + DM_CTL_BEAT);
+				cst = ioread32(c + DM_CTL_STATE);
+				/* hdxctl does not beat while it runs a command (apps, dsp, park) */
+				if (beat != s->beat || (cst != 0 && cst != 2 && cst != 3)) {
+					s->beat = beat;
+					s->beat_t = jiffies;
+				} else if (health_beat_s &&
+					   time_after(jiffies, s->beat_t + health_beat_s * HZ)) {
+					char m[64];
+
+					snprintf(m, sizeof(m), "ti: hdxctl does not beat (%u s)", health_beat_s);
+					dm6467_rproc_fault(d, m);
+				}
+			}
+		} else {
+			size_t pos = dm6467_rproc_log_pos(d);
+
+			/* armavc's assert (H26xCodecEnc.c:2481, 2026-11-25) and the like */
+			if (dm6467_rproc_log_find(d, s->logpos, "Assertion"))
+				dm6467_rproc_fault(d, "polycom: an assertion in its log");
+			else if (dm6467_rproc_log_find(d, s->logpos, "Kernel panic"))
+				dm6467_rproc_fault(d, "polycom: kernel panic");
+			s->logpos = pos > 64 ? pos - 64 : 0;
+		}
+	} else if (st != SR_QUIESCE && st != SR_RESET && !s->fault[0] && !d->running) {
+		s->beat_t = jiffies;
+	}
+	queue_delayed_work(dm6467_wq, &s->health, msecs_to_jiffies(health_ms ?: 5000));
+}
+
+static void dm6467_safe_init(struct dm6467 *d)
+{
+	struct dm_safe *s;
+
+	if (d->idx < 0 || d->idx >= DM_MAX)
+		return;
+	s = &dm_safe[d->idx];
+	if (!s->init) {
+		mutex_init(&s->lock);
+		s->init = true;
+	}
+	s->d = d;
+	s->state = SR_IDLE;
+	s->fault[0] = 0;
+	s->beat_t = jiffies;
+	INIT_DELAYED_WORK(&s->health, dm6467_health_work);
+	INIT_WORK(&s->recover, dm6467_safe_recover);
+	/* every reset is the guarded one now: the remoteproc recovery may run */
+	d->rproc->recovery_disabled = false;
+	queue_delayed_work(dm6467_wq, &s->health, msecs_to_jiffies(5000));
+}
+
+static void dm6467_safe_exit(struct dm6467 *d)
+{
+	struct dm_safe *s = dm_safe_of(d);
+
+	if (!s)
+		return;
+	cancel_delayed_work_sync(&s->health);
+	cancel_work_sync(&s->recover);
+}
+
+/*
+ * echo safe|quiesce|clear > /sys/bus/pci/devices/<bdf>/safe_reset
+ * (not "reset": that one is the PCI core's)
+ */
+static ssize_t safe_reset_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct dm6467 *d = dev_get_drvdata(dev);
+	struct dm_safe *s = dm_safe_of(d);
+	int ret = 0;
+
+	if (!s)
+		return -ENODEV;
+	if (sysfs_streq(buf, "safe")) {
+		ret = dm6467_safe_reset(d, "manual", false);
+	} else if (sysfs_streq(buf, "clear")) {
+		s->consec = 0;
+		s->fault[0] = 0;
+		if (s->state == SR_FAILED || s->state == SR_INERT)
+			s->state = SR_IDLE;
+	} else if (sysfs_streq(buf, "quiesce")) {
+		/* to look at it: the host stops, the chip is quieted and left inert */
+		if (!mutex_trylock(&s->lock))
+			return -EBUSY;
+		s->state = SR_QUIESCE;
+		dm6467_safe_tell_client(d, false);
+		if (d->rproc->state == RPROC_RUNNING || d->rproc->state == RPROC_CRASHED)
+			rproc_shutdown(d->rproc);
+		s->last_bad = dm6467_host_quiesce(d);
+		s->state = SR_INERT;
+		mutex_unlock(&s->lock);
+		ret = s->last_bad ? -EBUSY : 0;
+	} else {
+		ret = -EINVAL;
+	}
+	return ret ?: count;
+}
+static DEVICE_ATTR_WO(safe_reset);
+
+/* one line, key=value (tools/api, hdx-watchdog, hdx-dm-reset) */
+static ssize_t reset_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dm6467 *d = dev_get_drvdata(dev);
+	struct dm_safe *s = dm_safe_of(d);
+	int st;
+
+	if (!s)
+		return -ENODEV;
+	st = READ_ONCE(s->state);
+	return sysfs_emit(buf, "state=%s rproc=%s stack=%s health=%s resets=%u fails=%u consec=%u locked=%u faults=%u last_rc=%d last_ms=%u last_tries=%u last_t=%lld bad=%02x path=%s why=\"%s\" fault=\"%s\"\n",
+			  sr_names[st], dm_rproc_state(d->rproc),
+			  (d->started ? d->ti : dm6467_wants_ti(d)) ? "ti" : "polycom",
+			  s->fault[0] ? "fault" : "ok", s->resets, s->fails, s->consec,
+			  safe_lock_after && s->consec >= safe_lock_after, s->faults, s->last_rc,
+			  s->last_ms, s->last_tries, (long long)s->last_t, s->last_bad,
+			  s->path ?: "-", s->why, s->fault);
+}
+static DEVICE_ATTR_RO(reset_status);
+
 
 static ssize_t stack_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -2859,6 +3465,8 @@ static struct attribute *dm6467_attrs[] = {
 	&dev_attr_ti_status.attr,
 	&dev_attr_ti_reset.attr,
 	&dev_attr_ti_ctl.attr,
+	&dev_attr_safe_reset.attr,
+	&dev_attr_reset_status.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(dm6467);
@@ -3004,6 +3612,7 @@ static int dm6467_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dm6467_devs[d->idx] = d;
 		mutex_unlock(&dm6467_devs_lock);
 	}
+	dm6467_safe_init(d);
 	return 0;
 }
 
@@ -3020,6 +3629,7 @@ static void dm6467_remove(struct pci_dev *pdev)
 	mutex_lock(&d->tx_lock);
 	d->gone = true;
 	mutex_unlock(&d->tx_lock);
+	dm6467_safe_exit(d);
 	dm6467_del_link(d);
 	misc_deregister(&d->dvt_misc);
 	misc_deregister(&d->misc);
@@ -3033,7 +3643,7 @@ static void dm6467_remove(struct pci_dev *pdev)
 	 * own (e.g. the one of the initrd, which has no fencing).
 	 */
 	if (park_on_remove && d->started && !d->ti) {
-		if (dm6467_hw_reset(d))
+		if (dm6467_reset_guarded(d))
 			dev_err(&pdev->dev, "could not be parked: it keeps running\n");
 		else
 			dev_info(&pdev->dev, "parked (reset, waiting for a host)\n");

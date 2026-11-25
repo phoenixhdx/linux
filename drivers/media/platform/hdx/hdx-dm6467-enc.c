@@ -254,6 +254,8 @@ struct enc_chip {
 	u32 tagbase;
 	atomic_t tagseq;
 	bool broken;			/* an RPC was not answered */
+	bool self_reset;		/* chip_reboot() is resetting it */
+	bool ext_reset;			/* reset by somebody else (dm6467_rproc's safe reset) */
 	bool building;			/* a chain is being built: each RPC to the log */
 	u32 dbuf_owner;			/* the encoder the dbufs were asked for */
 
@@ -394,6 +396,37 @@ static void chip_post(struct enc_chip *c, const char *fmt, ...)
 	dm6467_rproc_send(c->dm, m);
 }
 
+/*
+ * The streams that come from c get an error (vb2_queue_error: POLLERR,
+ * DQBUF -EIO): the user (hdx-rtsp) stops and starts again, and the next
+ * STREAMON builds a new chain on a chip that is up again, IDR first.
+ */
+static void chip_error_streams(struct enc_chip *c)
+{
+	unsigned int i;
+
+	for (i = 0; i < ENC_MAX_NODES; i++) {
+		struct enc_node *n = READ_ONCE(enc_nodes[i]);
+
+		if (n && READ_ONCE(n->streaming) &&
+		    (READ_ONCE(n->chip) == c || READ_ONCE(n->mode) == MODE_SPLIT)) {
+			pr_info(DRV_NAME ": %s: the DM6467 #%d is gone: stream error\n",
+				video_device_node_name(&n->vdev), c->idx);
+			vb2_queue_error(&n->queue);
+		}
+	}
+}
+
+/* armavc does not answer: dm6467_rproc's health says so (doc 33 section 11) */
+static void chip_dead(struct enc_chip *c, const char *func)
+{
+	char why[64];
+
+	snprintf(why, sizeof(why), "enc: armavc does not answer (%s)", func);
+	dm6467_rproc_fault(c->dm, why);
+	chip_error_streams(c);
+}
+
 /* A call to a module of armavc: 0 and its answer in out, or an error */
 static int chip_rpc(struct enc_chip *c, const char *func, u32 h, char *out, size_t outlen,
 		    const char *fmt, ...)
@@ -440,6 +473,7 @@ static int chip_rpc(struct enc_chip *c, const char *func, u32 h, char *out, size
 		pr_err(DRV_NAME ": DM6467 #%d: %s %x: no answer (%d): armavc hung?\n",
 		       c->idx, func, h, ret);
 		c->broken = true;
+		chip_dead(c, func);
 	}
 	kfree(m);
 	return ret;
@@ -1433,9 +1467,32 @@ static void chip_msg(void *priv, const char *m, size_t len)
 		chip_call(c, m, tag, prio, func, h);
 }
 
+/*
+ * dm6467_rproc resets the chip (its safe reset): our own chip_reboot(), or
+ * somebody else's (recovery, an administrator).  Then whatever ran on it is
+ * lost: its streams get an error and the next chain starts from nothing
+ * (chip_ext_reset()), without a second reset.  Called from the task doing
+ * the reset (maybe ours, holding enc_lock): no lock is taken here.
+ */
+static void chip_reset_cb(void *priv, bool up)
+{
+	struct enc_chip *c = priv;
+
+	if (READ_ONCE(c->self_reset))
+		return;
+	if (!up) {
+		pr_info(DRV_NAME ": DM6467 #%d: reset by dm6467_rproc\n", c->idx);
+		WRITE_ONCE(c->broken, true);
+		chip_error_streams(c);
+	} else {
+		WRITE_ONCE(c->ext_reset, true);
+	}
+}
+
 static const struct dm6467_client_ops enc_client_ops = {
 	.msg = chip_msg,
 	.data = chip_data,
+	.reset = chip_reset_cb,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1497,7 +1554,10 @@ static int chip_reboot(struct enc_chip *c)
 	int ret;
 
 	pr_info(DRV_NAME ": DM6467 #%d: reset and boot again (a new chain)\n", c->idx);
+	WRITE_ONCE(c->self_reset, true);
 	ret = dm6467_rproc_reboot(c->dm);
+	WRITE_ONCE(c->self_reset, false);
+	WRITE_ONCE(c->ext_reset, false);
 	chip_forget(c);
 	if (!ret)
 		ret = chip_wait_ipc(c, 60);
@@ -1505,6 +1565,28 @@ static int chip_reboot(struct enc_chip *c)
 		msleep(3000);	/* armavc a little after the rings */
 	c->broken = ret != 0;
 	return ret;
+}
+
+/*
+ * Reset by somebody else since we looked (chip_reset_cb()): nothing of ours
+ * is on it; once its IPC is up (and armavc a little after) it is clean, so
+ * the new chain needs no reset of its own.  Under enc_lock.
+ */
+static void chip_ext_reset(struct enc_chip *c)
+{
+	if (!READ_ONCE(c->ext_reset))
+		return;
+	WRITE_ONCE(c->ext_reset, false);
+	chip_forget(c);
+	if (!dm6467_rproc_ipc_up(c->dm)) {
+		if (chip_wait_ipc(c, 60)) {
+			c->broken = true;
+			return;
+		}
+		msleep(3000);	/* armavc a little after the rings */
+	}
+	pr_info(DRV_NAME ": DM6467 #%d: up again after a reset by dm6467_rproc: a new chain without a reset\n",
+		c->idx);
 }
 
 /* something of ours or of another client runs on it: it can do DMA */
@@ -1620,6 +1702,7 @@ static int chain_teardown(struct enc_chip *c)
 /* Something on the chip that the new chain cannot live with: take it apart or reset */
 static bool chip_dirty(struct enc_chip *c)
 {
+	chip_ext_reset(c);
 	if (teardown && c->built && !c->broken && !chain_teardown(c))
 		return dm6467_rproc_mods(c->dm) != c->mods_built;
 	return c->built || c->broken || dm6467_rproc_mods(c->dm) != c->mods_built;
