@@ -86,6 +86,7 @@
  * @work: the work that samples the counter
  * @wq: the workqueue of the driver
  * @stop: the driver is going away: the work must not rearm itself
+ * @nepv_de: the bits 6:5 of the NEPV output, -1 = auto (see nepv_de)
  */
 struct hdx_knute {
 	struct i2c_client *client;
@@ -100,6 +101,7 @@ struct hdx_knute {
 	struct delayed_work work;
 	struct workqueue_struct *wq;
 	bool stop;
+	int nepv_de;
 };
 
 /* the Knute of the board (there is one), for the other drivers */
@@ -291,15 +293,110 @@ static int hdx_knute_set_timings(struct hdx_knute *knute, unsigned int channel,
 #define HDX_KNUTE_NUM_OUTPUTS	6
 #define HDX_KNUTE_OUT_NEPV	5
 
-static int hdx_knute_set_route(struct hdx_knute *knute, unsigned int output,
-			       unsigned int input)
+/* The inputs that the timing generator serves: the three PixelWorks */
+#define HDX_KNUTE_NUM_PXW	3
+
+/* The bits 6:5 of OUT_SELECT (the "data enable" of the output) */
+#define HDX_KNUTE_OUT_DE_MASK	0x60
+#define HDX_KNUTE_OUT_DE_NEPV	0x40
+
+/*
+ * The bits 6:5 of the NEPV output.  The factory always puts 0x40 there
+ * (getOutSelCommonBits), but it only ever sends PXW0 to it.  Measured on
+ * 2026-11-26 (doc 54 §14c): with 0x40, "nepv <- pxw2" only gives frames to the
+ * DM6467 #1 when input0 (the camera) has the same timing as input2; with the
+ * camera at 720p and the DVI at 1080p the #1 gets nothing, and "nepv <- pxw0"
+ * always works.  So with 0x40 the NEPV output takes its data enable from the
+ * generator of input 0, not from the one of the input it carries [INFERIDO].
+ *
+ * -1 (auto): 0x40 when the routed input has the timing of input0 (what is
+ * known to work), else 0x00, the data enable of the input itself, as the other
+ * five outputs do [HIPÓTESIS, to measure: doc 54 §14c].  0x00, 0x20, 0x40 or
+ * 0x60: those bits always (nepv_de in sysfs, to measure the others).
+ */
+static int nepv_de = -1;
+module_param(nepv_de, int, 0444);
+MODULE_PARM_DESC(nepv_de, "bits 6:5 of the NEPV output: -1 auto (default), 0x00, 0x20, 0x40 or 0x60");
+
+static int hdx_knute_read16p2(struct hdx_knute *knute, u8 reg);
+
+/* the timing of an input as the registers have it (false if they can not be read) */
+static bool hdx_knute_read_timing(struct hdx_knute *knute, unsigned int input,
+				  int t[4])
+{
+	u8 reg = input * HDX_KNUTE_CHANNEL_SIZE;
+
+	t[0] = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_HSYNC);
+	t[1] = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_HACTIVE);
+	t[2] = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_VDELAY);
+	t[3] = hdx_knute_read16p2(knute, reg + HDX_KNUTE_TIMING_VACTIVE);
+
+	return t[0] >= 0 && t[1] >= 0 && t[2] >= 0 && t[3] >= 0;
+}
+
+/* the bits 6:5 of the NEPV output for this input (see nepv_de) */
+static u8 hdx_knute_nepv_de(struct hdx_knute *knute, unsigned int input)
+{
+	int a[4], b[4];
+
+	if (knute->nepv_de >= 0)
+		return knute->nepv_de & HDX_KNUTE_OUT_DE_MASK;
+	if (input == 0 || input >= HDX_KNUTE_NUM_PXW)
+		return HDX_KNUTE_OUT_DE_NEPV;
+	if (!hdx_knute_read_timing(knute, 0, a) ||
+	    !hdx_knute_read_timing(knute, input, b))
+		return HDX_KNUTE_OUT_DE_NEPV;
+
+	return memcmp(a, b, sizeof(a)) ? 0 : HDX_KNUTE_OUT_DE_NEPV;
+}
+
+static u8 hdx_knute_out_val(struct hdx_knute *knute, unsigned int output,
+			    unsigned int input)
 {
 	u8 val = 0x80 | (input & 0x3);
 
 	if (output == HDX_KNUTE_OUT_NEPV)
-		val |= 0x40;
+		val |= hdx_knute_nepv_de(knute, input);
 
-	return hdx_knute_write(knute, HDX_KNUTE_OUT_SELECT + output, val);
+	return val;
+}
+
+static int hdx_knute_set_route(struct hdx_knute *knute, unsigned int output,
+			       unsigned int input)
+{
+	return hdx_knute_write(knute, HDX_KNUTE_OUT_SELECT + output,
+			       hdx_knute_out_val(knute, output, input));
+}
+
+/*
+ * A timing (inputN, s_dv_timings) or the policy changed: every output that is
+ * on gets again what its input asks (today only the NEPV one depends on it).
+ * With the lock of the chip held.
+ */
+static int hdx_knute_refresh_outputs(struct hdx_knute *knute)
+{
+	unsigned int o;
+	int v, ret = 0;
+	u8 val;
+
+	for (o = 0; o < HDX_KNUTE_NUM_OUTPUTS; o++) {
+		v = hdx_knute_read(knute, HDX_KNUTE_OUT_SELECT + o);
+		if (v < 0) {
+			ret = v;
+			continue;
+		}
+		if (!(v & 0x80))
+			continue;
+		val = hdx_knute_out_val(knute, o, v & 3);
+		if (val == v)
+			continue;
+		ret = hdx_knute_write(knute, HDX_KNUTE_OUT_SELECT + o, val);
+		if (!ret)
+			dev_info(&knute->client->dev, "output %u: 0x%02x -> 0x%02x\n",
+				 o, v, val);
+	}
+
+	return ret;
 }
 
 /*
@@ -326,9 +423,6 @@ static int hdx_knute_set_amplifier(struct i2c_client *amp, unsigned int mux)
 
 	return 0;
 }
-
-/* The inputs that the timing generator serves: the three PixelWorks */
-#define HDX_KNUTE_NUM_PXW	3
 
 /*
  * The fixed part of the video input of a board, from the device tree: the
@@ -499,7 +593,10 @@ reschedule:
  *		nepv | 0..3
  *   input0..2	the timing generator of a PixelWorks input:
  *		"hdelay hactive vdelay vactive ctrl"; write "720p", "1080p" or
- *		"hdelay hactive vdelay vactive"
+ *		"hdelay hactive vdelay vactive" (the outputs that depend on it
+ *		are programmed again)
+ *   nepv_de	"auto 0x40" / "fixed 0x00": the bits 6:5 of the NEPV output
+ *		and who picks them; write "auto" or 0x00/0x20/0x40/0x60
  *
  * There is no "signal" file: no register of the Knute changes with the video
  * (two i2cdump of 0x00..0xbf 300 ms apart with the camera running are equal,
@@ -584,7 +681,45 @@ static ssize_t routes_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(routes);
 
-static int hdx_knute_read16p2(struct hdx_knute *knute, u8 reg);
+static ssize_t nepv_de_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct hdx_knute *knute = to_knute(i2c_get_clientdata(to_i2c_client(dev)));
+	int v, mode;
+
+	mutex_lock(&knute->lock);
+	mode = knute->nepv_de;
+	v = hdx_knute_read(knute, HDX_KNUTE_OUT_SELECT + HDX_KNUTE_OUT_NEPV);
+	mutex_unlock(&knute->lock);
+	if (v < 0)
+		return v;
+
+	return sysfs_emit(buf, "%s 0x%02x\n", mode < 0 ? "auto" : "fixed",
+			  v & HDX_KNUTE_OUT_DE_MASK);
+}
+
+static ssize_t nepv_de_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct hdx_knute *knute = to_knute(i2c_get_clientdata(to_i2c_client(dev)));
+	unsigned int v;
+	int mode, ret;
+
+	if (sysfs_streq(buf, "auto"))
+		mode = -1;
+	else if (!kstrtouint(buf, 0, &v) && !(v & ~HDX_KNUTE_OUT_DE_MASK))
+		mode = v;
+	else
+		return -EINVAL;
+
+	mutex_lock(&knute->lock);
+	knute->nepv_de = mode;
+	ret = hdx_knute_refresh_outputs(knute);
+	mutex_unlock(&knute->lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(nepv_de);
 
 /**
  * hdx_knute_route - route an input to an output of the Knute
@@ -721,6 +856,9 @@ static ssize_t hdx_knute_input_store(struct device *dev, const char *buf,
 	ret = hdx_knute_set_timings(knute, ch, &t);
 	if (!ret)
 		ret = hdx_knute_set_count(knute, ch, HDX_KNUTE_COUNT_LINES);
+	/* the outputs that depend on this timing (NEPV, see nepv_de) */
+	if (!ret)
+		ret = hdx_knute_refresh_outputs(knute);
 	mutex_unlock(&knute->lock);
 	if (!ret)
 		dev_info(dev, "input %u: %ux%u (hdelay %u, vdelay %u)\n", ch,
@@ -747,6 +885,7 @@ static struct attribute *hdx_knute_attrs[] = {
 	&dev_attr_input0.attr,
 	&dev_attr_input1.attr,
 	&dev_attr_input2.attr,
+	&dev_attr_nepv_de.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(hdx_knute);
@@ -819,6 +958,8 @@ static int hdx_knute_s_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
 	if (!ret)
 		ret = hdx_knute_set_count(knute, knute->channel,
 					  HDX_KNUTE_COUNT_LINES);
+	if (!ret)
+		ret = hdx_knute_refresh_outputs(knute);
 
 	mutex_unlock(&knute->lock);
 
@@ -921,6 +1062,7 @@ static int hdx_knute_probe(struct i2c_client *client)
 
 	knute->client = client;
 	mutex_init(&knute->lock);
+	knute->nepv_de = nepv_de < 0 ? -1 : nepv_de & HDX_KNUTE_OUT_DE_MASK;
 
 	v4l2_i2c_subdev_init(&knute->sd, client, &hdx_knute_subdev_ops);
 	/* The crossbar of the input is a mux of vídeo */
