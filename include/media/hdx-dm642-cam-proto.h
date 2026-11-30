@@ -55,6 +55,8 @@
 #ifndef _HDX_DM642_CAM_PROTO_H
 #define _HDX_DM642_CAM_PROTO_H
 
+#include "hdx-peer-ring.h"	/* the limits of the bus of HDXCAM_CAP_PEER */
+
 #define HDXCAM_CTL_ADDR		0x87FE0000u	/* DSP address of the block */
 #define HDXCAM_CTL_SIZE		0x1000u
 #define HDXCAM_MAGIC		0x4d414348u	/* "HCAM" */
@@ -107,12 +109,46 @@
  *  - SCALE: NV12 at 1536x864 or 1280x720 from a 1920x1080 source (and only from it, both by
  *    cfg_src_* and by what the port measures); TV range and cfg_bytesperline = cfg_width.
  *  - PACE: cfg_xfer_chunk, cfg_xfer_gap_us and cfg_deadline_us.
+ *  - PEER: cfg_peer, below.
  */
 #define HDXCAM_CAP_SCALE	(1u << 0)
 #define HDXCAM_CAP_PACE		(1u << 1)
+#define HDXCAM_CAP_PEER		(1u << 2)
 #define HDXCAM_XFER_CHUNK_MIN	1024u
 #define HDXCAM_XFER_CHUNK_MAX	0xF000u
 #define HDXCAM_XFER_GAP_MAX	2000u		/* us */
+
+/*
+ * PEER (doc 63): with cfg_peer = 1 at START the frames go to the DDR of a
+ * DM6467 and the rings q[] and d[] are not used.  Only with the SCALE sizes.
+ * The DSP never starts a transfer by itself:
+ *   1. it offers each frame that it captured: pr_seq and pr_end_ticks and, last, pr_offer + 1;
+ *   2. the host, with the permission of dm6467_rproc, grants ONE address for ONE offer:
+ *      pg_offer, pg_addr, pg_len, pg_deadline_us, pg_go = the new pg_seq and, last, pg_seq;
+ *   3. the DSP writes only [pg_addr, pg_addr + pg_len), inside the window of START and of
+ *      HPR_BUS_*; before each piece it looks at the deadline and at pg_go (anything but
+ *      pg_seq: stop).  An abort (PCIIS) or a piece that does not end (HDXCAM_PEER_PIECE_US)
+ *      also stop it;
+ *   4. with its master stopped it writes the pr_* results and, last, pr_done = pg_seq.
+ * An offer that was not granted is replaced by the next frame (st_late counts it); a grant
+ * for an old one, or without video, is answered with HDXCAM_PR_STALE and nothing is written.
+ * The host may have to wait for that answer while the DSP measures the source (~120 ms).
+ * The DSP never sends more than HDXCAM_PEER_DEADLINE_MAX us, whatever pg_deadline_us says.
+ */
+#define HDXCAM_PEER_DEADLINE_MAX	100000u
+#define HDXCAM_PEER_PIECE_US		20000u
+#define HDXCAM_PEER_TICKS_US		90u	/* Timer 0: 90 MHz */
+
+/* pr_err */
+#define HDXCAM_PR_OK		0
+#define HDXCAM_PR_STALE		1	/* not the offer of now: nothing was written */
+#define HDXCAM_PR_RANGE		2	/* the address or the size: nothing was written */
+#define HDXCAM_PR_DEADLINE	3	/* cut by the deadline */
+#define HDXCAM_PR_STOP		4	/* cut by the host */
+#define HDXCAM_PR_CAPTURE	5	/* the capture came back to the source buffer: not valid */
+#define HDXCAM_PR_ABORT		16	/* from here on, the bus failed: a target or master abort */
+#define HDXCAM_PR_PIECE		17	/* a piece did not end: flushed */
+#define HDXCAM_PR_FETCH		18	/* the reads of the SDRAM did not end (not the bus, but a fault) */
 
 struct hdxcam_qent {
 	unsigned int addr;		/* bus address of the host buffer */
@@ -222,7 +258,40 @@ struct hdxcam_ctl {
 	unsigned int st_fetch_wait_us;	/* scaled sizes, last: waiting for the SDRAM reads */
 	unsigned int st_selftest;	/* 0 = not run, 1 = passed, 0x100 + n = kernel n failed */
 	unsigned int rsvd5[2];
+
+	/* 0x420: PEER, written by the host.  The first three are read at START. */
+	unsigned int cfg_peer;
+	unsigned int cfg_peer_lo;	/* the window: bus addresses, [lo, hi) */
+	unsigned int cfg_peer_hi;
+	unsigned int pg_seq;		/* written last */
+	unsigned int pg_go;
+	unsigned int pg_offer;
+	unsigned int pg_addr;
+	unsigned int pg_len;
+	unsigned int pg_deadline_us;
+	unsigned int rsvd6[7];
+	/* 0x460: PEER, written by the DSP.  The two first ones, and pr_now, only with cfg_peer. */
+	unsigned int pr_offer;		/* free running, written last */
+	unsigned int pr_seq;		/* the frame number of the port */
+	unsigned int pr_end_ticks;	/* Timer 0 when the last line of its active area was in */
+	unsigned int pr_now;		/* Timer 0, refreshed as often as the DSP polls the capture */
+	unsigned int pr_done;		/* the last pg_seq that ended; written last */
+	unsigned int pr_err;		/* HDXCAM_PR_* */
+	unsigned int pr_pciis;		/* the OR of PCIIS after each piece */
+	unsigned int pr_sent;		/* bytes */
+	unsigned int pr_us;		/* from taking the grant to the end */
+	unsigned int pr_piece_max_us;	/* the longest piece of this frame */
+	unsigned int pr_pieces;
+	unsigned int rsvd7[5];
 };
+
+#define HDXCAM_ASSERT(name, c)	typedef char hdxcam_assert_##name[(c) ? 1 : -1]
+HDXCAM_ASSERT(caps, __builtin_offsetof(struct hdxcam_ctl, caps) == 0x3e0);
+HDXCAM_ASSERT(peer_host, __builtin_offsetof(struct hdxcam_ctl, cfg_peer) == 0x420 &&
+			 __builtin_offsetof(struct hdxcam_ctl, pg_deadline_us) == 0x440);
+HDXCAM_ASSERT(peer_dsp, __builtin_offsetof(struct hdxcam_ctl, pr_offer) == 0x460 &&
+			__builtin_offsetof(struct hdxcam_ctl, pr_pieces) == 0x488);
+HDXCAM_ASSERT(size, sizeof(struct hdxcam_ctl) == 0x4a0 && sizeof(struct hdxcam_ctl) <= HDXCAM_CTL_SIZE);
 
 #define HDXCAM_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxcam_ctl, f))
 
