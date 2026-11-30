@@ -89,6 +89,8 @@ static long ti_dm642_legacy_ioctl(struct file *file, unsigned int cmd,
 		return (unsigned long)arg;
 	case TI_DM642_LEGACY_IOCTL_RELEASE:
 		/* the release from reset of the processor */
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		ti_dm642_link_run(ln);
 		return 0;
 	}
