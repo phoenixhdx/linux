@@ -169,4 +169,74 @@ int dm6467_rproc_peer_job(struct dm6467 *d, const struct dm6467_peer *p, u32 seq
 			  u32 len, u32 seed);
 int dm6467_rproc_peer_result(struct dm6467 *d, const struct dm6467_peer *p, u32 *res);
 
+/*
+ * The same, with the ring of frames of media/hdx-peer-ring.h (the version 2
+ * of the lease, doc 63): the page says where the buffers are and
+ * peer_ring_begin() gives the address of a free one, with the permission
+ * held.  These addresses never leave the kernel.
+ */
+#define DM6467_PEER_NPATH	4
+
+/**
+ * struct dm6467_peer_path - the devices that a write goes through
+ * @dev: the master, its bridge, the bridge of the DM6467 and the DM6467
+ * @serr: what 0x68 of the PI7C8150 had when the stream started
+ * @note: what went wrong
+ */
+struct dm6467_peer_path {
+	struct pci_dev *dev[DM6467_PEER_NPATH];
+	u32 serr[DM6467_PEER_NPATH];
+	char note[120];
+};
+
+struct hpr_meta;
+
+/**
+ * struct dm6467_ring - a ring, as checked by ring_open()
+ * @width: of the frames
+ * @height: of the frames
+ * @frame: bytes of a frame (NV12, no padding)
+ * @nbuf: how many buffers
+ * @bus_lo: the lowest bus address of a payload
+ * @bus_hi: the end of the highest one
+ * @priv: of dm6467_rproc
+ */
+struct dm6467_ring {
+	u32 width, height, frame, nbuf;
+	u32 bus_lo, bus_hi;
+	u32 priv[32];
+};
+
+/**
+ * struct dm6467_peer_ops - the ring, for a module that may be loaded without
+ * dm6467_rproc (symbol_get(dm6467_rproc_peer_ops))
+ * @get: the DM6467 #idx, or NULL
+ * @put: give it back
+ * @ring_open: finds and checks the ring for frames of @w x @h (waits half a
+ *	second to see it beat) and the path from @master to it, whose old
+ *	errors are logged and cleared.  It gives no permission to write.
+ *	-ENOENT: no ring of that size (yet)
+ * @ring_begin: may the peer write a frame?  0: yes, in *@bus, the buffer *@buf;
+ *	no reset of any DM6467 starts until ring_end(), from the same thread,
+ *	a fraction of a second later at most.  -ENOBUFS: none free,
+ *	-EBUSY: a reset is going on or about to; nothing may be written
+ * @ring_drain: after the master stopped and something was read from it: what
+ *	was posted got to the DM6467, and did anything of the path see an error?
+ * @ring_end: the end.  @err == 0 and @m: the frame is published.  @err == 0
+ *	and no @m: it was cut, the buffer is free again.  @err: as in
+ *	dm6467_rproc_peer_end(): closed until the next boot of the DM6467
+ */
+struct dm6467_peer_ops {
+	struct dm6467 *(*get)(int idx);
+	void (*put)(struct dm6467 *d);
+	int (*ring_open)(struct dm6467 *d, struct pci_dev *master, u32 w, u32 h,
+			 struct dm6467_ring *r, struct dm6467_peer_path *path);
+	int (*ring_begin)(struct dm6467 *d, struct dm6467_ring *r, u32 *buf, u32 *bus);
+	int (*ring_drain)(struct dm6467 *d, struct dm6467_peer_path *path);
+	void (*ring_end)(struct dm6467 *d, struct dm6467_ring *r, u32 buf,
+			 struct hpr_meta *m, int err);
+};
+
+const struct dm6467_peer_ops *dm6467_rproc_peer_ops(void);
+
 #endif /* __LINUX_REMOTEPROC_DM6467_H */

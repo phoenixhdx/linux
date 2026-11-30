@@ -450,6 +450,9 @@ struct dm6467 {
 	u32 peer_boot;
 	u32 peer_beat;
 	unsigned long peer_beat_t;
+	/* the ring: the beat as last read, when, and since when it may be stopped */
+	u32 ring_beat;
+	unsigned long ring_beat_t, ring_moved_t;
 	bool parked;			/* ti: its ARM waits in PARK for a warm boot */
 	u32 ti_kdcrc;			/* ti: data CRC of the uImage loaded (its .syms) */
 };
@@ -1084,8 +1087,8 @@ static int dm6467_load_ti(struct dm6467 *d)
 	memset_io(d->link, 0, SZ_4K);
 	/* the cooperative reset: no stale request; PARK only if nobody waits there */
 	memset_io(d->link + (DM_TI_CTL - DM6467_LINK_BASE), 0, SZ_4K);
-	if (peer_dma)			/* the DDR keeps the lease of the previous boot */
-		memset_io(d->link + (DM6467_PEER_LEASE - DM6467_LINK_BASE), 0, SZ_4K);
+	/* the DDR keeps the lease of the previous boot, and its BUSY (whatever peer_dma is now) */
+	memset_io(d->link + (DM6467_PEER_LEASE - DM6467_LINK_BASE), 0, SZ_4K);
 	if (!d->parked)
 		memset_io(d->link + (DM_TI_PARK - DM6467_LINK_BASE), 0, 0x100);
 
@@ -3566,6 +3569,21 @@ static void dm6467_peer_allow(struct dm6467 *d)
 	up_write(&dm6467_peer_sem);
 }
 
+#define HPR_ACCESS
+typedef void __iomem *hpr_io_t;
+#define hpr_rd(l, o)	ioread32((l) + (o))
+#define hpr_wr(l, o, v)	iowrite32(v, (l) + (o))
+#define hpr_mb()	mb()
+#include <media/hdx-peer-ring.h>
+
+static_assert(HPR_PAGE == DM6467_PEER_LEASE && HPR_MAGIC == DM6467_PEER_MAGIC &&
+	      HPR_CMEM_LO == DM6467_PEER_CMEM_LO && HPR_CMEM_HI == DM6467_PEER_CMEM_HI &&
+	      HPR_VERSION != DM6467_PEER_VERSION && HPR_BEAT_MS == DM_PEER_BEAT_MS);
+/* what the two versions have in the same place */
+static_assert(HPR_O_MAGIC == DM6467_PEER_O_MAGIC && HPR_O_VERSION == DM6467_PEER_O_VERSION &&
+	      HPR_O_STATE == DM6467_PEER_O_STATE && HPR_O_BEAT == DM6467_PEER_O_BEAT &&
+	      HPR_O_NONCE == DM6467_PEER_O_NONCE && HPR_O_BUSY == DM6467_PEER_O_BUSY);
+
 static void __iomem *dm_lease(struct dm6467 *d)
 {
 	return d->link + (DM6467_PEER_LEASE - DM6467_LINK_BASE);
@@ -3805,6 +3823,316 @@ int dm6467_rproc_peer_result(struct dm6467 *d, const struct dm6467_peer *p, u32 
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dm6467_rproc_peer_result);
+
+/* ---- the ring (media/hdx-peer-ring.h) ---- */
+
+struct dm_ring {
+	u32 boot, sum, guard, held;
+	u32 phys[HPR_MAXBUF];
+	struct hpr_host h;
+};
+
+static struct dm_ring *dm_ring_of(struct dm6467_ring *r)
+{
+	BUILD_BUG_ON(sizeof(struct dm_ring) > sizeof(r->priv));
+	return (struct dm_ring *)r->priv;
+}
+
+/* Under peer_sem (read): the page has the ring of @r (or any, if @lease) */
+static int dm6467_ring_lease(struct dm6467 *d, struct dm6467_ring *r, struct hpr_lease *lease)
+{
+	void __iomem *l = dm_lease(d);
+	struct dm_ring *g = dm_ring_of(r);
+	unsigned long now = jiffies;
+	u32 beat;
+
+	if (ioread32(l + HPR_O_MAGIC) != HPR_MAGIC || ioread32(l + HPR_O_VERSION) != HPR_VERSION ||
+	    ioread32(l + HPR_O_STATE) != HPR_ST_OPEN)
+		return lease ? -ENOENT : -ESTALE;
+	if (lease) {
+		hpr_lease_read(l, lease);
+		if (ioread32(l + HPR_O_CHECK) != hpr_lease_sum(lease))
+			return -EBADMSG;
+		if (!hpr_lease_ok(lease))
+			return -ERANGE;
+	} else if (g->boot != d->peer_boot || ioread32(l + HPR_O_NONCE) != g->h.nonce ||
+		   ioread32(l + HPR_O_CHECK) != g->sum) {
+		/* what is in the page is not used again, only what was checked then */
+		return -ESTALE;
+	}
+	/*
+	 * A beat that changed moved after the last time we read it, and no
+	 * more than that is known: after minutes without frames a new value
+	 * does not say that the program is alive now, the next one does.
+	 */
+	beat = ioread32(l + HPR_O_BEAT);
+	if (beat != d->ring_beat)
+		d->ring_moved_t = d->ring_beat_t;
+	d->ring_beat = beat;
+	d->ring_beat_t = now;
+	if (!lease && time_after(now, d->ring_moved_t + msecs_to_jiffies(HPR_BEAT_MS)))
+		return -ETIME;
+	return 0;
+}
+
+#define DM_PATH_ERR	(PCI_STATUS_PARITY | PCI_STATUS_SIG_TARGET_ABORT | \
+			 PCI_STATUS_REC_TARGET_ABORT | PCI_STATUS_REC_MASTER_ABORT | \
+			 PCI_STATUS_SIG_SYSTEM_ERROR | PCI_STATUS_DETECTED_PARITY)
+
+static const char * const dm_path_name[DM6467_PEER_NPATH] = {
+	"master", "bridge of the master", "bridge of the DM6467", "DM6467",
+};
+
+static bool dm_is_pericom(struct pci_dev *p)
+{
+	return p->vendor == 0x12d8 && p->device == 0x8150;
+}
+
+/* does the bridge forward [lo, hi] downstream?  what the hardware has */
+static bool dm_bridge_hits(struct pci_dev *br, u32 lo, u32 hi, bool whole)
+{
+	static const int regs[] = { PCI_MEMORY_BASE, PCI_PREF_MEMORY_BASE };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		u32 v = 0, base, limit;
+
+		pci_read_config_dword(br, regs[i], &v);
+		base = (v & 0xfff0) << 16;
+		limit = (v & 0xfff00000) | 0xfffff;
+		if (base > limit)
+			continue;
+		if (whole ? (lo >= base && hi <= limit) : (lo <= limit && hi >= base))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The topology, the permissions and the windows of doc 60, from the
+ * hardware; then the old errors are logged and cleared.  0x6a of the
+ * PI7C8150 (as in the Intel 21150: a posted write was dropped) is not
+ * cleared, only its new bits count.
+ */
+static int dm6467_path_setup(struct dm6467 *d, struct pci_dev *master, u32 lo, u32 hi,
+			     struct dm6467_peer_path *path)
+{
+	struct pci_dev *t = d->pdev, *mb = master->bus->self, *tb = t->bus->self;
+	u16 cm = 0, cmb = 0, ct = 0, ctb = 0;
+	int i;
+
+	path->note[0] = 0;
+	if (!mb || !tb || mb == tb || mb->bus != tb->bus) {
+		strscpy(path->note, "not the topology of doc 60");
+		return -ENXIO;
+	}
+	pci_read_config_word(master, PCI_COMMAND, &cm);
+	pci_read_config_word(mb, PCI_COMMAND, &cmb);
+	pci_read_config_word(t, PCI_COMMAND, &ct);
+	pci_read_config_word(tb, PCI_COMMAND, &ctb);
+	if (!(cm & PCI_COMMAND_MASTER) || !(cmb & PCI_COMMAND_MASTER) ||
+	    !(ctb & PCI_COMMAND_MASTER) || !(ctb & PCI_COMMAND_MEMORY) ||
+	    !(ct & PCI_COMMAND_MEMORY) || (cm & cmb & ct & ctb) == 0xffff) {
+		snprintf(path->note, sizeof(path->note),
+			 "commands: master %04x, its bridge %04x, DM6467 %04x, its bridge %04x",
+			 cm, cmb, ct, ctb);
+		return -ENXIO;
+	}
+	if (!dm_bridge_hits(tb, lo, hi - 1, true) || dm_bridge_hits(mb, lo, hi - 1, false)) {
+		snprintf(path->note, sizeof(path->note),
+			 "the windows of the bridges do not route %08x-%08x", lo, hi - 1);
+		return -ENXIO;
+	}
+	path->dev[0] = master;
+	path->dev[1] = mb;
+	path->dev[2] = tb;
+	path->dev[3] = t;
+	for (i = 0; i < DM6467_PEER_NPATH; i++) {
+		struct pci_dev *p = path->dev[i];
+		u16 st = 0, sec = 0;
+
+		pci_read_config_word(p, PCI_STATUS, &st);
+		if (st & DM_PATH_ERR)
+			pci_write_config_word(p, PCI_STATUS, st & DM_PATH_ERR);
+		if (pci_is_bridge(p)) {
+			pci_read_config_word(p, PCI_SEC_STATUS, &sec);
+			if (sec & DM_PATH_ERR)
+				pci_write_config_word(p, PCI_SEC_STATUS, sec & DM_PATH_ERR);
+		}
+		path->serr[i] = 0;
+		if (dm_is_pericom(p))
+			pci_read_config_dword(p, 0x68, &path->serr[i]);
+		if ((st | sec) & DM_PATH_ERR)
+			pci_info(p, "peer: old errors of the %s cleared: status %04x, secondary %04x\n",
+				 dm_path_name[i], st, sec);
+	}
+	return 0;
+}
+
+static int dm6467_path_errors(struct dm6467_peer_path *path)
+{
+	int i, ret = 0;
+
+	for (i = 0; i < DM6467_PEER_NPATH; i++) {
+		struct pci_dev *p = path->dev[i];
+		u16 st = 0xffff, sec = 0;
+		u32 serr = path->serr[i];
+
+		pci_read_config_word(p, PCI_STATUS, &st);
+		if (pci_is_bridge(p))
+			pci_read_config_word(p, PCI_SEC_STATUS, &sec);
+		if (dm_is_pericom(p))
+			pci_read_config_dword(p, 0x68, &serr);
+		if (!((st | sec) & DM_PATH_ERR) && !((serr & ~path->serr[i]) >> 16 & 0xff))
+			continue;
+		if (!ret)
+			snprintf(path->note, sizeof(path->note),
+				 "%s %s: status %04x, secondary %04x, 0x68 %08x -> %08x",
+				 dm_path_name[i], pci_name(p), st, sec, path->serr[i], serr);
+		pci_err(p, "peer: PCI errors of the %s: status %04x, secondary %04x, 0x68 %08x -> %08x\n",
+			dm_path_name[i], st, sec, path->serr[i], serr);
+		ret = -EIO;
+	}
+	return ret;
+}
+
+static int dm6467_ring_open(struct dm6467 *d, struct pci_dev *master, u32 w, u32 h,
+			    struct dm6467_ring *r, struct dm6467_peer_path *path)
+{
+	struct dm_ring *g = dm_ring_of(r);
+	u32 base = (u32)pci_bus_address(d->pdev, 4), beat, i, b;
+	struct hpr_lease s;
+	int ret;
+
+	memset(r, 0, sizeof(*r));
+	path->note[0] = 0;
+	if (!down_read_trylock(&dm6467_peer_sem))
+		return -EBUSY;
+	ret = dm6467_peer_check(d);
+	if (!ret)
+		ret = dm6467_ring_lease(d, r, &s);
+	if (!ret && (s.width != w || s.height != h))
+		ret = -ENOENT;		/* hdx-ticam is about to open another one */
+	if (!ret) {
+		beat = d->ring_beat;
+		msleep(500);
+		if (ioread32(dm_lease(d) + HPR_O_BEAT) == beat)
+			ret = -ETIME;
+	}
+	if (!ret) {
+		r->bus_lo = ~0U;
+		for (i = 0; i < s.nbuf; i++) {
+			b = base + (s.phys[i] + s.guard - DM_DDR_BASE);
+			if (b < base)
+				ret = -ERANGE;
+			g->phys[i] = s.phys[i];
+			r->bus_lo = min(r->bus_lo, b);
+			r->bus_hi = max(r->bus_hi, b + s.frame);
+		}
+		if (!hpr_bus_ok(r->bus_lo, r->bus_hi, r->bus_lo, s.frame))
+			ret = -ERANGE;	/* e.g. the #0: its BAR4 is the SDRAM of the DM642 */
+	}
+	if (!ret)
+		ret = dm6467_path_setup(d, master, r->bus_lo, r->bus_hi, path);
+	if (!ret) {
+		r->width = w;
+		r->height = h;
+		r->frame = s.frame;
+		r->nbuf = s.nbuf;
+		g->guard = s.guard;
+		g->boot = d->peer_boot;
+		g->sum = hpr_lease_sum(&s);
+		g->held = ~0U;
+		hpr_host_open(dm_lease(d), &g->h, s.nbuf, s.nonce);
+		/* the same ring still, after what hpr_host_open() wrote */
+		ret = dm6467_ring_lease(d, r, NULL);
+	}
+	up_read(&dm6467_peer_sem);
+	return ret;
+}
+
+static int dm6467_ring_begin(struct dm6467 *d, struct dm6467_ring *r, u32 *buf, u32 *bus)
+{
+	struct dm_ring *g = dm_ring_of(r);
+	void __iomem *l = dm_lease(d);
+	int ret, i = -1;
+
+	if (!r->nbuf)
+		return -EINVAL;
+	if (!down_read_trylock(&dm6467_peer_sem))
+		return -EBUSY;
+	ret = dm6467_peer_check(d);
+	if (!ret)
+		ret = dm6467_ring_lease(d, r, NULL);
+	if (!ret) {
+		/* as in dm6467_rproc_peer_begin(): our flag, and then its state again */
+		iowrite32(1, l + HPR_O_BUSY);
+		ioread32(l + HPR_O_BUSY);
+		ret = dm6467_ring_lease(d, r, NULL);
+		if (!ret) {
+			i = hpr_host_take(l, &g->h);
+			if (i < 0)
+				ret = -ENOBUFS;
+		}
+		if (ret)
+			iowrite32(0, l + HPR_O_BUSY);
+	}
+	if (ret) {
+		up_read(&dm6467_peer_sem);
+		return ret;
+	}
+	g->held = i;
+	*buf = i;
+	*bus = (u32)pci_bus_address(d->pdev, 4) + (g->phys[i] + g->guard - DM_DDR_BASE);
+	return 0;
+}
+
+/*
+ * The read of the DDR goes after all that was posted to the DM6467 through
+ * its bridge (see dm6467_rproc_peer_end()).  An answer that is not our flag
+ * is a chip that does not answer, or a page that somebody else wrote.
+ */
+static int dm6467_ring_drain(struct dm6467 *d, struct dm6467_peer_path *path)
+{
+	u32 v = ioread32(dm_lease(d) + HPR_O_BUSY);
+
+	if (v != 1) {
+		snprintf(path->note, sizeof(path->note), "BUSY reads %08x after the transfer", v);
+		return -EIO;
+	}
+	return dm6467_path_errors(path);
+}
+
+static void dm6467_ring_end(struct dm6467 *d, struct dm6467_ring *r, u32 buf,
+			    struct hpr_meta *m, int err)
+{
+	struct dm_ring *g = dm_ring_of(r);
+	void __iomem *l = dm_lease(d);
+
+	if (WARN_ON_ONCE(buf >= r->nbuf || g->held != buf))
+		err = err ?: -EINVAL;
+	else if (!err && m)
+		hpr_host_publish(l, &g->h, buf, m);
+	else if (!err)
+		hpr_host_abort(l, &g->h, buf);
+	g->held = ~0U;
+	dm6467_rproc_peer_end(d, err);
+}
+
+static const struct dm6467_peer_ops dm6467_peer_ops = {
+	.get = dm6467_rproc_get,
+	.put = dm6467_rproc_put,
+	.ring_open = dm6467_ring_open,
+	.ring_begin = dm6467_ring_begin,
+	.ring_drain = dm6467_ring_drain,
+	.ring_end = dm6467_ring_end,
+};
+
+const struct dm6467_peer_ops *dm6467_rproc_peer_ops(void)
+{
+	return &dm6467_peer_ops;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_peer_ops);
 
 
 static ssize_t stack_show(struct device *dev, struct device_attribute *attr, char *buf)
