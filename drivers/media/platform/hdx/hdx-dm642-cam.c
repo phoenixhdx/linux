@@ -15,7 +15,9 @@
  * Formats (the DSP produces them): MJPEG (JFIF, quality and 4:2:0/4:2:2 by
  * the standard JPEG controls), YUYV, UYVY, NV12, NV16, YUV420 and YUV422P;
  * sizes: the one of the source (the active size the Knute generates for the
- * input) or its half; frame rate: the source divided by an integer
+ * input) or its half and, only for NV12 from a 1920x1080 source and when asked
+ * for exactly, 1536x864 and 1280x720 (scaled by the DSP; the firmware says in
+ * caps that it can, or STREAMON fails with EOPNOTSUPP); frame rate: the source divided by an integer
  * (S_PARM).
  *
  * The protocol with the firmware is include/media/hdx-dm642-cam-proto.h:
@@ -28,11 +30,13 @@
  * See docs/hdx-fisico/diseno-drivers/39-camara-v4l2-dm642.md.
  */
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/dm642.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <media/hdx-dm642-cam-proto.h>
@@ -67,6 +71,24 @@ MODULE_PARM_DESC(firmware, "the camera firmware of the DM642");
 static unsigned int poll_ms = 5;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "how often the done ring is looked at, in milliseconds");
+
+/*
+ * How the DSP uses the PCI bus; read at STREAMON, for all the streams.  All 0
+ * (the default): whole transfers back to back, as always.  If any is set, a
+ * firmware that can not do it is refused: going on at full speed is just what
+ * these are meant to avoid.
+ */
+static unsigned int xfer_chunk;
+module_param(xfer_chunk, uint, 0644);
+MODULE_PARM_DESC(xfer_chunk, "PCI: bytes per piece, 1024..61440, a multiple of 4 (0: no limit)");
+
+static unsigned int xfer_gap_us;
+module_param(xfer_gap_us, uint, 0644);
+MODULE_PARM_DESC(xfer_gap_us, "PCI: pause after each piece, in microseconds (0..2000)");
+
+static unsigned int deadline_us;
+module_param(deadline_us, uint, 0644);
+MODULE_PARM_DESC(deadline_us, "drop a frame that is not out this long after the DSP took it, in microseconds (0: never)");
 
 /* ------------------------------------------------------------------ */
 /* the formats                                                         */
@@ -137,6 +159,8 @@ struct hdxcam_dev {
 	struct work_struct work;
 	struct delayed_work poll;
 	u32 last_sequence;
+	__le32 stats[sizeof(struct hdxcam_ctl) / 4];	/* under ring_lock; 0: no stream yet */
+	int stats_unit;
 };
 
 static struct platform_device *hdxcam_pdev;
@@ -179,6 +203,21 @@ static int ctl_wait(struct hdxcam_unit *u, u32 off, u32 want, unsigned int ms)
 	return -ETIMEDOUT;
 }
 
+/*
+ * The statistics: a copy of the control block, taken when debugfs is read
+ * and at the end of the stream.  Called with ring_lock held.
+ */
+static void hdxcam_snapshot(struct hdxcam_dev *cam, struct hdxcam_unit *u)
+{
+	if (!dm642_rproc_mem_read(u->rproc, HDXCAM_CTL_ADDR, cam->stats, sizeof(cam->stats)))
+		cam->stats_unit = u->idx;
+}
+
+static u32 hdxcam_stat(struct hdxcam_dev *cam, u32 off)
+{
+	return le32_to_cpu(cam->stats[off / 4]);
+}
+
 /* ------------------------------------------------------------------ */
 /* the format arithmetic                                               */
 
@@ -191,6 +230,27 @@ static void hdxcam_src_size(struct hdxcam_dev *cam, unsigned int *w, unsigned in
 	}
 }
 
+/* the sizes the DSP scales a 1920x1080 source to, besides the half */
+static const struct {
+	unsigned int w, h;
+} hdxcam_scaled[] = {
+	{ 1536, 864 },
+	{ 1280, 720 },
+};
+
+static bool hdxcam_is_scaled(u32 fourcc, unsigned int w, unsigned int h,
+			     unsigned int sw, unsigned int sh)
+{
+	unsigned int i;
+
+	if (fourcc != V4L2_PIX_FMT_NV12 || sw != 1920 || sh != 1080)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(hdxcam_scaled); i++)
+		if (hdxcam_scaled[i].w == w && hdxcam_scaled[i].h == h)
+			return true;
+	return false;
+}
+
 static void hdxcam_fill_pix(struct hdxcam_dev *cam, struct v4l2_pix_format *p)
 {
 	const struct hdxcam_fmt *f = hdxcam_find_fmt(p->pixelformat);
@@ -201,8 +261,10 @@ static void hdxcam_fill_pix(struct hdxcam_dev *cam, struct v4l2_pix_format *p)
 		p->pixelformat = f->fourcc;
 	}
 	hdxcam_src_size(cam, &sw, &sh);
-	/* the source or its half, whichever is nearer */
-	if (p->width && p->width <= (sw * 3) / 4) {
+	/* a scaled size asked for exactly, or the source or its half, whichever is nearer */
+	if (hdxcam_is_scaled(p->pixelformat, p->width, p->height, sw, sh)) {
+		;
+	} else if (p->width && p->width <= (sw * 3) / 4) {
 		p->width = sw / 2;
 		p->height = sh / 2;
 	} else {
@@ -372,8 +434,29 @@ static int hdxcam_unit_start(struct hdxcam_dev *cam, struct hdxcam_unit *u)
 {
 	struct device *dev = &cam->vdev.dev;
 	unsigned int sw, sh, dec = 1;
-	u32 v, fps;
+	u32 pace_chunk = READ_ONCE(xfer_chunk), pace_gap = READ_ONCE(xfer_gap_us);
+	u32 pace_dl = READ_ONCE(deadline_us);
+	u32 v, fps, caps, need = 0;
 	int ret;
+
+	hdxcam_src_size(cam, &sw, &sh);
+	if (cam->pix.pixelformat == V4L2_PIX_FMT_NV12 &&
+	    hdxcam_is_scaled(V4L2_PIX_FMT_NV12, cam->pix.width, cam->pix.height, 1920, 1080)) {
+		/* with a 1280x720 source, that size is the source itself */
+		if (sw == 1920 && sh == 1080)
+			need |= HDXCAM_CAP_SCALE;
+		else if (cam->pix.width != sw || cam->pix.height != sh)
+			return -EINVAL;		/* the source changed since S_FMT */
+	}
+	if (pace_chunk || pace_gap || pace_dl) {
+		if ((pace_chunk && (pace_chunk < HDXCAM_XFER_CHUNK_MIN ||
+				    pace_chunk > HDXCAM_XFER_CHUNK_MAX || (pace_chunk & 3))) ||
+		    pace_gap > HDXCAM_XFER_GAP_MAX || pace_dl > 1000000) {
+			dev_err(dev, "bad xfer_chunk, xfer_gap_us or deadline_us\n");
+			return -EINVAL;
+		}
+		need |= HDXCAM_CAP_PACE;
+	}
 
 	strscpy(u->prev_fw, u->rproc->firmware ?: "", sizeof(u->prev_fw));
 	ret = rproc_set_firmware(u->rproc, firmware);
@@ -389,6 +472,15 @@ static int hdxcam_unit_start(struct hdxcam_dev *cam, struct hdxcam_unit *u)
 		ret = -ENODEV;
 		goto err_boot;
 	}
+	/* an older firmware has 0 there (it clears the block when it boots) */
+	ret = ctl_rd(u, HDXCAM_OFF(caps), &caps);
+	if (!ret && (caps & need) != need) {
+		dev_err(dev, "DM642 #%d: the firmware can not do this (caps %#x, needed %#x)\n",
+			u->idx, caps, need);
+		ret = -EOPNOTSUPP;
+	}
+	if (ret)
+		goto err_boot;
 	ret = hdx_knute_route(u->idx, cam->input);
 	if (ret) {
 		dev_err(dev, "DM642 #%d: the Knute route failed (%d)\n", u->idx, ret);
@@ -396,7 +488,6 @@ static int hdxcam_unit_start(struct hdxcam_dev *cam, struct hdxcam_unit *u)
 	}
 
 	/* the decimation from the frame rate of the source (once it is seen) */
-	hdxcam_src_size(cam, &sw, &sh);
 	fps = 30000;
 	ctl_wait(u, HDXCAM_OFF(src_width), sw, 500);
 	if (!ctl_rd(u, HDXCAM_OFF(src_fps_x1000), &v) && v > 1000)
@@ -423,6 +514,11 @@ static int hdxcam_unit_start(struct hdxcam_dev *cam, struct hdxcam_unit *u)
 	ret |= ctl_wr(u, HDXCAM_OFF(cfg_flags),
 		      v4l2_ctrl_g_ctrl(cam->ctrl_chroma) == V4L2_JPEG_CHROMA_SUBSAMPLING_422 ?
 		      HDXCAM_CFG_JPEG422 : 0);
+	if (caps & HDXCAM_CAP_PACE) {
+		ret |= ctl_wr(u, HDXCAM_OFF(cfg_xfer_chunk), pace_chunk);
+		ret |= ctl_wr(u, HDXCAM_OFF(cfg_xfer_gap_us), pace_gap);
+		ret |= ctl_wr(u, HDXCAM_OFF(cfg_deadline_us), pace_dl);
+	}
 	if (ret) {
 		ret = -EIO;
 		goto err_route;
@@ -455,8 +551,10 @@ static int hdxcam_unit_start(struct hdxcam_dev *cam, struct hdxcam_unit *u)
 	return 0;
 
 err_stream:
+	mutex_lock(&cam->ring_lock);	/* nobody is reading the DSP from here on */
 	cam->streaming = false;
 	cam->unit = NULL;
+	mutex_unlock(&cam->ring_lock);
 err_route:
 	hdx_knute_route(u->idx, -1);
 err_boot:
@@ -482,12 +580,83 @@ static void hdxcam_unit_stop(struct hdxcam_dev *cam)
 		ctl_wr(u, HDXCAM_OFF(cmd_seq), v + 1);
 		ctl_wait(u, HDXCAM_OFF(cmd_ack), v + 1, 500);
 	}
+	mutex_lock(&cam->ring_lock);	/* and nobody is reading the DSP from here on */
+	hdxcam_snapshot(cam, u);
+	cam->unit = NULL;
+	mutex_unlock(&cam->ring_lock);
 	hdx_knute_route(u->idx, -1);
 	rproc_shutdown(u->rproc);
 	if (u->prev_fw[0])
 		rproc_set_firmware(u->rproc, u->prev_fw);
-	cam->unit = NULL;
 }
+
+/* ------------------------------------------------------------------ */
+/* debugfs: hdx-dm642-cam/stats                                        */
+
+static struct dentry *hdxcam_debugfs;
+
+static int stats_show(struct seq_file *s, void *unused)
+{
+	static const struct {
+		const char *name;
+		u32 off;
+	} f[] = {
+		{ "frames", HDXCAM_OFF(st_frames) },
+		{ "posted", HDXCAM_OFF(st_posted) },
+		{ "late", HDXCAM_OFF(st_late) },
+		{ "nobuf", HDXCAM_OFF(st_nobuf) },
+		{ "skipped", HDXCAM_OFF(st_skipped) },
+		{ "deadline", HDXCAM_OFF(st_deadline) },
+		{ "vp_err", HDXCAM_OFF(st_vp_err) },
+		{ "overrun", HDXCAM_OFF(st_overrun) },
+		{ "restarts", HDXCAM_OFF(st_restarts) },
+		{ "xfer_err", HDXCAM_OFF(st_xfer_err) },
+		{ "proc_us", HDXCAM_OFF(st_last_proc_us) },
+		{ "proc_max_us", HDXCAM_OFF(st_proc_max_us) },
+		{ "luma_us", HDXCAM_OFF(st_luma_us) },
+		{ "chroma_us", HDXCAM_OFF(st_chroma_us) },
+		{ "fetch_wait_us", HDXCAM_OFF(st_fetch_wait_us) },
+		{ "xfer_wait_us", HDXCAM_OFF(st_last_xfer_us) },
+		{ "pieces", HDXCAM_OFF(st_pieces) },
+		{ "piece_us", HDXCAM_OFF(st_piece_us) },
+		{ "piece_max_us", HDXCAM_OFF(st_piece_max_us) },
+		{ "selftest", HDXCAM_OFF(st_selftest) },
+	};
+	unsigned int n, i;
+
+	for (n = 0; n < HDXCAM_MAX_NODES; n++) {
+		struct hdxcam_dev *cam = hdxcam_devs[n];
+		u32 fcc;
+
+		if (!cam)
+			continue;
+		mutex_lock(&cam->ring_lock);
+		if (cam->streaming && cam->unit)
+			hdxcam_snapshot(cam, cam->unit);
+		fcc = hdxcam_stat(cam, HDXCAM_OFF(cfg_format));
+		if (hdxcam_stat(cam, HDXCAM_OFF(magic)) == HDXCAM_MAGIC) {
+			seq_printf(s, "%s: %s, DM642 #%d, fw %08x, caps %#x, %p4cc %ux%u, source %ux%u at %u mHz, chunk %u, gap %u us, deadline %u us\n",
+				   video_device_node_name(&cam->vdev),
+				   cam->streaming ? "streaming" : "stopped", cam->stats_unit,
+				   hdxcam_stat(cam, HDXCAM_OFF(fw_build)),
+				   hdxcam_stat(cam, HDXCAM_OFF(caps)), &fcc,
+				   hdxcam_stat(cam, HDXCAM_OFF(cfg_width)),
+				   hdxcam_stat(cam, HDXCAM_OFF(cfg_height)),
+				   hdxcam_stat(cam, HDXCAM_OFF(src_width)),
+				   hdxcam_stat(cam, HDXCAM_OFF(src_height)),
+				   hdxcam_stat(cam, HDXCAM_OFF(src_fps_x1000)),
+				   hdxcam_stat(cam, HDXCAM_OFF(cfg_xfer_chunk)),
+				   hdxcam_stat(cam, HDXCAM_OFF(cfg_xfer_gap_us)),
+				   hdxcam_stat(cam, HDXCAM_OFF(cfg_deadline_us)));
+			for (i = 0; i < ARRAY_SIZE(f); i++)
+				seq_printf(s, " %s=%u", f[i].name, hdxcam_stat(cam, f[i].off));
+			seq_putc(s, '\n');
+		}
+		mutex_unlock(&cam->ring_lock);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(stats);
 
 /* ------------------------------------------------------------------ */
 /* vb2                                                                 */
@@ -645,10 +814,21 @@ static int hdxcam_enum_framesizes(struct file *f, void *fh, struct v4l2_frmsizee
 {
 	unsigned int sw, sh;
 
-	if (!hdxcam_find_fmt(fs->pixel_format) || fs->index > 1)
+	if (!hdxcam_find_fmt(fs->pixel_format))
 		return -EINVAL;
 	hdxcam_src_size(video_drvdata(f), &sw, &sh);
 	fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	if (fs->index > 1) {
+		unsigned int i = fs->index - 2;
+
+		if (i >= ARRAY_SIZE(hdxcam_scaled) ||
+		    !hdxcam_is_scaled(fs->pixel_format, hdxcam_scaled[i].w,
+				      hdxcam_scaled[i].h, sw, sh))
+			return -EINVAL;
+		fs->discrete.width = hdxcam_scaled[i].w;
+		fs->discrete.height = hdxcam_scaled[i].h;
+		return 0;
+	}
 	fs->discrete.width = fs->index ? sw / 2 : sw;
 	fs->discrete.height = fs->index ? sh / 2 : sh;
 	return 0;
@@ -910,6 +1090,8 @@ static int __init hdxcam_init(void)
 		if (ret)
 			goto err_nodes;
 	}
+	hdxcam_debugfs = debugfs_create_dir(DRV_NAME, NULL);
+	debugfs_create_file("stats", 0444, hdxcam_debugfs, NULL, &stats_fops);
 	pr_info(DRV_NAME ": %u streams over %u DM642 (firmware %s)\n", nodes, hdxcam_nunits,
 		firmware);
 	return 0;
@@ -926,6 +1108,7 @@ err_units:
 
 static void __exit hdxcam_exit(void)
 {
+	debugfs_remove_recursive(hdxcam_debugfs);
 	hdxcam_remove_nodes();
 	v4l2_device_unregister(&hdxcam_v4l2);
 	platform_device_unregister(hdxcam_pdev);

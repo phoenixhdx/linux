@@ -98,6 +98,21 @@
 #define HDXCAM_ERR_NOSIGNAL	2		/* no video on the port */
 #define HDXCAM_ERR_VP		3		/* the video port failed */
 #define HDXCAM_ERR_PCI		4		/* a PCI master transfer failed */
+#define HDXCAM_ERR_SELFTEST	5		/* the scaler kernels failed their self test (caps) */
+
+/*
+ * caps: what the firmware can do beyond the version numbers.  The firmware clears the whole block
+ * when it boots, so an older one reads as 0.  Do not use proto_minor for this: the extensions
+ * come from different branches.
+ *  - SCALE: NV12 at 1536x864 or 1280x720 from a 1920x1080 source (and only from it, both by
+ *    cfg_src_* and by what the port measures); TV range and cfg_bytesperline = cfg_width.
+ *  - PACE: cfg_xfer_chunk, cfg_xfer_gap_us and cfg_deadline_us.
+ */
+#define HDXCAM_CAP_SCALE	(1u << 0)
+#define HDXCAM_CAP_PACE		(1u << 1)
+#define HDXCAM_XFER_CHUNK_MIN	1024u
+#define HDXCAM_XFER_CHUNK_MAX	0xF000u
+#define HDXCAM_XFER_GAP_MAX	2000u		/* us */
 
 struct hdxcam_qent {
 	unsigned int addr;		/* bus address of the host buffer */
@@ -182,6 +197,31 @@ struct hdxcam_ctl {
 	unsigned int st_xfer_err;	/* frames posted with HDXCAM_DONE_ERROR by a transfer error */
 	unsigned int st_restarts;	/* the capture was re-armed (overrun, signal lost/changed) */
 	unsigned int rsvd4[5];
+
+	/* 0x3e0: see HDXCAM_CAP_*; written by the DSP at boot */
+	unsigned int caps;
+	/*
+	 * Written by the host, read at START (all 0: as before).  The DSP sends in pieces of at most
+	 * cfg_xfer_chunk bytes (a multiple of 4; 0 = no limit) and leaves the bus alone for at least
+	 * cfg_xfer_gap_us after each one.  cfg_deadline_us: if a frame is not out by then (from when
+	 * the DSP takes it), the rest is not sent; it is posted with HDXCAM_DONE_ERROR (st_deadline).
+	 */
+	unsigned int cfg_xfer_chunk;
+	unsigned int cfg_xfer_gap_us;
+	unsigned int cfg_deadline_us;
+	/* 0x3f0: statistics (DSP), cleared at START; "last" = of the last frame */
+	unsigned int st_proc_max_us;	/* the longest st_last_proc_us */
+	unsigned int st_deadline;	/* frames abandoned by cfg_deadline_us */
+	unsigned int st_overrun;	/* overruns of the port FIFO (they also count in st_vp_err) */
+	unsigned int st_pieces;		/* last: pieces sent */
+	unsigned int st_piece_us;	/* last: time with a piece in flight (the DSP sees the end when
+					 * it polls: an upper bound, a few us in the scaled sizes) */
+	unsigned int st_piece_max_us;	/* the longest piece */
+	unsigned int st_luma_us;	/* scaled sizes, last: the luma (waits included) */
+	unsigned int st_chroma_us;	/* scaled sizes, last: the chroma (waits included) */
+	unsigned int st_fetch_wait_us;	/* scaled sizes, last: waiting for the SDRAM reads */
+	unsigned int st_selftest;	/* 0 = not run, 1 = passed, 0x100 + n = kernel n failed */
+	unsigned int rsvd5[2];
 };
 
 #define HDXCAM_OFF(f)	((unsigned int)__builtin_offsetof(struct hdxcam_ctl, f))
