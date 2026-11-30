@@ -29,6 +29,7 @@
  * Copyright (C) 2026 Polycom HDX clean-room reimplementation
  */
 
+#include <linux/capability.h>
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/module.h>
