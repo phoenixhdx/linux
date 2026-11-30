@@ -111,4 +111,62 @@ void dm6467_rproc_fault(struct dm6467 *d, const char *why);
 int dm6467_rproc_windows(struct dm6467 *d, u32 *win, int n);
 int dm6467_rproc_addr_owner(u32 addr);
 
+/*
+ * Peer DMA (doc 60 of the HDX project): another PCI master (a DM642) writes
+ * straight into the DDR of a DM6467 that runs the ti stack.  Off by default
+ * (peer_dma=0).  The master never gets a permission that outlives one
+ * bounded transfer: the caller brackets each one with peer_begin() and
+ * peer_end(), and everything that can reset, park, stop or reload the
+ * DM6467 withdraws the permission and waits for the transfer in flight to
+ * be over before it starts.  The caller must guarantee that its master
+ * stops by itself at a deadline.
+ *
+ * Where: only in the payload of the buffer that a program of the DaVinci
+ * reserved in its CMEM and leased in the page at DM6467_PEER_LEASE.  All
+ * the words are little-endian.  The first half is written by the DaVinci,
+ * the second one by the host:
+ */
+#define DM6467_PEER_LEASE	0x878D0000u	/* free page of the link area */
+#define DM6467_PEER_CMEM_LO	0x87900000u	/* loadmodules.sh: phys_start */
+#define DM6467_PEER_CMEM_HI	0x8BA00000u	/* loadmodules.sh: phys_end */
+#define DM6467_PEER_MAX		0x00800000u
+#define DM6467_PEER_GUARD_MIN	0x1000u
+#define DM6467_PEER_MAGIC	0x4C503248u	/* "H2PL", written last */
+#define DM6467_PEER_VERSION	1u
+#define DM6467_PEER_O_MAGIC	0x00
+#define DM6467_PEER_O_VERSION	0x04
+#define DM6467_PEER_O_PHYS	0x08
+#define DM6467_PEER_O_LEN	0x0c
+#define DM6467_PEER_O_GUARD	0x10	/* bytes at each end, never written */
+#define DM6467_PEER_O_CHECK	0x14	/* phys ^ len ^ guard ^ nonce ^ magic */
+#define DM6467_PEER_O_STATE	0x18	/* 1 open, 2 closing, 3 closed */
+#define DM6467_PEER_O_BEAT	0x1c
+#define DM6467_PEER_O_NONCE	0x20
+#define DM6467_PEER_O_RES	0x40	/* 8 words: the answer to a job, ack first */
+#define DM6467_PEER_NRES	8
+#define DM6467_PEER_O_BUSY	0x800	/* host: a transfer may be in flight */
+#define DM6467_PEER_O_JOB	0x810	/* host: seq (last), offset, length, seed */
+
+/**
+ * struct dm6467_peer - a lease, as checked by dm6467_rproc_peer_open()
+ * @bus: PCI bus address of the payload (after the first guard)
+ * @len: its length
+ * @nonce: the run of the DaVinci's program that leased it
+ * @boot: the boot of the DM6467
+ */
+struct dm6467_peer {
+	u32 bus;
+	u32 len;
+	u32 nonce;
+	u32 boot;
+};
+
+struct pci_dev *dm6467_rproc_pdev(struct dm6467 *d);
+int dm6467_rproc_peer_open(struct dm6467 *d, struct dm6467_peer *p);
+int dm6467_rproc_peer_begin(struct dm6467 *d, const struct dm6467_peer *p, u32 off, u32 len);
+void dm6467_rproc_peer_end(struct dm6467 *d, int err);
+int dm6467_rproc_peer_job(struct dm6467 *d, const struct dm6467_peer *p, u32 seq, u32 off,
+			  u32 len, u32 seed);
+int dm6467_rproc_peer_result(struct dm6467 *d, const struct dm6467_peer *p, u32 *res);
+
 #endif /* __LINUX_REMOTEPROC_DM6467_H */

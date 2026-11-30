@@ -82,6 +82,7 @@
 #include <linux/pci.h>
 #include <linux/poll.h>
 #include <linux/remoteproc.h>
+#include <linux/rwsem.h>
 #include <linux/remoteproc/dm6467.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -167,6 +168,10 @@ MODULE_PARM_DESC(poll_ms, "how often the IPC rings are looked at, in millisecond
 static unsigned int client_poll_ms = 4;
 module_param(client_poll_ms, uint, 0644);
 MODULE_PARM_DESC(client_poll_ms, "the same while the in-kernel client asks for it (the encoder streaming)");
+
+static bool peer_dma;
+module_param(peer_dma, bool, 0644);
+MODULE_PARM_DESC(peer_dma, "let another PCI master (a DM642) write in the buffer leased by the ti stack (default: no)");
 
 #define DM_FW_UBL		"polycom/ubl675.bin"
 #define DM_FW_UBOOT		"polycom/dhd_uboot"
@@ -439,6 +444,12 @@ struct dm6467 {
 	void __iomem *wdt;		/* BAR2: the watchdog timer */
 	bool gone;			/* unbound: no more access to the BARs */
 	bool in_reset;			/* the Max Reset: no access to its BARs */
+
+	/* peer DMA: see dm6467_peer_block() */
+	bool peer_ok;			/* only while the ti stack is up */
+	u32 peer_boot;
+	u32 peer_beat;
+	unsigned long peer_beat_t;
 	bool parked;			/* ti: its ARM waits in PARK for a warm boot */
 	u32 ti_kdcrc;			/* ti: data CRC of the uImage loaded (its .syms) */
 };
@@ -454,6 +465,18 @@ static DEFINE_MUTEX(dm6467_devs_lock);
 static struct dm6467 *dm6467_devs[DM_MAX];
 
 static void dm6467_dvt_publish(struct dm6467 *d, void __iomem *desc);
+
+/*
+ * Peer DMA (dm6467_peer_block()).  One semaphore for the three chips, they
+ * share the bus: read, a bounded transfer of a peer in flight; write, all
+ * of the Max Reset of any of them.  peer_stuck: the master of a transfer
+ * could not be stopped, so none of them may be parked nor reset.
+ */
+static DECLARE_RWSEM(dm6467_peer_sem);
+static bool dm6467_peer_stuck;
+
+static int dm6467_peer_block(struct dm6467 *d, const char *why);
+static void dm6467_peer_allow(struct dm6467 *d);
 
 /* -------------------------------------------------------------------- */
 /* boot                                                                  */
@@ -836,7 +859,7 @@ int dm6467_rproc_addr_owner(u32 addr)
 }
 EXPORT_SYMBOL_GPL(dm6467_rproc_addr_owner);
 
-static int dm6467_hw_reset(struct dm6467 *d)
+static int __dm6467_hw_reset(struct dm6467 *d)
 {
 	static const u32 masks[] = {
 		0xffff8000, 0xffff8000, 0xffc00000, 0xfffe0008, 0xf0000008, 0x00000000,
@@ -973,6 +996,18 @@ static int dm6467_hw_reset(struct dm6467 *d)
 	return 0;
 }
 
+/* A quiet bus: no peer writes in any DM6467 while one of them is reset */
+static int dm6467_hw_reset(struct dm6467 *d)
+{
+	int ret = -EBUSY;
+
+	down_write(&dm6467_peer_sem);
+	if (!dm6467_peer_stuck)
+		ret = __dm6467_hw_reset(d);
+	up_write(&dm6467_peer_sem);
+	return ret;
+}
+
 /* What the host keeps of the IPC of the previous boot: forget it */
 static void dm6467_forget_ipc(struct dm6467 *d)
 {
@@ -1049,6 +1084,8 @@ static int dm6467_load_ti(struct dm6467 *d)
 	memset_io(d->link, 0, SZ_4K);
 	/* the cooperative reset: no stale request; PARK only if nobody waits there */
 	memset_io(d->link + (DM_TI_CTL - DM6467_LINK_BASE), 0, SZ_4K);
+	if (peer_dma)			/* the DDR keeps the lease of the previous boot */
+		memset_io(d->link + (DM6467_PEER_LEASE - DM6467_LINK_BASE), 0, SZ_4K);
 	if (!d->parked)
 		memset_io(d->link + (DM_TI_PARK - DM6467_LINK_BASE), 0, 0x100);
 
@@ -1193,6 +1230,8 @@ static int dm6467_load(struct rproc *rproc, const struct firmware *fw)
 	u32 magic;
 	int ret;
 
+	if (dm6467_peer_block(d, "load"))
+		return -EBUSY;
 	d->ti = dm6467_wants_ti(d);
 	if (d->parked && d->ti) {
 		/*
@@ -1686,6 +1725,7 @@ static int dm6467_start_ti(struct dm6467 *d)
 	dev_info(&d->pdev->dev, "ti stack up after %d.%d s (stage %u)\n", i / 10, i % 10,
 		 ioread32(d->mbox + 4));
 	dm6467_add_link(d);
+	dm6467_peer_allow(d);
 	return 0;
 }
 
@@ -1721,6 +1761,7 @@ static int dm6467_stop(struct rproc *rproc)
 {
 	struct dm6467 *d = rproc->priv;
 
+	dm6467_peer_block(d, "stop");
 	/* no host-controlled reset: just stop talking to it */
 	dm6467_del_link(d);
 	d->running = false;
@@ -2706,6 +2747,8 @@ static int dm6467_ti_coop(struct dm6467 *d, bool max)
 
 	if (!d->ti || d->gone)
 		return -EINVAL;
+	if (dm6467_peer_block(d, "coop"))
+		return -EBUSY;
 	/*
 	 * Already quiet or dead to its software: left parked (coop_strict), or
 	 * offline after a boot that failed (e.g. a warm boot without 'HDXT').
@@ -2799,6 +2842,8 @@ static ssize_t ti_reset_store(struct device *dev, struct device_attribute *attr,
 	} else if (sysfs_streq(buf, "apps") || sysfs_streq(buf, "dsp")) {
 		u32 c = sysfs_streq(buf, "apps") ? DM_CMD_APPS : DM_CMD_DSP;
 
+		/* it may unload the CMEM: no peer until the next boot */
+		dm6467_peer_block(d, "apps/dsp");
 		dev_info(dev, "coop: %s restart inside the DaVinci (no PCI)\n", c == DM_CMD_APPS ? "apps" : "dsp");
 		ret = dm6467_ti_cmd(d, c, 0, 60000, &rc);
 		if (!ret && rc)
@@ -3130,6 +3175,8 @@ static int dm6467_reset_guarded(struct dm6467 *d)
 	u32 bad;
 	int round;
 
+	if (dm6467_peer_block(d, "reset"))
+		return -EBUSY;
 	/* a running ARM (or its stack) may open something again: up to three rounds */
 	for (round = 1; ; round++) {
 		bad = dm6467_host_quiesce(d);
@@ -3210,6 +3257,10 @@ static int dm6467_safe_reset(struct dm6467 *d, const char *why, bool automatic)
 	}
 	if (!mutex_trylock(&s->lock))
 		return -EBUSY;
+	if (dm6467_peer_block(d, "safe reset")) {
+		mutex_unlock(&s->lock);
+		return -EBUSY;
+	}
 	strscpy(s->why, why, sizeof(s->why));
 	s->resets++;
 	s->path = "host";
@@ -3434,6 +3485,10 @@ static ssize_t safe_reset_store(struct device *dev, struct device_attribute *att
 		/* to look at it: the host stops, the chip is quieted and left inert */
 		if (!mutex_trylock(&s->lock))
 			return -EBUSY;
+		if (dm6467_peer_block(d, "quiesce")) {
+			mutex_unlock(&s->lock);
+			return -EBUSY;
+		}
 		s->state = SR_QUIESCE;
 		dm6467_safe_tell_client(d, false);
 		if (d->rproc->state == RPROC_RUNNING || d->rproc->state == RPROC_CRASHED)
@@ -3468,6 +3523,288 @@ static ssize_t reset_status_show(struct device *dev, struct device_attribute *at
 			  s->path ?: "-", s->why, s->fault);
 }
 static DEVICE_ATTR_RO(reset_status);
+
+/* -------------------------------------------------------------------- */
+/* Peer DMA: another PCI master writes in its DDR (doc 60)                */
+
+#define DM_PCIBARTRL(n)		(0x1c0 + 4 * (n))
+#define DM_PEER_BEAT_MS		1500	/* the lease is dead without a beat this long */
+
+/*
+ * No peer may write any more, and none is writing when this returns.  The
+ * order matters: peer_ok first, so that a peer_begin() that gets the
+ * semaphore after us sees it; the one that got it before us is waited for.
+ * That wait is bounded: the master of a transfer stops at its deadline
+ * (and peer_end() comes only after its posted writes are through).  The
+ * permission comes back only with the next boot of the ti stack.  An
+ * error: a master that could not be stopped (peer_stuck), the chip must not
+ * be parked nor reset.
+ */
+static int dm6467_peer_block(struct dm6467 *d, const char *why)
+{
+	bool was = READ_ONCE(d->peer_ok);
+
+	WRITE_ONCE(d->peer_ok, false);
+	down_write(&dm6467_peer_sem);
+	up_write(&dm6467_peer_sem);
+	if (dm6467_peer_stuck) {
+		dev_err(&d->pdev->dev, "peer: the master of a failed transfer may still write here: no %s (cold boot)\n",
+			why);
+		return -EBUSY;
+	}
+	if (was && peer_dma)
+		dev_info(&d->pdev->dev, "peer: closed (%s), no transfer in flight\n", why);
+	return 0;
+}
+
+static void dm6467_peer_allow(struct dm6467 *d)
+{
+	down_write(&dm6467_peer_sem);
+	d->peer_boot++;
+	if (!d->gone)
+		WRITE_ONCE(d->peer_ok, true);
+	up_write(&dm6467_peer_sem);
+}
+
+static void __iomem *dm_lease(struct dm6467 *d)
+{
+	return d->link + (DM6467_PEER_LEASE - DM6467_LINK_BASE);
+}
+
+/* Under peer_sem (read): is it up, healthy and reachable through BAR4? */
+static int dm6467_peer_check(struct dm6467 *d)
+{
+	struct dm_safe *s = dm_safe_of(d);
+	u32 id = 0, b4 = 0, msk, trl, slv;
+	u16 cmd = 0;
+	int st;
+
+	if (!peer_dma)
+		return -EPERM;
+	if (!READ_ONCE(d->peer_ok) || d->gone || d->in_reset || d->parked || !d->ti ||
+	    !d->running || d->rproc->state != RPROC_RUNNING || !s)
+		return -ENODEV;
+	st = READ_ONCE(s->state);
+	if (s->fault[0] || (st != SR_IDLE && st != SR_UP))
+		return -EIO;
+	pci_read_config_dword(d->pdev, PCI_VENDOR_ID, &id);
+	pci_read_config_word(d->pdev, PCI_COMMAND, &cmd);
+	pci_read_config_dword(d->pdev, PCI_BASE_ADDRESS_4, &b4);
+	if (id != 0xb002104c || !(cmd & PCI_COMMAND_MEMORY) ||
+	    (b4 & PCI_BASE_ADDRESS_MEM_MASK) != (u32)pci_bus_address(d->pdev, 4))
+		return -EIO;
+	/* the window of BAR4 is the DDR from its start, 1:1 (SPRUER2B 2.5.1.2) */
+	msk = ioread32(d->pci_regs + DM_PCIBAR0MSK + 4 * 4);
+	trl = ioread32(d->pci_regs + DM_PCIBARTRL(4));
+	slv = ioread32(d->pci_regs + DM_PCISLVCNTL);
+	if (msk == 0xffffffff || (msk & trl & 0xfffffff0) != DM_DDR_BASE ||
+	    (u64)DM6467_PEER_CMEM_HI - DM_DDR_BASE > (u64)(~(msk & 0xfffffff0)) + 1 ||
+	    !(slv & BIT(16 + 4)) || !(slv & BIT(0))) {
+		dev_err_ratelimited(&d->pdev->dev, "peer: BAR4 mask %08x, translation %08x, control %08x: not the DDR\n",
+				    msk, trl, slv);
+		return -EIO;
+	}
+	if (ioread32(d->mbox) != DM_TI_MAGIC)
+		return -EIO;
+	return 0;
+}
+
+/* Under peer_sem (read): the lease, the same as when it was opened if @p has one */
+static int dm6467_peer_lease(struct dm6467 *d, const struct dm6467_peer *p, struct dm6467_peer *out)
+{
+	void __iomem *l = dm_lease(d);
+	u32 phys, len, guard, nonce, beat;
+
+	if (ioread32(l + DM6467_PEER_O_MAGIC) != DM6467_PEER_MAGIC ||
+	    ioread32(l + DM6467_PEER_O_VERSION) != DM6467_PEER_VERSION ||
+	    ioread32(l + DM6467_PEER_O_STATE) != 1)
+		return -ENOENT;
+	phys = ioread32(l + DM6467_PEER_O_PHYS);
+	len = ioread32(l + DM6467_PEER_O_LEN);
+	guard = ioread32(l + DM6467_PEER_O_GUARD);
+	nonce = ioread32(l + DM6467_PEER_O_NONCE);
+	if (ioread32(l + DM6467_PEER_O_CHECK) != (phys ^ len ^ guard ^ nonce ^ DM6467_PEER_MAGIC))
+		return -EBADMSG;
+	if (phys < DM6467_PEER_CMEM_LO || phys >= DM6467_PEER_CMEM_HI || (phys & ~PAGE_MASK) ||
+	    (len & 3) || len > DM6467_PEER_MAX || len > DM6467_PEER_CMEM_HI - phys ||
+	    (guard & 3) || guard < DM6467_PEER_GUARD_MIN || guard >= len / 2)
+		return -ERANGE;
+	if (p && (p->nonce != nonce || p->boot != d->peer_boot || p->len != len - 2 * guard ||
+		  p->bus != (u32)pci_bus_address(d->pdev, 4) + (phys + guard - DM_DDR_BASE)))
+		return -ESTALE;
+	beat = ioread32(l + DM6467_PEER_O_BEAT);
+	if (!p || beat != d->peer_beat) {
+		d->peer_beat = beat;
+		d->peer_beat_t = jiffies;
+	} else if (time_after(jiffies, d->peer_beat_t + msecs_to_jiffies(DM_PEER_BEAT_MS))) {
+		return -ETIME;
+	}
+	if (out) {
+		out->bus = (u32)pci_bus_address(d->pdev, 4) + (phys + guard - DM_DDR_BASE);
+		out->len = len - 2 * guard;
+		out->nonce = nonce;
+		out->boot = d->peer_boot;
+	}
+	return 0;
+}
+
+struct pci_dev *dm6467_rproc_pdev(struct dm6467 *d)
+{
+	return d->pdev;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_pdev);
+
+/**
+ * dm6467_rproc_peer_open - find and check the buffer leased by the DaVinci
+ * @d: the DM6467
+ * @p: the answer
+ *
+ * One user at a time (the caller serializes).  It gives no permission to
+ * write: that is dm6467_rproc_peer_begin().  Waits half a second to see
+ * the lease beat.
+ */
+int dm6467_rproc_peer_open(struct dm6467 *d, struct dm6467_peer *p)
+{
+	u32 beat;
+	int ret;
+
+	if (!down_read_trylock(&dm6467_peer_sem))
+		return -EBUSY;
+	ret = dm6467_peer_check(d);
+	if (!ret)
+		ret = dm6467_peer_lease(d, NULL, p);
+	if (!ret) {
+		beat = d->peer_beat;
+		msleep(500);
+		if (ioread32(dm_lease(d) + DM6467_PEER_O_BEAT) == beat)
+			ret = -ETIME;
+	}
+	up_read(&dm6467_peer_sem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_peer_open);
+
+/**
+ * dm6467_rproc_peer_begin - may a peer write [off, off + len) of the payload?
+ * @d: the DM6467
+ * @p: the lease (dm6467_rproc_peer_open())
+ * @off: offset in the payload
+ * @len: bytes
+ *
+ * Return: 0, and no reset of any DM6467 starts until
+ * dm6467_rproc_peer_end(), from the same thread, which must come soon
+ * (a fraction of a second); or an error, and nothing may be written.
+ */
+int dm6467_rproc_peer_begin(struct dm6467 *d, const struct dm6467_peer *p, u32 off, u32 len)
+{
+	void __iomem *l = dm_lease(d);
+	int ret;
+
+	if (!len || ((off | len) & 3) || off > p->len || len > p->len - off)
+		return -ERANGE;
+	if (!down_read_trylock(&dm6467_peer_sem))
+		return -EBUSY;
+	ret = dm6467_peer_check(d);
+	if (!ret)
+		ret = dm6467_peer_lease(d, p, NULL);
+	if (!ret) {
+		/*
+		 * Our flag, read back (so it is in its DDR), and only then its
+		 * state again; the DaVinci writes "closing" and then reads our
+		 * flag: one of the two sees the other.
+		 */
+		iowrite32(1, l + DM6467_PEER_O_BUSY);
+		ioread32(l + DM6467_PEER_O_BUSY);
+		ret = dm6467_peer_lease(d, p, NULL);
+		if (ret)
+			iowrite32(0, l + DM6467_PEER_O_BUSY);
+	}
+	if (ret)
+		up_read(&dm6467_peer_sem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_peer_begin);
+
+/**
+ * dm6467_rproc_peer_end - the transfer is over
+ * @d: the DM6467
+ * @err: 0, or what went wrong: no peer until the next boot of the ti stack;
+ *	-ENOTRECOVERABLE: the master could not be stopped, so no DM6467 may be
+ *	reset either (cold boot)
+ *
+ * Before this the caller must know that its master stopped and must have
+ * read something from it (a read completion does not pass the writes that
+ * the bridge above the master still had to forward).  The read here does
+ * the same with the bridge above the DM6467 and its slave (SPRUER2B
+ * 2.5.2.2.2: a read is taken with its write buffer empty).  After an
+ * error the chip is not touched.
+ */
+void dm6467_rproc_peer_end(struct dm6467 *d, int err)
+{
+	void __iomem *l = dm_lease(d);
+
+	if (err) {
+		WRITE_ONCE(d->peer_ok, false);
+		if (err == -ENOTRECOVERABLE)
+			WRITE_ONCE(dm6467_peer_stuck, true);
+		dev_err(&d->pdev->dev, "peer: transfer failed (%d): closed until the next boot of DM6467 #%d\n",
+			err, d->idx);
+		dm6467_safe_uevent(d, "peer-error", "a transfer of a PCI peer failed");
+	} else {
+		ioread32(l + DM6467_PEER_O_BUSY);
+		iowrite32(0, l + DM6467_PEER_O_BUSY);
+		ioread32(l + DM6467_PEER_O_BUSY);
+	}
+	up_read(&dm6467_peer_sem);
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_peer_end);
+
+/* Tell the DaVinci's program what is in the payload now (and to check it) */
+int dm6467_rproc_peer_job(struct dm6467 *d, const struct dm6467_peer *p, u32 seq, u32 off,
+			  u32 len, u32 seed)
+{
+	void __iomem *j = dm_lease(d) + DM6467_PEER_O_JOB;
+	int ret;
+
+	if (!down_read_trylock(&dm6467_peer_sem))
+		return -EBUSY;
+	ret = dm6467_peer_check(d);
+	if (!ret)
+		ret = dm6467_peer_lease(d, p, NULL);
+	if (!ret) {
+		iowrite32(off, j + 4);
+		iowrite32(len, j + 8);
+		iowrite32(seed, j + 12);
+		wmb();		/* the sequence last */
+		iowrite32(seq, j);
+		ioread32(j);
+	}
+	up_read(&dm6467_peer_sem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_peer_job);
+
+/* The DM6467_PEER_NRES words of its answer, the sequence of the job first */
+int dm6467_rproc_peer_result(struct dm6467 *d, const struct dm6467_peer *p, u32 *res)
+{
+	void __iomem *r = dm_lease(d) + DM6467_PEER_O_RES;
+	int i, ret;
+
+	if (!down_read_trylock(&dm6467_peer_sem))
+		return -EBUSY;
+	ret = dm6467_peer_check(d);
+	if (!ret)
+		ret = dm6467_peer_lease(d, p, NULL);
+	if (!ret) {
+		res[0] = ioread32(r);
+		rmb();		/* the sequence is written last */
+		for (i = 1; i < DM6467_PEER_NRES; i++)
+			res[i] = ioread32(r + 4 * i);
+	}
+	up_read(&dm6467_peer_sem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dm6467_rproc_peer_result);
 
 
 static ssize_t stack_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -3675,6 +4012,7 @@ static void dm6467_remove(struct pci_dev *pdev)
 	mutex_lock(&d->tx_lock);
 	d->gone = true;
 	mutex_unlock(&d->tx_lock);
+	dm6467_peer_block(d, "remove");
 	dm6467_safe_exit(d);
 	dm6467_del_link(d);
 	misc_deregister(&d->dvt_misc);
