@@ -830,6 +830,13 @@ static int hdxcam_peer_thread(void *arg)
 	struct hdxcam_peer *pr = cam->pr;
 	int ret = 0;
 
+	/*
+	 * A late answer costs a frame of the laptop: with the normal policy
+	 * the userspace of the PPC delayed it (57 late frames of 557, 27 of
+	 * 527 with this; measured on 2026-12-01).  It always sleeps between
+	 * two steps.  Copies inside the kernel (no preemption) still delay it.
+	 */
+	sched_set_fifo_low(current);
 	while (!kthread_should_stop()) {
 		u32 nap = clamp(READ_ONCE(peer_poll_us), 200U, 5000U);
 
