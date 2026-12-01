@@ -519,6 +519,15 @@ static const struct {
 	{ OFDRM_OUT_SD,  DRM_MODE_CONNECTOR_Composite, DRAKE_REG_MON3, GIPPER_OUT_MAIN_B },
 };
 
+/*
+ * El kernel va con PREEMPT_NONE: lo que la CPU haga de corrido acá frena la
+ * red y la captura (medido: ~0,9 s por borrado del OSD, hasta ~190 ms por cuadro
+ * convertido).  El borrado va por DMA y lo demás cede la CPU por partes.
+ */
+#define OFDRM_ZERO_SIZE		SZ_256K	/* cada transferencia del borrado */
+#define OFDRM_CPU_CHUNK		SZ_16K	/* cada parte si borra la CPU (al bus PCI) */
+#define OFDRM_BLIT_ROWS		16	/* filas convertidas sin ceder la CPU */
+
 struct ofdrm_device {
 	struct drm_device dev;
 	struct platform_device *pdev;
@@ -529,6 +538,8 @@ struct ofdrm_device {
 	struct iosys_map screen_base;
 	void *staging;			/* screen_base en RAM con caché (DMA al OSD) */
 	dma_addr_t staging_dma;
+	void *zero;			/* OFDRM_ZERO_SIZE bytes en cero: borrar el OSD por DMA */
+	dma_addr_t zero_dma;
 	struct drm_display_mode mode;
 	const struct drm_format_info *format;
 	unsigned int pitch;
@@ -1947,9 +1958,9 @@ static void ofdrm_bgrx8888_to_argb8888(struct iosys_map *dst, unsigned int dst_p
  * Compone el rectangulo "damage" del plano en el fb de firmware
  * (screen_base) y amplia [*y0, *y1) con las filas tocadas.  Con hsi_lock.
  */
-static void ofdrm_blit_damage(struct ofdrm_device *odev,
-			      struct drm_plane_state *plane_state,
-			      const struct drm_rect *damage, int *y0, int *y1)
+static void ofdrm_blit_band(struct ofdrm_device *odev,
+			    struct drm_plane_state *plane_state,
+			    const struct drm_rect *damage, int *y0, int *y1)
 {
 	struct drm_shadow_plane_state *shadow_plane_state =
 		to_drm_shadow_plane_state(plane_state);
@@ -1977,6 +1988,20 @@ static void ofdrm_blit_damage(struct ofdrm_device *odev,
 		*y0 = dst_clip.y1;
 	if (dst_clip.y2 > *y1)
 		*y1 = dst_clip.y2;
+}
+
+/* Lo mismo, de a OFDRM_BLIT_ROWS filas y cediendo la CPU entre medio. */
+static void ofdrm_blit_damage(struct ofdrm_device *odev,
+			      struct drm_plane_state *plane_state,
+			      const struct drm_rect *damage, int *y0, int *y1)
+{
+	struct drm_rect band = *damage;
+
+	for (band.y1 = damage->y1; band.y1 < damage->y2; band.y1 = band.y2) {
+		band.y2 = min(band.y1 + OFDRM_BLIT_ROWS, damage->y2);
+		ofdrm_blit_band(odev, plane_state, &band, y0, y1);
+		cond_resched();
+	}
 }
 
 /*
@@ -2218,6 +2243,8 @@ static void ofdrm_primary_plane_helper_atomic_disable(struct drm_plane *plane,
 	for (i = 0; i < lines; ++i) {
 		iosys_map_memset(&dst, 0, 0, linepixels * dst_format->cpp[0]);
 		iosys_map_incr(&dst, dst_pitch);
+		if (i % OFDRM_BLIT_ROWS == OFDRM_BLIT_ROWS - 1)
+			cond_resched();
 	}
 	/*
 	 * Esas filas ya no tienen la imagen de ninguna fuente (las de la
@@ -3610,16 +3637,22 @@ static void ofdrm_encoder_helper_atomic_mode_set(struct drm_encoder *encoder,
 #define HSI_9450_WIN_A_ON	1	/* 0x11d [1, on] */
 #define HSI_9450_WIN_B_ON	0x29	/* 0x11d [0x29, on]: PiP; encendido pinta negro */
 
-/* Pone en cero (transparente) las filas [0, rows) de las dos zonas del OSD. */
+/*
+ * Pone en cero (transparente) las filas [0, rows) de las dos zonas del OSD.
+ * Son ~16 MB: los lleva el eLo DMA desde un bloque en cero y la CPU duerme
+ * mientras tanto; sin DMA (o si falla) sigue la CPU de a OFDRM_CPU_CHUNK.
+ */
 static void ofdrm_osd_clear(struct ofdrm_device *odev, struct ofdrm_source *src,
 			    unsigned int rows)
 {
 	unsigned int os = osd_stride ? osd_stride : odev->pitch;
 	unsigned int zone;
+	bool dma;
 
 	if (!src->osd || !odev->fpga_ctrl)
 		return;
 	mutex_lock(&odev->hsi_lock);
+	dma = odev->zero && odev->scanout_chan && odev->osd_bus[src->index];
 	for (zone = 0; zone < 2; zone++) {
 		u32 a = (u32)osd_base + zone * OFDRM_OSD_FLIP_ROWS * os;
 		u32 end = a + rows * os;
@@ -3627,9 +3660,20 @@ static void ofdrm_osd_clear(struct ofdrm_device *odev, struct ofdrm_source *src,
 		while (a < end) {
 			u32 chunk = min(end, (a & ~0x7fffffu) + 0x800000) - a;
 
+			chunk = min_t(u32, chunk, dma ? OFDRM_ZERO_SIZE : OFDRM_CPU_CHUNK);
 			ofdrm_set_hsi_page(odev, src, a);
-			memset_io(src->osd + (a & 0x7ffffc), 0, chunk);
+			if (dma && ofdrm_dma_copy(odev, odev->zero_dma,
+						  odev->osd_bus[src->index] + (a & 0x7ffffc),
+						  chunk)) {
+				pr_warn_ratelimited("borrado del OSD por DMA fallo; sigo por la CPU\n");
+				dma = false;
+				continue;	/* esta misma parte, por la CPU */
+			}
+			if (!dma)
+				memset_io(src->osd + (a & 0x7ffffc), 0, chunk);
 			a += chunk;
+			/* también con DMA: si ya terminó, esperarlo no cede la CPU */
+			cond_resched();
 		}
 	}
 	ofdrm_restore_hsi_page(odev, src);
@@ -4533,6 +4577,9 @@ static struct ofdrm_device *ofdrm_device_create(struct drm_driver *drv,
 							    &odev->staging_dma, GFP_KERNEL);
 			if (odev->staging)
 				iosys_map_set_vaddr(&odev->screen_base, odev->staging);
+			/* dmam_alloc_coherent() la da en cero; sin ella borra la CPU */
+			odev->zero = dmam_alloc_coherent(&pdev->dev, OFDRM_ZERO_SIZE,
+							 &odev->zero_dma, GFP_KERNEL);
 		}
 	}
 
