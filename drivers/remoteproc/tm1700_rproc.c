@@ -60,6 +60,19 @@ static int hwtype = 21;		/* kChurchill (HDX 7000) */
 module_param(hwtype, int, 0444);
 MODULE_PARM_DESC(hwtype, "hardware type written in ppc_info (21 = HDX 7000)");
 
+/*
+ * The most Mica pods that the CLink2 chain may have.  With more, the firmware
+ * closes the audio of ALL of them, blinks their LEDs and sends
+ * CLINK_CONFIG_ERROR error=1 (kConfigErrNumMica).  Its limit is data: the
+ * "clink2MaxMicas" entry of the capabilities of each model (sysCapsData.c),
+ * 2 in the only table that has that value, against 3 and 4 in others.
+ * The echo canceller takes 15 inputs (pEC->nIn <= 15): 4 pods (3 each) and
+ * the 2 of the camera fit, 5 do not.
+ */
+static int max_mics;
+module_param(max_mics, int, 0444);
+MODULE_PARM_DESC(max_mics, "most microphone pods on the chain: 0 = the factory limit (2 on the HDX 7000), 3 or 4");
+
 static bool auto_boot = true;
 module_param(auto_boot, bool, 0444);
 MODULE_PARM_DESC(auto_boot, "boot the TriMedia as soon as its firmware is available");
@@ -373,6 +386,44 @@ static struct tm_cfg *tm_cfg_find(struct tm1700 *tm, const char *name, int inst)
 	return NULL;
 }
 
+/* a0.image 3.0.2.1-17007: its size, where it is linked and its table of 2 */
+#define TM_A0_SIZE		3477416
+#define TM_A0_BASE		0xb8000000u
+#define TM_A0_MICAS_NAME	0x2926e9	/* "clink2MaxMicas" */
+#define TM_A0_MICAS_ENTRY	0x34ef9c	/* sysCapsT { name, val, instance, fmt } */
+#define TM_A0_MICAS		2
+#define TM_MAX_MICS		4
+
+/*
+ * Write max_mics over the limit of the copy in the SDRAM, with the DSP
+ * stopped: the file stays as the factory made it.  Anything that is not
+ * exactly the entry that we know leaves the factory limit.
+ */
+static int tm_patch_max_mics(struct tm1700 *tm, const struct firmware *fw)
+{
+	static const char name[] = "clink2MaxMicas";
+	struct device *dev = &tm->pdev->dev;
+	const u8 *e = fw->data + TM_A0_MICAS_ENTRY;
+	__le32 val = cpu_to_le32(max_mics);
+
+	if (!max_mics)
+		return 0;
+	if (max_mics <= TM_A0_MICAS || max_mics > TM_MAX_MICS) {
+		dev_warn(dev, "max_mics=%d is not 3 or 4: the factory limit stays\n", max_mics);
+		return 0;
+	}
+	if (fw->size != TM_A0_SIZE ||
+	    memcmp(fw->data + TM_A0_MICAS_NAME, name, sizeof(name)) ||
+	    get_unaligned_le32(e) != TM_A0_BASE + TM_A0_MICAS_NAME ||
+	    get_unaligned_le32(e + 4) != TM_A0_MICAS ||
+	    get_unaligned_le32(e + 8) != 0) {
+		dev_warn(dev, "max_mics: unknown firmware, the factory limit stays\n");
+		return 0;
+	}
+	dev_info(dev, "up to %d microphone pods (factory: %d)\n", max_mics, TM_A0_MICAS);
+	return tm_copy_to_sdram(tm, TM_A0_MICAS_ENTRY + 4, &val, sizeof(val));
+}
+
 static int tm1700_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct tm1700 *tm = rproc->priv;
@@ -392,6 +443,8 @@ static int tm1700_load(struct rproc *rproc, const struct firmware *fw)
 	ret = tm_copy_to_sdram(tm, 0, fw->data, fw->size);
 	if (!ret)
 		ret = tm_copy_to_sdram(tm, fw->size, NULL, TM_SDRAM_SIZE - fw->size);
+	if (!ret)
+		ret = tm_patch_max_mics(tm, fw);
 	if (ret)
 		return ret;
 
