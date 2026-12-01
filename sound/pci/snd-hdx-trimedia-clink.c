@@ -141,6 +141,7 @@ struct hdx_tm_clink {
 	 */
 	struct mutex dev_lock;
 	char devices[16 * 30 + 1];
+	u32 config_error;	/* eConfigError (sysfs "clink_error"), 0 = none */
 };
 
 /* -------------------------------------------------------------------- */
@@ -713,6 +714,21 @@ static ssize_t clink_devices_show(struct device *dev, struct device_attribute *a
 static DEVICE_ATTR_RO(clink_devices);
 
 /*
+ * /sys/class/hdx_tm/hdx_tm_callN/clink_error: the eConfigError of the chain
+ * now, for a daemon that starts after the event: 0 none, 1 too many Mica
+ * pods, 2 Onyx, 3 codecs, 4 Serendipity, 5 devices, 6 topology, 7 cabling.
+ * With an error the DSP closes the audio of all the pods.
+ */
+static ssize_t clink_error_show(struct device *dev, struct device_attribute *attr,
+				char *buf)
+{
+	struct hdx_tm_clink *c = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(c->config_error));
+}
+static DEVICE_ATTR_RO(clink_error);
+
+/*
  * hdx_tm_clink_event - the handler of the binary CallCallbacks cookie
  *
  * Decodes the struct of each funcIndex the way the unpack* of
@@ -792,6 +808,8 @@ static void hdx_tm_clink_event(void *priv, u32 func, const void *args,
 	case CLINK_EV_INVALID_CONFIG_CLEAR:
 		if (len < 4)
 			break;
+		WRITE_ONCE(c->config_error,
+			   func == CLINK_EV_INVALID_CONFIG ? clink_w(a, 0) : 0);
 		tm1700_emit_event(chip->tm, "CLINK_CONFIG_ERROR",
 				  "error=%u cleared=%d", clink_w(a, 0),
 				  func == CLINK_EV_INVALID_CONFIG_CLEAR);
@@ -1128,6 +1146,8 @@ int hdx_tm_clink_probe(struct hdx_tm *chip, struct device *dev)
 	}
 	if (device_create_file(c->node, &dev_attr_clink_devices))
 		dev_warn(dev, "no clink_devices in sysfs\n");
+	if (device_create_file(c->node, &dev_attr_clink_error))
+		dev_warn(dev, "no clink_error in sysfs\n");
 	return 0;
 err_cdev:
 	cdev_del(&c->cdev);
@@ -1152,6 +1172,7 @@ void hdx_tm_clink_remove(struct hdx_tm *chip)
 	 */
 	cls = chip->tm_class;
 	if (cls && c->node) {
+		device_remove_file(c->node, &dev_attr_clink_error);
 		device_remove_file(c->node, &dev_attr_clink_devices);
 		device_destroy(cls, c->devt);
 	}
