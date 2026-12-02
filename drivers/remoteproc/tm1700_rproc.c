@@ -81,6 +81,27 @@ static unsigned int poll_ms = 4;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "period of the polling of the IPC rings, in ms");
 
+/*
+ * The adaptive polling (see tm_poll_delay()): the rings are looked at every
+ * poll_ms only while something is expected.  0 is the fixed period of before.
+ * Off until it is measured on the machine that the unsolicited requests of
+ * the DSP that are answered with the time of the host (the clock query,
+ * eAudManAudSubSysTimeDiff) do not come in the middle of the sleeps: an
+ * answer that is late moves the sysClock of the DSP by that much.  It can be
+ * switched while running.
+ */
+static bool poll_adapt;
+module_param(poll_adapt, bool, 0644);
+MODULE_PARM_DESC(poll_adapt, "poll the rings only when a message is expected (0: every poll_ms, always)");
+
+static unsigned int poll_guard = 1;
+module_param(poll_guard, uint, 0644);
+MODULE_PARM_DESC(poll_guard, "adaptive polling: polls before the earliest expected audio block (0: none)");
+
+static unsigned int poll_idle_ms = 20;
+module_param(poll_idle_ms, uint, 0644);
+MODULE_PARM_DESC(poll_idle_ms, "adaptive polling: period with no audio flowing and nothing asked, in ms");
+
 static unsigned int rpc_timeout_ms = 2000;
 module_param(rpc_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(rpc_timeout_ms, "how long to wait for the answer of an RPC");
@@ -186,6 +207,10 @@ struct tm_ff_file {
 	size_t pos;
 };
 
+#define TM_PA_GAPS		8	/* audio blocks that the adaptive polling remembers */
+#define TM_PA_HOLD_MS		500	/* fast polling after an RPC or a request of the DSP */
+#define TM_PA_LOST_MS		100	/* without audio blocks for this long: none flows */
+
 struct tm1700 {
 	struct pci_dev *pdev;
 	struct rproc *rproc;
@@ -219,6 +244,13 @@ struct tm1700 {
 	bool running;
 	struct workqueue_struct *wq;
 	struct delayed_work poll;
+	/* the adaptive polling (the poll work only, but pa_fast_until) */
+	unsigned long pa_last;		/* the poll that found the last audio blocks */
+	unsigned long pa_fast_until;	/* every poll_ms until then */
+	u8 pa_gap[TM_PA_GAPS];		/* the last distances between those polls, in jiffies */
+	u8 pa_n, pa_i;
+	bool pa_have;
+	u64 polls, polls_data;
 	struct work_struct bringup;
 	wait_queue_head_t rings_wait;
 
@@ -755,6 +787,18 @@ static int tm_send_ctl(struct tm1700 *tm, const char *msg)
 /* -------------------------------------------------------------------- */
 /* the RPC                                                               */
 
+/*
+ * Something is expected from the DSP soon (the answer of an RPC, the next
+ * request of a conversation it started, the first audio block of a stream
+ * just opened): poll every poll_ms for a while, starting now.
+ */
+static void tm_poll_fast(struct tm1700 *tm, bool now)
+{
+	WRITE_ONCE(tm->pa_fast_until, jiffies + msecs_to_jiffies(TM_PA_HOLD_MS));
+	if (now && poll_adapt && tm->running)
+		mod_delayed_work(tm->wq, &tm->poll, max(1UL, msecs_to_jiffies(poll_ms)));
+}
+
 static u32 tm_tag(struct tm1700 *tm)
 {
 	unsigned long flags;
@@ -812,6 +856,8 @@ static int tm_vcall(struct tm1700 *tm, int prio, u32 handle, const char *func,
 	}
 
 	ret = tm_send_ctl(tm, msg);
+	if (!ret)
+		tm_poll_fast(tm, wait);
 	if (ret || !wait)
 		goto unlink;
 
@@ -1346,6 +1392,8 @@ static void tm_rx_ctl_msg(struct tm1700 *tm, char *msg, size_t len)
 	if (!strcmp(func, "ProxyReturnBuf"))
 		return;			/* mode 2 only; nothing to free in mode 1 */
 
+	/* a request that waits for our answer: the next one comes right after it */
+	tm_poll_fast(tm, false);
 	if (!strcmp(func, "SendCmd") && handle == tm->remmsg_cookie)
 		tm_serve_sendcmd(tm, msg + pos, res, sizeof(res));
 	else if (!strcmp(func, "SendRsp") && handle == tm->remmsg_cookie)
@@ -1492,6 +1540,7 @@ static void tm_ff_msg(struct tm1700 *tm, const u8 *m, u32 len)
 
 	if (len < 12)
 		return;
+	tm_poll_fast(tm, false);	/* a file is read in many requests, one after the other */
 	op = get_unaligned_le32(m);
 	h = len >= 16 ? get_unaligned_le32(m + 12) : 0;
 	if ((op == FF_READ || op == FF_WRITE || op == FF_CLOSE) && h >= 1 && h <= FF_FILES &&
@@ -1580,19 +1629,85 @@ static void tm_rx_full(struct tm1700 *tm)
 	}
 }
 
+/*
+ * When to look at the rings again.  The DSP -> host doorbell is not wired
+ * up, so the rings are polled; every poll_ms (a tick) that was 250 wakeups
+ * of the worker a second, nearly all of them for nothing.  What the DSP
+ * sends on its own account, all the time, are the audio blocks of the open
+ * capture streams (Input: one burst every 20 ms); everything else is either
+ * an answer to something we asked or a conversation that it starts (the
+ * configuration, the files of the flash) and events with no hurry.  So:
+ *
+ *  - fast (every poll_ms, as before): until the rings are found, while an
+ *    RPC waits for its answer, and TM_PA_HOLD_MS after an RPC, a request of
+ *    the DSP or a file request (the first blocks of a stream that was just
+ *    opened are found as early as before);
+ *  - audio flowing: after the poll that found blocks, sleep until the
+ *    earliest tick where the next ones may be found (the shortest of the
+ *    last TM_PA_GAPS distances between such polls) less poll_guard polls,
+ *    then every poll_ms until they come.  A block is found at the same tick
+ *    as with the fixed period unless the distance shrinks by more than
+ *    poll_guard ticks at once; a late poll gives a long distance and then a
+ *    short one, which only makes it poll more;
+ *  - nothing flowing (TM_PA_LOST_MS without blocks): every poll_idle_ms;
+ *    only unsolicited events and the printf of the DSP wait for that.
+ */
+static unsigned long tm_poll_delay(struct tm1700 *tm, bool got_data)
+{
+	unsigned long fast = max(1UL, msecs_to_jiffies(poll_ms)), now = jiffies, d;
+	unsigned int i, min_gap = 255;
+	unsigned long flags;
+	bool pending;
+
+	if (got_data) {
+		if (tm->pa_have) {
+			d = now - tm->pa_last;
+			tm->pa_gap[tm->pa_i] = min(d, 255UL);
+			tm->pa_i = (tm->pa_i + 1) % TM_PA_GAPS;
+			if (tm->pa_n < TM_PA_GAPS)
+				tm->pa_n++;
+		}
+		tm->pa_last = now;
+		tm->pa_have = true;
+		tm->polls_data++;
+	} else if (tm->pa_have && time_after(now, tm->pa_last + msecs_to_jiffies(TM_PA_LOST_MS))) {
+		tm->pa_have = false;	/* the streams were closed: learn again with the next */
+		tm->pa_n = 0;
+		tm->pa_i = 0;
+	}
+	if (!poll_adapt || !tm->tctl)
+		return fast;
+	spin_lock_irqsave(&tm->lock, flags);
+	pending = !list_empty(&tm->pending);
+	spin_unlock_irqrestore(&tm->lock, flags);
+	if (pending || time_before(now, READ_ONCE(tm->pa_fast_until)))
+		return fast;
+	if (!tm->pa_have)
+		return max(fast, msecs_to_jiffies(poll_idle_ms));
+	if (!got_data || tm->pa_n < TM_PA_GAPS)
+		return fast;		/* the blocks are due, or the rhythm is not known yet */
+	for (i = 0; i < TM_PA_GAPS; i++)
+		min_gap = min_t(unsigned int, min_gap, tm->pa_gap[i]);
+	d = (unsigned long)poll_guard * fast;
+	return min_gap > d + fast ? min_gap - d : fast;
+}
+
 /* The DSP -> host doorbell (message unit) is not wired up: poll. */
 static void tm_poll(struct work_struct *w)
 {
 	struct tm1700 *tm = container_of(to_delayed_work(w), struct tm1700, poll);
+	u64 data;
 
 	if (!tm->running)
 		return;
+	data = tm->data_rx;
+	tm->polls++;
 	tm_drain_printf(tm);
 	tm_find_rings(tm);
 	tm_rx_ctl(tm);
 	tm_rx_data(tm);
 	tm_rx_full(tm);
-	queue_delayed_work(tm->wq, &tm->poll, max(1UL, msecs_to_jiffies(poll_ms)));
+	queue_delayed_work(tm->wq, &tm->poll, tm_poll_delay(tm, tm->data_rx != data));
 }
 
 /* -------------------------------------------------------------------- */
@@ -1656,9 +1771,9 @@ static int tm_ipc_show(struct seq_file *s, void *unused)
 	struct tm1700 *tm = s->private;
 	unsigned int i, head;
 
-	seq_printf(s, "# running=%d rings=%d ctl tx=%llu rx=%llu data tx=%llu rx=%llu remmsg=%x\n",
+	seq_printf(s, "# running=%d rings=%d ctl tx=%llu rx=%llu data tx=%llu rx=%llu remmsg=%x polls=%llu polls_data=%llu\n",
 		   tm->running, !!tm->tctl, tm->msgs_tx, tm->msgs_rx, tm->data_tx, tm->data_rx,
-		   tm->remmsg_handle);
+		   tm->remmsg_handle, tm->polls, tm->polls_data);
 	head = READ_ONCE(tm->log_head);
 	for (i = head > LOG_LINES ? head - LOG_LINES : 0; i < head; i++) {
 		struct tm_log *l = &tm->log[i % LOG_LINES];
