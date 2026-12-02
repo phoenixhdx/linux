@@ -69,9 +69,9 @@ MODULE_PARM_DESC(hwtype, "hardware type written in ppc_info (21 = HDX 7000)");
  * The echo canceller takes 15 inputs (pEC->nIn <= 15): 4 pods (3 each) and
  * the 2 of the camera fit, 5 do not.
  */
-static int max_mics;
+static int max_mics = 3;	/* 3 measured on the HDX 7000 (2026-12-01); 4 untested */
 module_param(max_mics, int, 0444);
-MODULE_PARM_DESC(max_mics, "most microphone pods on the chain: 0 = the factory limit (2 on the HDX 7000), 3 or 4");
+MODULE_PARM_DESC(max_mics, "most microphone pods on the chain: 0 = the factory limit (2 on the HDX 7000), 3 (default) or 4");
 
 static bool auto_boot = true;
 module_param(auto_boot, bool, 0444);
