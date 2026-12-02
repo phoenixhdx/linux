@@ -35,6 +35,22 @@ static unsigned int poll_ms;
 module_param(poll_ms, uint, 0444);
 MODULE_PARM_DESC(poll_ms, "polling period in ms (default: 20 with an IRQ, 4 without)");
 
+/*
+ * El sondeo en reposo.  Sin la INTA el temporizador corre cada 4 ms (un tick)
+ * por enlace, haya tráfico o no.  Si el DaVinci no mandó nada en idle_after_ms
+ * (y la cola de envío no está frenada) se mira cada idle_poll_ms, el ritmo del
+ * respaldo cuando la INTA llega.  La primera trama que aparece vuelve al ritmo
+ * rápido: sólo esa espera hasta idle_poll_ms.  El envío hacia el DaVinci no
+ * depende de este temporizador (su aviso es el doorbell).
+ */
+static unsigned int idle_poll_ms = 20;
+module_param(idle_poll_ms, uint, 0644);
+MODULE_PARM_DESC(idle_poll_ms, "con el DaVinci callado, cada cuánto se mira su anillo, en ms (0: siempre al ritmo de poll_ms, como antes)");
+
+static unsigned int idle_after_ms = 200;
+module_param(idle_after_ms, uint, 0644);
+MODULE_PARM_DESC(idle_after_ms, "cuánto tiene que estar callado el DaVinci para pasar a idle_poll_ms, en ms");
+
 #define HP_VERSION	1
 #define HP_NSLOTS	256
 #define HP_SLOT_SIZE	2048
@@ -83,6 +99,8 @@ struct hdxpci {
 	u32 h2d_prod;
 	u32 d2h_cons;
 	bool irq;
+	bool slow;			/* el temporizador está en idle_poll_ms */
+	unsigned long active;		/* jiffies de la última vez que hubo algo */
 };
 
 static u32 hb_rd(struct hdxpci *hp, unsigned int off)
@@ -130,6 +148,16 @@ static void hdxpci_tx_wake(struct hdxpci *hp)
 	}
 }
 
+/* La cola se frena: el que la suelta es el temporizador, que no espere el ritmo lento */
+static void hdxpci_stop_queue(struct hdxpci *hp)
+{
+	netif_stop_queue(hp->ndev);
+	if (READ_ONCE(hp->slow)) {
+		WRITE_ONCE(hp->slow, false);
+		mod_timer(&hp->timer, jiffies + 1);
+	}
+}
+
 static netdev_tx_t hdxpci_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
 	struct hdxpci *hp = netdev_priv(ndev);
@@ -142,7 +170,7 @@ static netdev_tx_t hdxpci_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_OK;
 	}
 	if (!hdxpci_h2d_room(hp)) {
-		netif_stop_queue(ndev);
+		hdxpci_stop_queue(hp);
 		return NETDEV_TX_BUSY;
 	}
 
@@ -157,7 +185,7 @@ static netdev_tx_t hdxpci_xmit(struct sk_buff *skb, struct net_device *ndev)
 	ndev->stats.tx_bytes += len;
 
 	if (!hdxpci_h2d_room(hp)) {
-		netif_stop_queue(ndev);
+		hdxpci_stop_queue(hp);
 		dmc_wr(hp, DMC_H2D_STOP, 1);
 		/* flush the flag: the DaVinci either sees it or has consumed */
 		ioread32(hp->l->link + DMC_H2D_STOP);
@@ -245,11 +273,25 @@ static void hdxpci_timer(struct timer_list *t)
 {
 	struct hdxpci *hp = from_timer(hp, t, timer);
 
+	unsigned long period = hp->period;
+	unsigned long idle = msecs_to_jiffies(READ_ONCE(idle_poll_ms));
+	bool stopped = netif_queue_stopped(hp->ndev);
+	bool slow;
+
 	hdxpci_check_link(hp);
-	if (hdxpci_rx_pending(hp) ||
-	    (netif_queue_stopped(hp->ndev) && hdxpci_h2d_room(hp)))
+	if (hdxpci_rx_pending(hp)) {
+		hp->active = jiffies;
 		napi_schedule(&hp->napi);
-	mod_timer(&hp->timer, jiffies + hp->period);
+	} else if (stopped && hdxpci_h2d_room(hp)) {
+		napi_schedule(&hp->napi);
+	}
+	slow = idle > period && !stopped &&
+	       time_after(jiffies, hp->active + msecs_to_jiffies(READ_ONCE(idle_after_ms)));
+	WRITE_ONCE(hp->slow, slow);
+	/* la cola pudo frenarse entre la cuenta y la marca: ver hdxpci_stop_queue() */
+	if (slow && !netif_queue_stopped(hp->ndev))
+		period = idle;
+	mod_timer(&hp->timer, jiffies + period);
 }
 
 static int hdxpci_open(struct net_device *ndev)
@@ -265,6 +307,8 @@ static int hdxpci_open(struct net_device *ndev)
 	hdxpci_doorbell(hp);
 	hdxpci_check_link(hp);
 	netif_start_queue(ndev);
+	hp->active = jiffies;
+	hp->slow = false;
 	mod_timer(&hp->timer, jiffies + 1);
 	return 0;
 }
@@ -274,6 +318,7 @@ static int hdxpci_stop(struct net_device *ndev)
 	struct hdxpci *hp = netdev_priv(ndev);
 
 	timer_delete_sync(&hp->timer);
+	hp->slow = false;		/* nadie lo vuelve a armar */
 	netif_stop_queue(ndev);
 	dmc_wr(hp, DMC_HOST_UP, 0);
 	dmc_wr(hp, DMC_H2D_STOP, 0);
