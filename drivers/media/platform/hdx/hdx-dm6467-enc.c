@@ -75,6 +75,7 @@
 #define COOKIE_UNPACK1		(COOKIE_BASE + 0xfd)	/* the output of H26xEncoder[206] */
 
 #define POOL_PAGE		4096
+#define POOL_SEGS		2	/* the pieces of the host pool */
 #define NDBUF			64	/* one per slot of the DaVinci's data ring */
 #define AU_MAX			(4 << 20)
 /*
@@ -167,6 +168,21 @@ static bool rebranch = true;
 module_param(rebranch, bool, 0644);
 MODULE_PARM_DESC(rebranch, "change an encoder (size, profile, alone <-> split with the same source) by taking apart only its branch, the capture stays (no reset)");
 
+/*
+ * The order of the modules of an encoder branch in their task (funcOrder of
+ * SetWorkTask).  armavc's ChanWorkTask runs, at each event, the work function
+ * of every channel of the task once, in the order of its list; a buffer passed
+ * to a channel of the same task is only queued (no event).  With funcOrder 0
+ * for all, the list is the order of the SetWorkTask calls (encoder, ImageProc,
+ * VideoChannel): each picture went one stage per picture of the capture, two
+ * pictures (67 ms at 30 Hz) waiting in VideoChannel[x00] and ImageProc[x01]
+ * ("queued:1" in channel dump).  1/2/3 puts them in the order of the data.
+ * Measured 2026-11-24 (720p30, DM6467 #1): VPIF -> V4L2 129 -> 66 ms.
+ */
+static bool task_order = true;
+module_param(task_order, bool, 0644);
+MODULE_PARM_DESC(task_order, "the modules of an encoder branch in the order of the data in their task (else 2 pictures more of latency); for new chains");
+
 static unsigned int rpc_timeout_ms = 20000;
 module_param(rpc_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(rpc_timeout_ms, "how long an answer of armavc is waited for");
@@ -238,16 +254,27 @@ struct enc_chip {
 	u32 tagbase;
 	atomic_t tagseq;
 	bool broken;			/* an RPC was not answered */
+	bool self_reset;		/* chip_reboot() is resetting it */
+	bool ext_reset;			/* reset by somebody else (dm6467_rproc's safe reset) */
 	bool building;			/* a chain is being built: each RPC to the log */
 	u32 dbuf_owner;			/* the encoder the dbufs were asked for */
 
-	/* the host pool (ProxyAllocMem): its pieces, the pages numbered across them */
+	/*
+	 * The host pool (ProxyAllocMem): its pieces, the pages numbered across
+	 * them.  They come when they are needed (enc_pool_up()): the first one
+	 * with the first chain of the chip, the second one with its second
+	 * encoder or when the first one is filling up.
+	 */
 	struct {
 		u8 *va;
 		u32 phys, pages, first;
-	} seg[2];
-	unsigned int nseg;
-	u32 pool_pages;
+	} seg[POOL_SEGS];
+	unsigned int nseg;		/* grows, under lock (read with acquire) */
+	u32 pool_pages;			/* the pages of the pieces that are there */
+	u32 pool_max;			/* the pages of all of them: pg_len, pg_busy */
+	struct mutex pool_lock;		/* enc_pool_up() */
+	struct work_struct pool_work;	/* the second piece, the pool filling up */
+	unsigned long pool_t;		/* jiffies of the last time it was asked for */
 	u32 discard;			/* phys of the discard block (start of piece 0) */
 	unsigned long discards;		/* ProxyAllocMem answered with it */
 	u16 *pg_len;			/* the length in pages of a block that starts */
@@ -369,6 +396,37 @@ static void chip_post(struct enc_chip *c, const char *fmt, ...)
 	dm6467_rproc_send(c->dm, m);
 }
 
+/*
+ * The streams that come from c get an error (vb2_queue_error: POLLERR,
+ * DQBUF -EIO): the user (hdx-rtsp) stops and starts again, and the next
+ * STREAMON builds a new chain on a chip that is up again, IDR first.
+ */
+static void chip_error_streams(struct enc_chip *c)
+{
+	unsigned int i;
+
+	for (i = 0; i < ENC_MAX_NODES; i++) {
+		struct enc_node *n = READ_ONCE(enc_nodes[i]);
+
+		if (n && READ_ONCE(n->streaming) &&
+		    (READ_ONCE(n->chip) == c || READ_ONCE(n->mode) == MODE_SPLIT)) {
+			pr_info(DRV_NAME ": %s: the DM6467 #%d is gone: stream error\n",
+				video_device_node_name(&n->vdev), c->idx);
+			vb2_queue_error(&n->queue);
+		}
+	}
+}
+
+/* armavc does not answer: dm6467_rproc's health says so (doc 33 section 11) */
+static void chip_dead(struct enc_chip *c, const char *func)
+{
+	char why[64];
+
+	snprintf(why, sizeof(why), "enc: armavc does not answer (%s)", func);
+	dm6467_rproc_fault(c->dm, why);
+	chip_error_streams(c);
+}
+
 /* A call to a module of armavc: 0 and its answer in out, or an error */
 static int chip_rpc(struct enc_chip *c, const char *func, u32 h, char *out, size_t outlen,
 		    const char *fmt, ...)
@@ -415,6 +473,7 @@ static int chip_rpc(struct enc_chip *c, const char *func, u32 h, char *out, size
 		pr_err(DRV_NAME ": DM6467 #%d: %s %x: no answer (%d): armavc hung?\n",
 		       c->idx, func, h, ret);
 		c->broken = true;
+		chip_dead(c, func);
 	}
 	kfree(m);
 	return ret;
@@ -523,12 +582,22 @@ static void mod_free(struct enc_chip *c, int *err, u32 h)
  */
 #define DISCARD_PAGES		32	/* 128 KiB; the encoder asks 76224 bytes */
 
+/*
+ * What the pieces are sized for.  An encoder has at most proxy_bufs (16)
+ * buffers of 76224 bytes (19 pages) in flight: 304 pages, and 608 for the
+ * two encoders of a chip, plus the discard block.  The first piece (512
+ * pages) holds one encoder, the two pieces (768) hold two.  The most seen
+ * is 323 pages (a conference with the PPC at 100 %, doc 40 §7b).
+ */
+#define POOL_GROW_NUM		3	/* the second piece from 3/4 of the first */
+#define POOL_GROW_DEN		4
+
 /* the global page of a host address (-1: not in the pool) */
 static int pool_page(struct enc_chip *c, u32 phys)
 {
-	unsigned int k;
+	unsigned int k, nseg = smp_load_acquire(&c->nseg);
 
-	for (k = 0; k < c->nseg; k++)
+	for (k = 0; k < nseg; k++)
 		if (phys >= c->seg[k].phys &&
 		    phys - c->seg[k].phys < c->seg[k].pages * POOL_PAGE)
 			return c->seg[k].first + (phys - c->seg[k].phys) / POOL_PAGE;
@@ -538,9 +607,9 @@ static int pool_page(struct enc_chip *c, u32 phys)
 /* the kernel address of [phys, phys + len) if it is all in one piece */
 static u8 *pool_va(struct enc_chip *c, u32 phys, u32 len)
 {
-	unsigned int k;
+	unsigned int k, nseg = smp_load_acquire(&c->nseg);
 
-	for (k = 0; k < c->nseg; k++)
+	for (k = 0; k < nseg; k++)
 		if (phys >= c->seg[k].phys &&
 		    (u64)phys - c->seg[k].phys + len <= (u64)c->seg[k].pages * POOL_PAGE)
 			return c->seg[k].va + (phys - c->seg[k].phys);
@@ -583,6 +652,69 @@ static void pool_free(struct enc_chip *c, u32 phys)
 	c->pg_len[i] = 0;
 }
 
+/*
+ * The pieces of the pool that @pieces asks for, and whatever piece is
+ * already there (a chain from before this load of the module).  The pages
+ * of a new piece are added to a running pool.  Sleeps.
+ *
+ * Return: 0 if there is a pool at all: a chip that did not get its second
+ * piece works with the first one, and says so.
+ */
+static int enc_pool_up(struct enc_chip *c, unsigned int pieces)
+{
+	unsigned int k;
+	int ret = 0;
+
+	mutex_lock(&c->pool_lock);
+	for (k = c->nseg; k < POOL_SEGS; k++) {
+		size_t size = 0;
+		u32 phys = 0;
+		u8 *va;
+
+		if (k < pieces) {
+			ret = dm6467_rproc_rxpool_alloc(c->dm, k);
+			if (ret)
+				break;
+		}
+		va = dm6467_rproc_rxpool_seg(c->dm, k, &phys, &size);
+		if (!va || size < POOL_PAGE || c->pool_pages + size / POOL_PAGE > c->pool_max)
+			break;
+		spin_lock(&c->lock);
+		c->seg[k].va = va;
+		c->seg[k].phys = phys;
+		c->seg[k].pages = size / POOL_PAGE;
+		c->seg[k].first = c->pool_pages;
+		if (!k)
+			c->discard = phys;
+		c->pool_pages += size / POOL_PAGE;
+		smp_store_release(&c->nseg, k + 1);
+		spin_unlock(&c->lock);
+		pr_info(DRV_NAME ": DM6467 #%d: piece %u of the pool, %zu KiB (%u KiB in all)\n",
+			c->idx, k, size / SZ_1K, c->pool_pages * (POOL_PAGE / 1024));
+	}
+	k = c->nseg;
+	mutex_unlock(&c->pool_lock);
+	return k ? 0 : ret ?: -ENOMEM;
+}
+
+static void enc_pool_work(struct work_struct *w)
+{
+	enc_pool_up(container_of(w, struct enc_chip, pool_work), POOL_SEGS);
+}
+
+/* Under c->lock: the first piece is filling up, or was not enough */
+static void enc_pool_check(struct enc_chip *c, bool full)
+{
+	if (c->nseg >= POOL_SEGS || !dm6467_rproc_rxpool_size(c->dm, c->nseg))
+		return;
+	if (!full && (c->pg_used + DISCARD_PAGES) * POOL_GROW_DEN < c->pool_pages * POOL_GROW_NUM)
+		return;
+	if (c->pool_t && time_before(jiffies, c->pool_t + 5 * HZ))
+		return;
+	c->pool_t = jiffies;
+	queue_work(system_long_wq, &c->pool_work);
+}
+
 /* a block that the DaVinci fills: if it is not ours yet (a reuse), now it is */
 static void pool_claim(struct enc_chip *c, u32 phys, u32 len)
 {
@@ -599,8 +731,8 @@ static void pool_claim(struct enc_chip *c, u32 phys, u32 len)
 static void pool_reset(struct enc_chip *c)
 {
 	spin_lock(&c->lock);
-	memset(c->pg_busy, 0, c->pool_pages);
-	memset(c->pg_len, 0, c->pool_pages * sizeof(*c->pg_len));
+	memset(c->pg_busy, 0, c->pool_max);
+	memset(c->pg_len, 0, c->pool_max * sizeof(*c->pg_len));
 	memset(c->pg_busy, 1, DISCARD_PAGES);	/* never lent */
 	c->ndbuf = 0;
 	c->dbuf_i = 0;
@@ -1262,8 +1394,17 @@ static void chip_call(struct enc_chip *c, const char *m, u32 tag, unsigned int p
 
 		if (sscanf(m, "%*x %*u CALL %*s %*x %u", &size) != 1)
 			size = 0;
+		/*
+		 * No pool, no answer: 0 is the PPC's RAM.  Not expected: a chain is
+		 * built with its pool, and one from before gets it at enc_chip_init().
+		 */
+		if (!smp_load_acquire(&c->nseg)) {
+			pr_warn_ratelimited(DRV_NAME ": #%d: ProxyAllocMem with no pool\n", c->idx);
+			return;
+		}
 		spin_lock(&c->lock);
 		p = size ? pool_alloc(c, size) : 0;
+		enc_pool_check(c, !p);
 		if (!p) {
 			/* never 0 (the PPC's RAM at 0): the discard block */
 			p = c->discard;
@@ -1326,9 +1467,32 @@ static void chip_msg(void *priv, const char *m, size_t len)
 		chip_call(c, m, tag, prio, func, h);
 }
 
+/*
+ * dm6467_rproc resets the chip (its safe reset): our own chip_reboot(), or
+ * somebody else's (recovery, an administrator).  Then whatever ran on it is
+ * lost: its streams get an error and the next chain starts from nothing
+ * (chip_ext_reset()), without a second reset.  Called from the task doing
+ * the reset (maybe ours, holding enc_lock): no lock is taken here.
+ */
+static void chip_reset_cb(void *priv, bool up)
+{
+	struct enc_chip *c = priv;
+
+	if (READ_ONCE(c->self_reset))
+		return;
+	if (!up) {
+		pr_info(DRV_NAME ": DM6467 #%d: reset by dm6467_rproc\n", c->idx);
+		WRITE_ONCE(c->broken, true);
+		chip_error_streams(c);
+	} else {
+		WRITE_ONCE(c->ext_reset, true);
+	}
+}
+
 static const struct dm6467_client_ops enc_client_ops = {
 	.msg = chip_msg,
 	.data = chip_data,
+	.reset = chip_reset_cb,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1390,7 +1554,10 @@ static int chip_reboot(struct enc_chip *c)
 	int ret;
 
 	pr_info(DRV_NAME ": DM6467 #%d: reset and boot again (a new chain)\n", c->idx);
+	WRITE_ONCE(c->self_reset, true);
 	ret = dm6467_rproc_reboot(c->dm);
+	WRITE_ONCE(c->self_reset, false);
+	WRITE_ONCE(c->ext_reset, false);
 	chip_forget(c);
 	if (!ret)
 		ret = chip_wait_ipc(c, 60);
@@ -1398,6 +1565,28 @@ static int chip_reboot(struct enc_chip *c)
 		msleep(3000);	/* armavc a little after the rings */
 	c->broken = ret != 0;
 	return ret;
+}
+
+/*
+ * Reset by somebody else since we looked (chip_reset_cb()): nothing of ours
+ * is on it; once its IPC is up (and armavc a little after) it is clean, so
+ * the new chain needs no reset of its own.  Under enc_lock.
+ */
+static void chip_ext_reset(struct enc_chip *c)
+{
+	if (!READ_ONCE(c->ext_reset))
+		return;
+	WRITE_ONCE(c->ext_reset, false);
+	chip_forget(c);
+	if (!dm6467_rproc_ipc_up(c->dm)) {
+		if (chip_wait_ipc(c, 60)) {
+			c->broken = true;
+			return;
+		}
+		msleep(3000);	/* armavc a little after the rings */
+	}
+	pr_info(DRV_NAME ": DM6467 #%d: up again after a reset by dm6467_rproc: a new chain without a reset\n",
+		c->idx);
 }
 
 /* something of ours or of another client runs on it: it can do DMA */
@@ -1513,6 +1702,7 @@ static int chain_teardown(struct enc_chip *c)
 /* Something on the chip that the new chain cannot live with: take it apart or reset */
 static bool chip_dirty(struct enc_chip *c)
 {
+	chip_ext_reset(c);
 	if (teardown && c->built && !c->broken && !chain_teardown(c))
 		return dm6467_rproc_mods(c->dm) != c->mods_built;
 	return c->built || c->broken || dm6467_rproc_mods(c->dm) != c->mods_built;
@@ -1612,12 +1802,16 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 {
 	struct enc_slot *s = &c->slot[k];
 	unsigned int w = s->w, h = s->h, inst = k ? 200 : 100, ck = k ? 0x20 : 0x10;
-	const char *wt = "enc1 6 32768 1 1 0 0";	/* both in enc1: PLCMV is not reentrant */
+	/* all in enc1 (PLCMV is not reentrant), funcOrder o, 2o, 3o (task_order) */
+	int o = task_order ? 1 : 0;
 	char fnv[128], fbs[128];
 	int smode;
 
 	c->building = true;
 	s->cookie = k ? COOKIE_UNPACK1 : COOKIE_UNPACK0;
+	/* the second encoder may fill the two pieces; without the second one it still works */
+	if (k)
+		enc_pool_up(c, POOL_SEGS);
 	/* the split chain goes without VideoChannel[100] (§8.35: no decimation) */
 	if (c->mode != MODE_SPLIT)
 		s->vch2 = mk(c, err, "VideoChannel", COOKIE_BASE + ck, inst);
@@ -1629,7 +1823,7 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	vfmt(fbs, sizeof(fbs), 1, w, h, w, w, kBitstream);
 	smode = c->mode != MODE_SPLIT ? 1 : c->section == 1 ? 2 : 3;
 
-	chk(c, err, "SetWorkTask", s->enc, "%s", wt);
+	chk(c, err, "SetWorkTask", s->enc, "enc1 6 32768 1 1 %d 0", 3 * o);
 	chk(c, err, "SetClassification", s->enc, "1");
 	chk(c, err, "SetCurrentSection", s->enc, "%d %d", c->mode == MODE_SPLIT ? c->section : 1,
 	    c->mode == MODE_SPLIT ? 2 : 1);
@@ -1654,7 +1848,7 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	chk(c, err, "SetOutputFormat", s->enc, "%s", fbs);
 	chk(c, err, "AddOutput", s->enc, "%x 0", s->cookie);
 
-	chk(c, err, "SetWorkTask", s->img2, "%s", wt);
+	chk(c, err, "SetWorkTask", s->img2, "enc1 6 32768 1 1 %d 0", 2 * o);
 	chk(c, err, "SetMinResParameters", s->img2, "0 %u %u", w, h);
 	chk(c, err, "SetIMParameters", s->img2, "0");
 	if (w == c->src_w && h == c->src_h)
@@ -1668,7 +1862,7 @@ static int chain_encoder(struct enc_chip *c, int *err, int k)
 	chk(c, err, "SetEnable", s->img2, "1");
 	if (s->vch2) {
 		chk(c, err, "AddOutput", s->vch2, "%x %u", s->img2, c->proc);
-		chk(c, err, "SetWorkTask", s->vch2, "%s", wt);
+		chk(c, err, "SetWorkTask", s->vch2, "enc1 6 32768 1 1 %d 0", o);
 		chk(c, err, "SetFrameRate", s->vch2, "%u", s->fps);
 		chk(c, err, "ChangeState", s->vch2, "1");
 		/* as the factory: the encoder disabled while it is hooked */
@@ -1844,6 +2038,9 @@ static int chip_build_single(struct enc_chip *c, unsigned int sw, unsigned int s
 	err = chip_wait_ipc(c, 90);
 	if (err)
 		return err;
+	err = enc_pool_up(c, 1);
+	if (err)
+		return err;
 	c->mode = MODE_SINGLE;
 	c->src_w = sw;
 	c->src_h = sh;
@@ -1965,6 +2162,9 @@ static int pair_build(unsigned int sw, unsigned int sh, unsigned int hz, unsigne
 
 		chip_forget(c);
 		ret = chip_wait_ipc(c, 90);
+		if (ret)
+			return ret;
+		ret = enc_pool_up(c, 1);
 		if (ret)
 			return ret;
 		c->mode = MODE_SPLIT;
@@ -3116,11 +3316,10 @@ static void enc_remove_nodes(void)
 
 static int enc_chip_init(struct enc_chip *c, int idx)
 {
-	size_t size;
-	unsigned int k;
-
 	c->idx = idx;
 	mutex_init(&c->rpc_lock);
+	mutex_init(&c->pool_lock);
+	INIT_WORK(&c->pool_work, enc_pool_work);
 	spin_lock_init(&c->lock);
 	init_waitqueue_head(&c->rpc_wq);
 	atomic_set(&c->tagseq, 0);
@@ -3131,32 +3330,25 @@ static int enc_chip_init(struct enc_chip *c, int idx)
 		return -ENODEV;
 	}
 	c->proc = dm6467_rproc_proc(c->dm);
-	c->pool_pages = 0;
-	for (k = 0; k < 2; k++) {
-		u32 phys;
-		u8 *va = dm6467_rproc_rxpool_seg(c->dm, k, &phys, &size);
-
-		if (!va || size < POOL_PAGE)
-			continue;
-		c->seg[c->nseg].va = va;
-		c->seg[c->nseg].phys = phys;
-		c->seg[c->nseg].pages = size / POOL_PAGE;
-		c->seg[c->nseg].first = c->pool_pages;
-		c->pool_pages += size / POOL_PAGE;
-		c->nseg++;
-	}
-	if (!c->nseg || c->seg[0].pages <= 2 * DISCARD_PAGES) {
+	if (dm6467_rproc_rxpool_size(c->dm, 0) / POOL_PAGE <= 2 * DISCARD_PAGES) {
 		pr_warn(DRV_NAME ": DM6467 #%d has no host pool\n", idx);
 		goto err;
 	}
-	c->discard = c->seg[0].phys;
-	pr_info(DRV_NAME ": DM6467 #%d: pool of %u KiB in %u pieces (%u KiB to throw away)\n",
-		idx, c->pool_pages * (POOL_PAGE / 1024), c->nseg, DISCARD_PAGES * (POOL_PAGE / 1024));
-	c->pg_len = kcalloc(c->pool_pages, sizeof(*c->pg_len), GFP_KERNEL);
-	c->pg_busy = kzalloc(c->pool_pages, GFP_KERNEL);
+	c->pool_max = (dm6467_rproc_rxpool_size(c->dm, 0) +
+		       dm6467_rproc_rxpool_size(c->dm, 1)) / POOL_PAGE;
+	c->pg_len = kcalloc(c->pool_max, sizeof(*c->pg_len), GFP_KERNEL);
+	c->pg_busy = kzalloc(c->pool_max, GFP_KERNEL);
 	if (!c->pg_len || !c->pg_busy)
 		goto err;
 	memset(c->pg_busy, 1, DISCARD_PAGES);
+	/*
+	 * A chain that is already there (of an earlier load of this module, or
+	 * of dhdcam) asks for buffers as soon as we attach: its pool, now.
+	 */
+	if (enc_pool_up(c, dm6467_rproc_mods(c->dm) ? 1 : 0) && dm6467_rproc_mods(c->dm)) {
+		pr_warn(DRV_NAME ": DM6467 #%d: a chain from before and no pool for it\n", idx);
+		goto err;
+	}
 	if (dm6467_rproc_attach(c->dm, &enc_client_ops, c)) {
 		pr_warn(DRV_NAME ": DM6467 #%d has another in-kernel client\n", idx);
 		goto err;
@@ -3208,6 +3400,7 @@ static void enc_chip_exit(struct enc_chip *c)
 		msleep(500);
 		dm6467_rproc_detach(c->dm);
 	}
+	cancel_work_sync(&c->pool_work);
 	for (k = 0; k < ENC_NSLOTS; k++)
 		kvfree(c->slot[k].au);
 	kfree(c->pg_len);

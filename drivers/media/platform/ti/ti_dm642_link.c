@@ -111,6 +111,7 @@
  * Copyright (C) 2026 Polycom HDX clean-room reimplementation
  */
 
+#include <linux/capability.h>
 #include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -219,15 +220,11 @@
 #define TI_DM642_PCIMC_READNOPREF	3	/* una lectura del master */
 
 /*
- * The bits of the PCIIS that say that the master aborted.
- *
- * TODO: the positions are not confirmed.  The reference code of TI names
- * the sources (MASTEROK, PCIMASTER, PCITARGET, HOSTSW) but takes the masks
- * from the CSL headers, which are not in docs/hdx-fisico/referencias/, and
- * SPRU581 is not there either.  PCIMASTER and PCITARGET are probably the
- * bits 2 and 3, not 0 and 1; the emulator raises 0x02 for an abort.
+ * The bits of the PCIIS that say that the master aborted: PCITARGET is the
+ * bit 1 and PCIMASTER the bit 2 (the bit 0 is PWRMGMT), as in csl_pcihal.h
+ * of the CSL of TI.  With 0x3 a master abort was never seen.
  */
-#define TI_DM642_PCIIS_ABORTS	0x3
+#define TI_DM642_PCIIS_ABORTS	0x6
 
 /* El final de la transferencia: los bits de start vuelven a cero. */
 #define TI_DM642_PCIMC_START	0x7
@@ -579,6 +576,36 @@ static int ti_dm642_handshake(struct ti_dm642_link *ln, u32 page,
 /* El motor del processor                                                  */
 /* ---------------------------------------------------------------------- */
 
+#define TI_DM642_DAVINCI	0xb002	/* the DM6467 (104c:b002) */
+
+/*
+ * Nobody writes to (or reads from) a DM6467 with a free address, not even
+ * with CAP_SYS_RAWIO: a transfer in flight while one of them is reset hangs
+ * the bus, and only the permission of dm6467_rproc (peer_begin()/peer_end())
+ * excludes the reset.  What goes on the bus are the low 32 bits.
+ */
+static bool ti_dm642_target_ok(u64 addr, u32 len)
+{
+	struct pci_dev *p = NULL;
+	u64 a = (u32)addr, end = a + len;
+	bool ok = end <= 0x100000000ULL;
+	int i;
+
+	while (ok && (p = pci_get_device(TI_DM642_LINK_VENDOR, TI_DM642_DAVINCI, p))) {
+		for (i = 0; i < PCI_STD_NUM_BARS; i++) {
+			u64 b, l = pci_resource_len(p, i);
+
+			if (!l || !(pci_resource_flags(p, i) & IORESOURCE_MEM))
+				continue;
+			b = pci_bus_address(p, i);
+			if (a < b + l && b < end)
+				ok = false;
+		}
+	}
+	pci_dev_put(p);
+	return ok;
+}
+
 /**
  * ti_dm642_dma - move a buffer with the engine of the processor
  * @ln: the link
@@ -611,6 +638,8 @@ static int ti_dm642_dma(struct ti_dm642_link *ln,
 		return -EINVAL;
 	start = (xfer->flags & TI_DM642_LINK_DMA_READ) ?
 		TI_DM642_PCIMC_READNOPREF : TI_DM642_PCIMC_WRITE;
+	if (!ti_dm642_target_ok(xfer->pci_addr & ~3ULL, xfer->len + 3))
+		return -EPERM;
 
 	deadline = jiffies + msecs_to_jiffies(xfer->timeout_ms ?
 					       xfer->timeout_ms : xfer_timeout);
@@ -969,6 +998,9 @@ static long ti_dm642_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	case HDX_MEDIA_IOC_XFER: {
 		struct hdx_xfer xfer;
 
+		/* the target is a free address of the bus */
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		if (copy_from_user(&xfer, argp, sizeof(xfer)))
 			return -EFAULT;
 		ret = ti_dm642_xfer(ln, &xfer);
@@ -991,6 +1023,9 @@ static long ti_dm642_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		return 0;
 
 	case TI_DM642_LINK_IOC_DMA:
+		/* a free address of the bus */
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		if (copy_from_user(&xfer, argp, sizeof(xfer)))
 			return -EFAULT;
 
@@ -1015,6 +1050,9 @@ static long ti_dm642_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		return 0;
 
 	case TI_DM642_LINK_IOC_SET_PAGE:
+		/* it writes a word anywhere in the processor, its registers included */
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		if (copy_from_user(&page, argp, sizeof(page)))
 			return -EFAULT;
 		return ti_dm642_handshake(ln, page.page, page.offset,
@@ -1050,10 +1088,14 @@ static long ti_dm642_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		return 0;
 
 	case TI_DM642_LINK_IOC_RESET:
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		ti_dm642_link_reset(ln);
 		return 0;
 
 	case TI_DM642_LINK_IOC_RUN:
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		ti_dm642_link_run(ln);
 		return 0;
 
@@ -1270,6 +1312,15 @@ int ti_dm642_mmap_bar(struct ti_dm642_link *ln, struct vm_area_struct *vma,
 
 	if (bar < 0 || bar > 1)
 		return -EINVAL;
+
+	/*
+	 * BAR1 has the registers of the PCI master, and with BAR0 (the program
+	 * of the processor, and its registers through the DSPP) the result is
+	 * the same: a write to any address of the bus.  This is also the mmap()
+	 * of the legacy nodes.
+	 */
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
 
 	if (offset + size > pci_resource_len(ln->pdev, bar))
 		return -EINVAL;

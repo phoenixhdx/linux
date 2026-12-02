@@ -29,6 +29,7 @@
  * Copyright (C) 2026 Polycom HDX clean-room reimplementation
  */
 
+#include <linux/capability.h>
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/module.h>
@@ -89,6 +90,8 @@ static long ti_dm642_legacy_ioctl(struct file *file, unsigned int cmd,
 		return (unsigned long)arg;
 	case TI_DM642_LEGACY_IOCTL_RELEASE:
 		/* the release from reset of the processor */
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
 		ti_dm642_link_run(ln);
 		return 0;
 	}

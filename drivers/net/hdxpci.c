@@ -29,6 +29,8 @@
 #include <linux/remoteproc/dm6467.h>
 #include <linux/timer.h>
 
+#include "hdxpci_copy.h"
+
 static unsigned int poll_ms;
 module_param(poll_ms, uint, 0444);
 MODULE_PARM_DESC(poll_ms, "polling period in ms (default: 20 with an IRQ, 4 without)");
@@ -145,7 +147,7 @@ static netdev_tx_t hdxpci_xmit(struct sk_buff *skb, struct net_device *ndev)
 	}
 
 	slot = hp->l->link + HP_RING + (hp->h2d_prod % HP_NSLOTS) * HP_SLOT_SIZE;
-	memcpy_toio(slot + HP_SLOT_HDR, skb->data, len);
+	hdxpci_copy_toio(slot + HP_SLOT_HDR, skb->data, len);
 	iowrite32(len, slot);
 	iowrite32(0, slot + 4);
 	hp->h2d_prod++;
