@@ -137,6 +137,21 @@ static unsigned int peer_poll_us = 1000;
 module_param(peer_poll_us, uint, 0644);
 MODULE_PARM_DESC(peer_poll_us, "peer: how often the DSP is looked at, 200..5000 us");
 
+/*
+ * peer, sin señal: si el DSP no ofreció ningún cuadro en peer_idle_after_ms
+ * (la notebook desenchufada o dormida: con señal ofrece uno por cuadro de la
+ * fuente, cambie la imagen o no), no hace falta mirarlo en cada tick.  El
+ * primer cuadro que ofrece vuelve a peer_poll_us; ese cuadro ya sale marcado
+ * como corte (pasaron más de 500 ms del anterior).
+ */
+static unsigned int peer_idle_poll_ms = 20;
+module_param(peer_idle_poll_ms, uint, 0644);
+MODULE_PARM_DESC(peer_idle_poll_ms, "peer: sin ofertas del DSP, cada cuánto se lo mira, en ms (0: siempre cada peer_poll_us, como antes)");
+
+static unsigned int peer_idle_after_ms = 1000;
+module_param(peer_idle_after_ms, uint, 0644);
+MODULE_PARM_DESC(peer_idle_after_ms, "peer: cuánto sin ofertas del DSP para pasar a peer_idle_poll_ms, en ms");
+
 /* ------------------------------------------------------------------ */
 /* the formats                                                         */
 
@@ -828,6 +843,7 @@ static int hdxcam_peer_thread(void *arg)
 {
 	struct hdxcam_dev *cam = arg;
 	struct hdxcam_peer *pr = cam->pr;
+	unsigned long offered = jiffies;	/* la última oferta del DSP */
 	int ret = 0;
 
 	/*
@@ -840,11 +856,19 @@ static int hdxcam_peer_thread(void *arg)
 	while (!kthread_should_stop()) {
 		u32 nap = clamp(READ_ONCE(peer_poll_us), 200U, 5000U);
 
+		u32 idle = min(READ_ONCE(peer_idle_poll_ms), 100U) * 1000;
+
 		ret = hdxcam_peer_step(cam);
 		if (ret < 0)
 			break;
-		if (!ret)
-			usleep_range(nap, nap + nap / 4);
+		if (ret) {
+			offered = jiffies;
+			continue;
+		}
+		if (idle > nap && time_after(jiffies, offered +
+					     msecs_to_jiffies(READ_ONCE(peer_idle_after_ms))))
+			nap = idle;
+		usleep_range(nap, nap + nap / 4);
 	}
 	if (ret < 0) {
 		mutex_lock(&cam->ring_lock);
