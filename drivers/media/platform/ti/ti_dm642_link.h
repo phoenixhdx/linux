@@ -90,6 +90,13 @@ struct ti_dm642_link {
 	struct cdev cdev;
 	struct device *node;
 	dev_t devt;
+
+	/*
+	 * El sondeo del HSR en reposo (al final: los campos de arriba no se
+	 * mueven, los módulos que usan la estructura no cambian).
+	 */
+	unsigned long poll_event;	/* jiffies del último pedido del DSP */
+	bool poll_idle;			/* el sondeo está en el ritmo lento */
 };
 
 /**

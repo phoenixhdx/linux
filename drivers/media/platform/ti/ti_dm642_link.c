@@ -454,8 +454,16 @@ static void ti_dm642_cfg(struct ti_dm642_link *ln)
  * [SPRU581, Table 35], and it is the write that the factory does with
  * vfrob_run() [re/out/avc-dsp/dsp_ipc.c:1448-1480].
  */
+static void ti_dm642_poll_kick(struct ti_dm642_link *ln);
+
 void ti_dm642_link_run(struct ti_dm642_link *ln)
 {
+	/*
+	 * Soltarlo es lo que lo hace pedir al host: el sondeo del HSR, al
+	 * ritmo rápido desde antes (ver ti_dm642_poll_hsr()).
+	 */
+	WRITE_ONCE(ln->poll_event, jiffies);
+	ti_dm642_poll_kick(ln);
 	ti_dm642_write_hdcr(ln, TI_DM642_HDCR_DSPINT);
 }
 EXPORT_SYMBOL_GPL(ti_dm642_link_run);
@@ -718,6 +726,7 @@ static bool ti_dm642_service(struct ti_dm642_link *ln)
 	ln->events |= TI_DM642_LINK_EV_INTA;
 	ln->event_seq++;
 	spin_unlock_irqrestore(&ln->lock, flags);
+	WRITE_ONCE(ln->poll_event, jiffies);
 
 	wake_up(&ln->wait);
 
@@ -740,6 +749,8 @@ void ti_dm642_link_set_client(struct ti_dm642_link *ln, void (*cb)(void *data),
 	WRITE_ONCE(ln->client_data, data);
 	WRITE_ONCE(ln->client_cb, cb);
 	spin_unlock_irqrestore(&ln->lock, flags);
+	if (cb)
+		ti_dm642_poll_kick(ln);
 }
 EXPORT_SYMBOL_GPL(ti_dm642_link_set_client);
 
@@ -762,14 +773,71 @@ module_param(poll_ms, uint, 0444);
 MODULE_PARM_DESC(poll_ms,
 		 "Without an interrupt, how often the driver looks at the HSR of the processor, in milliseconds.");
 
+/*
+ * El sondeo en reposo.  El HSR sólo dice que el DSP pidió al host
+ * (RSTSRC.INTREQ), y eso le importa a alguien en tres casos: hay un cliente
+ * del kernel (ti_dm642_link_set_client(): hdx-dm642-cam con un flujo), hay
+ * alguien dormido en el poll() del nodo, o el DSP viene pidiendo (entonces se
+ * sigue al ritmo de siempre, para reconocerle cada pedido como antes).  Sin
+ * ninguno de los tres, mirar cuatro DSP cada 10 ms era lo que más despertaba
+ * al procesador con el equipo quieto (kworker/events, medido 2026-12-02): se
+ * mira cada idle_poll_ms, sólo para que un pedido no quede sin reconocer.
+ * El primero de los tres que aparece vuelve al ritmo rápido en el acto.
+ */
+static unsigned int idle_poll_ms = 500;
+module_param(idle_poll_ms, uint, 0644);
+MODULE_PARM_DESC(idle_poll_ms,
+		 "Sin interrupción y sin nadie que espere al DSP, cada cuánto se mira el HSR, en milisegundos (0: siempre cada poll_ms, como antes).");
+
+static unsigned int idle_hold_ms = 2000;
+module_param(idle_hold_ms, uint, 0644);
+MODULE_PARM_DESC(idle_hold_ms,
+		 "Después de un pedido del DSP, cuánto se sigue mirando cada poll_ms, en milisegundos.");
+
+static unsigned long ti_dm642_poll_fast(void)
+{
+	return max(1UL, msecs_to_jiffies(max(poll_ms, 1U)));
+}
+
+/* alguien empezó a esperar al DSP: si el sondeo dormía, ya */
+static void ti_dm642_poll_kick(struct ti_dm642_link *ln)
+{
+	smp_mb();	/* con el de ti_dm642_poll_hsr(): uno de los dos ve al otro */
+	if (ln->has_irq || !READ_ONCE(ln->poll_idle))
+		return;
+	WRITE_ONCE(ln->poll_idle, false);
+	mod_delayed_work(system_wq, &ln->poll_work, 0);
+}
+
 static void ti_dm642_poll_hsr(struct work_struct *work)
 {
 	struct ti_dm642_link *ln = container_of(to_delayed_work(work),
 						struct ti_dm642_link, poll_work);
+	unsigned int idle = READ_ONCE(idle_poll_ms);
+	unsigned long delay = ti_dm642_poll_fast();
+	bool slow;
 
 	ti_dm642_service(ln);
-	schedule_delayed_work(&ln->poll_work,
-			      msecs_to_jiffies(max(poll_ms, 1U)));
+
+	slow = idle && msecs_to_jiffies(idle) > delay &&
+	       !READ_ONCE(ln->client_cb) && !waitqueue_active(&ln->wait) &&
+	       time_after(jiffies, READ_ONCE(ln->poll_event) +
+				   msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
+	WRITE_ONCE(ln->poll_idle, slow);
+	if (slow) {
+		/*
+		 * Otra vez, ya con la marca puesta: el que llegó entre la
+		 * cuenta de arriba y la marca no la vio y no despertó a nadie.
+		 */
+		smp_mb();
+		if (READ_ONCE(ln->client_cb) || waitqueue_active(&ln->wait)) {
+			WRITE_ONCE(ln->poll_idle, false);
+			slow = false;
+		}
+	}
+	if (slow)
+		delay = msecs_to_jiffies(idle);
+	schedule_delayed_work(&ln->poll_work, delay);
 }
 
 static void ti_dm642_stop_poll(void *data)
@@ -777,6 +845,7 @@ static void ti_dm642_stop_poll(void *data)
 	struct ti_dm642_link *ln = data;
 
 	cancel_delayed_work_sync(&ln->poll_work);
+	WRITE_ONCE(ln->poll_idle, false);	/* nadie lo vuelve a armar */
 }
 
 static void ti_dm642_disable_device(void *data)
@@ -1132,6 +1201,9 @@ static ssize_t ti_dm642_read(struct file *file, char __user *buf, size_t count,
 	if (count < sizeof(info))
 		return -EINVAL;
 
+	/* el que lee sin poll(): el HSR se mira a su ritmo */
+	ti_dm642_poll_kick(ln);
+
 	spin_lock_irqsave(&ln->lock, flags);
 	info.events = ln->events;
 	info.reserved = ln->event_seq;
@@ -1151,6 +1223,7 @@ static __poll_t ti_dm642_poll(struct file *file, poll_table *wait)
 	__poll_t mask = 0;
 
 	poll_wait(file, &ln->wait, wait);
+	ti_dm642_poll_kick(ln);
 
 	spin_lock_irqsave(&ln->lock, flags);
 	if (ln->events)
@@ -1512,8 +1585,8 @@ static int ti_dm642_probe(struct pci_dev *pdev,
 		err = devm_add_action(dev, ti_dm642_stop_poll, ln);
 		if (err)
 			return err;
-		schedule_delayed_work(&ln->poll_work,
-				      msecs_to_jiffies(max(poll_ms, 1U)));
+		ln->poll_event = jiffies;
+		schedule_delayed_work(&ln->poll_work, ti_dm642_poll_fast());
 	}
 
 	/*
