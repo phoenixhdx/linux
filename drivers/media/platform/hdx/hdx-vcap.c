@@ -268,6 +268,16 @@ static DEFINE_MUTEX(hdx_vcap_list_lock);
  */
 static bool hdx_vcap_test_source_param;
 module_param_named(test_source, hdx_vcap_test_source_param, bool, 0444);
+
+/*
+ * El control de señal copia el del Knute (que por omisión ya no muestrea, ver
+ * hdx-knute detect_ms) o dice "hay" cuando llegan cuadros.  Con un flujo se
+ * sigue mirando cada 250 ms; sin flujo no hay cuadros que contar y alcanza
+ * con idle_detect_ms.
+ */
+static unsigned int idle_detect_ms = 1000;
+module_param(idle_detect_ms, uint, 0644);
+MODULE_PARM_DESC(idle_detect_ms, "sin flujo, cada cuánto se actualiza el control de señal, en ms (250: como antes)");
 MODULE_PARM_DESC(test_source,
 		 "generate the frames in the driver instead of taking them from the codec");
 
@@ -759,7 +769,9 @@ static void hdx_vcap_detect_work(struct work_struct *work)
 	 * rearm takes, so the two can not cross.
 	 */
 	if (!vcap->stop)
-		schedule_delayed_work(&vcap->detect_work, msecs_to_jiffies(250));
+		schedule_delayed_work(&vcap->detect_work,
+				      msecs_to_jiffies(vcap->streaming ? 250 :
+						       max(READ_ONCE(idle_detect_ms), 20U)));
 	spin_unlock_irqrestore(&vcap->list_lock, flags);
 
 	hdx_vcap_set_signal(vcap, signal);
@@ -1429,6 +1441,9 @@ static int hdx_vcap_start_streaming(struct vb2_queue *q, unsigned int count)
 	vcap->test_running = vcap->test_source;
 	if (vcap->test_running)
 		schedule_delayed_work(&vcap->test_work, 0);
+	/* el detector puede estar en el ritmo sin flujo: como antes, a los 250 ms */
+	if (!vcap->stop)
+		mod_delayed_work(system_wq, &vcap->detect_work, msecs_to_jiffies(250));
 	spin_unlock_irqrestore(&vcap->list_lock, flags);
 
 	/*

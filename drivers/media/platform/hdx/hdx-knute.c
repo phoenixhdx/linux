@@ -104,6 +104,16 @@ struct hdx_knute {
 
 /* the Knute of the board (there is one), for the other drivers */
 static struct hdx_knute *hdx_knute_the;
+
+/*
+ * El detector de señal por el contador de líneas (el trabajo de más abajo):
+ * dos lecturas por I2C cuatro veces por segundo, 32 interrupciones de i2c-mpc
+ * por segundo con el equipo quieto (medido 2026-12-02).  En el HDX real el
+ * contador nunca se movió (ver el comentario de sysfs: medido 2026-11-06) y
+ * la señal de una entrada se sabe por su PixelWorks, así que por omisión no
+ * se muestrea; el control queda en "sin señal", que es lo que decía siempre.
+ */
+static unsigned int detect_ms;
 static DEFINE_MUTEX(hdx_knute_the_lock);
 
 static inline struct hdx_knute *to_knute(struct v4l2_subdev *sd)
@@ -443,11 +453,19 @@ static void hdx_knute_detect_work(struct work_struct *work)
 {
 	struct hdx_knute *knute = container_of(to_delayed_work(work),
 					       struct hdx_knute, work);
+	unsigned int ms = READ_ONCE(detect_ms);
 	unsigned int count;
 	unsigned int previous;
 	bool signal;
 
 	mutex_lock(&knute->lock);
+	if (!ms) {
+		/* apagado: la próxima vez, la primera muestra no compara */
+		knute->sampled = false;
+		hdx_knute_set_signal(knute, false);
+		mutex_unlock(&knute->lock);
+		return;
+	}
 
 	count = hdx_knute_get_count(knute, knute->channel);
 	if ((int)count < 0) {
@@ -482,9 +500,36 @@ reschedule:
 	mutex_lock(&knute->lock);
 	if (!knute->stop)
 		queue_delayed_work(knute->wq, &knute->work,
-				   msecs_to_jiffies(250));
+				   msecs_to_jiffies(max(ms, 20U)));
 	mutex_unlock(&knute->lock);
 }
+
+/* detect_ms por sysfs: de 0 a otro valor, el trabajo arranca ya */
+static int hdx_knute_detect_set(const char *val, const struct kernel_param *kp)
+{
+	struct hdx_knute *knute;
+	int ret = param_set_uint(val, kp);
+
+	if (ret)
+		return ret;
+	mutex_lock(&hdx_knute_the_lock);
+	knute = hdx_knute_the;
+	if (knute && detect_ms) {
+		mutex_lock(&knute->lock);
+		if (!knute->stop)
+			queue_delayed_work(knute->wq, &knute->work, 0);
+		mutex_unlock(&knute->lock);
+	}
+	mutex_unlock(&hdx_knute_the_lock);
+	return 0;
+}
+
+static const struct kernel_param_ops hdx_knute_detect_ops = {
+	.set = hdx_knute_detect_set,
+	.get = param_get_uint,
+};
+module_param_cb(detect_ms, &hdx_knute_detect_ops, &detect_ms, 0644);
+MODULE_PARM_DESC(detect_ms, "cada cuánto se muestrea el contador de líneas para el control de señal, en ms (0, por omisión: no se muestrea; 250: como antes)");
 
 /* ------------------------------------------------------------------ */
 /* The control surface in sysfs                                        */
