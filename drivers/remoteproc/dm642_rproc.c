@@ -71,6 +71,22 @@ static bool dsp_log;
 module_param(dsp_log, bool, 0644);
 MODULE_PARM_DESC(dsp_log, "print the printf of the DSP in the kernel log (default: dev_dbg)");
 
+/*
+ * El sondeo en reposo.  El anillo de printf y el de control están en la RAM
+ * del host y el DSP no avisa (ver arriba), así que se miran cada 20 ms.  Sin
+ * nadie con /dev/dm642ipcN abierto y sin que el DSP haya escrito nada en
+ * idle_hold_ms, alcanza con mirar cada idle_poll_ms: lo único que se atrasa
+ * es la primera línea de su printf.  Con un cliente, o mientras el DSP
+ * escribe, todo sigue como antes.
+ */
+static unsigned int idle_poll_ms = 200;
+module_param(idle_poll_ms, uint, 0644);
+MODULE_PARM_DESC(idle_poll_ms, "sin clientes y con el DSP callado, cada cuánto se miran sus anillos, en ms (0: siempre cada 20 ms, como antes)");
+
+static unsigned int idle_hold_ms = 500;
+module_param(idle_hold_ms, uint, 0644);
+MODULE_PARM_DESC(idle_hold_ms, "después de un mensaje o un printf del DSP, cuánto se sigue mirando cada 20 ms, en ms");
+
 #define DSP_FW			"polycom/v0.image"
 
 #define DSP_PAGE_SHIFT		22		/* the BAR0 window: 4 MiB */
@@ -148,6 +164,7 @@ struct dm642 {
 
 	bool running;
 	struct delayed_work work;
+	unsigned long active;		/* jiffies de lo último que escribió el DSP */
 
 	struct list_head clients;
 	spinlock_t rxq_lock;		/* the clients and their queues */
@@ -381,6 +398,7 @@ static void dm642_drain_printf(struct dm642 *d)
 
 		if (d->prd + 4 >= PRINTF_BYTES / 4)
 			break;
+		d->active = jiffies;
 		n = le32_to_cpu(READ_ONCE(d->pbuf[d->prd + 4]));
 		if (n == 0) {
 			d->prd = 0;
@@ -424,6 +442,7 @@ static int dm642_start(struct rproc *rproc)
 	}
 	dsp_wr32(d, DSP_PPC_INFO + 0x30, 2);		/* host ready */
 	d->pbuf[1] = 0;
+	d->active = jiffies;
 	d->running = true;
 	dev_info(&d->ln->pdev->dev, "dm642.%d running (handshake after %d.%d s)\n",
 		 d->idx, i / 10, i % 10);
@@ -491,6 +510,7 @@ static void dm642_rx_ctl(struct dm642 *d)
 		if (!len)
 			break;
 		rmb();		/* the length before the message */
+		d->active = jiffies;
 		len = min_t(u32, len, RB_CTL_SIZE - 4);
 		spin_lock_irqsave(&d->rxq_lock, flags);
 		list_for_each_entry(c, &d->clients, node) {
@@ -514,13 +534,21 @@ static void dm642_rx_ctl(struct dm642 *d)
 static void dm642_poll(struct work_struct *w)
 {
 	struct dm642 *d = container_of(to_delayed_work(w), struct dm642, work);
+	unsigned int idle = READ_ONCE(idle_poll_ms), ms = 20;
 
 	if (!d->running)
 		return;
 	dm642_drain_printf(d);
 	dm642_find_rings(d);
 	dm642_rx_ctl(d);
-	schedule_delayed_work(&d->work, msecs_to_jiffies(20));
+	/*
+	 * list_empty() sin el candado: dm642_open() adelanta el trabajo después
+	 * de anotarse, así que el que llega justo ahora no espera de más.
+	 */
+	if (idle && list_empty(&d->clients) &&
+	    time_after(jiffies, d->active + msecs_to_jiffies(READ_ONCE(idle_hold_ms))))
+		ms = max(idle, 20U);
+	schedule_delayed_work(&d->work, msecs_to_jiffies(ms));
 }
 
 /* set_remote_interrupt of ipc.ko for type 2: HDCR = DSPINT */
@@ -565,6 +593,9 @@ static int dm642_open(struct inode *inode, struct file *f)
 	list_add_tail(&c->node, &d->clients);
 	spin_unlock_irqrestore(&d->rxq_lock, flags);
 	f->private_data = c;
+	/* el sondeo puede estar en el ritmo lento: que mire ya y siga rápido */
+	if (READ_ONCE(d->running))
+		mod_delayed_work(system_wq, &d->work, 0);
 	return 0;
 }
 
