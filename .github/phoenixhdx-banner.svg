@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-labelledby="t d">
+  <title id="t">PhoenixHDX</title>
+  <desc id="d">A stylized phoenix rising from a flame, next to the word PhoenixHDX.</desc>
+  <style>
+    .name { fill: #1f2328; }
+    .tag  { fill: #57606a; }
+    .rule { stroke: #d0d7de; }
+    .eye  { fill: #ffffff; }
+    @media (prefers-color-scheme: dark) {
+      .name { fill: #f0f6fc; }
+      .tag  { fill: #9198a1; }
+      .rule { stroke: #3d444d; }
+      .eye  { fill: #0d1117; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="fire" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#d7263d"/>
+      <stop offset="0.55" stop-color="#f46036"/>
+      <stop offset="1" stop-color="#ffb627"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#e4572e"/>
+      <stop offset="1" stop-color="#ffc94a"/>
+    </linearGradient>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f46036"/>
+      <stop offset="1" stop-color="#ffb627"/>
+    </linearGradient>
+    <g id="halfwing">
+      <path d="M104 92 C128 74 156 50 186 14 C178 58 150 92 112 108 Z"/>
+      <path d="M106 106 C134 98 164 84 196 60 C180 98 148 120 110 122 Z"/>
+      <path d="M106 120 C132 122 160 118 188 106 C168 134 138 142 108 136 Z"/>
+    </g>
+  </defs>
+
+  <!-- phoenix -->
+  <g transform="translate(36 22) scale(1.18)">
+    <g fill="url(#wing)">
+      <use href="#halfwing"/>
+      <use href="#halfwing" transform="translate(200 0) scale(-1 1)"/>
+    </g>
+    <path fill="url(#fire)" d="M100 34 C113 48 115 68 105 82 C118 96 118 122 100 154 C82 122 82 96 95 82 C85 68 87 48 100 34 Z"/>
+    <path fill="url(#fire)" d="M100 34 C97 22 103 12 113 6 C109 18 111 28 104 40 Z"/>
+    <path fill="url(#fire)" d="M100 150 C92 168 78 180 62 188 C84 192 96 182 100 170 C104 182 116 192 138 188 C122 180 108 168 100 150 Z"/>
+    <circle class="eye" cx="101" cy="56" r="3.2"/>
+  </g>
+
+  <!-- wordmark -->
+  <text x="300" y="150" font-family="Segoe UI, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="96" font-weight="700" letter-spacing="-1"><tspan class="name">Phoenix</tspan><tspan fill="url(#word)">HDX</tspan></text>
+  <line class="rule" x1="304" y1="178" x2="1150" y2="178" stroke-width="2"/>
+  <text class="tag" x="304" y="222" font-family="Segoe UI, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="30">Second-life firmware · IP camera · Screen receiver · Meeting room</text>
+</svg>
