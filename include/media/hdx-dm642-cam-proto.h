@@ -59,7 +59,7 @@
 #define HDXCAM_CTL_SIZE		0x1000u
 #define HDXCAM_MAGIC		0x4d414348u	/* "HCAM" */
 #define HDXCAM_VERSION		1u
-#define HDXCAM_VERSION_MINOR	1u	/* v1.1: the fields marked "v1.1" (see proto_minor) */
+#define HDXCAM_VERSION_MINOR	2u	/* v1.2: the fields marked "v1.1" and "v1.2" (see proto_minor) */
 
 #define HDXCAM_NQ		16		/* buffer ring (host -> DSP) */
 #define HDXCAM_ND		16		/* done ring (DSP -> host) */
@@ -83,10 +83,22 @@
 #define HDXCAM_FMT_NV16		0x3631564eu	/* 'NV16' */
 #define HDXCAM_FMT_YUV420	0x32315559u	/* 'YU12' (I420) */
 #define HDXCAM_FMT_YUV422P	0x50323234u	/* '422P' */
+/*
+ * v1.2: VC-2 (SMPTE ST 2042-1) High Quality profile, our own fourcc v4l2_fourcc('V','C','2','H')
+ * (not in videodev2.h).  Each buffer is a self-contained VC-2 stream fragment: parse info +
+ * sequence header + parse info + picture (HQ, Haar with shift (wavelet 4), 4:2:0, TV range,
+ * HDTV colour) with no end-of-sequence; buffers concatenated form a valid stream ("ffmpeg -f
+ * dirac").  Size: cfg_frame_bytes (all included, a hard cap per frame); slices and depth:
+ * cfg_vc2.  With stripes, see "Stripes" below.
+ */
+#define HDXCAM_FMT_VC2H		0x48324356u	/* 'VC2H' */
 
 /* cfg_flags */
 #define HDXCAM_CFG_FULLRANGE	(1u << 0)	/* expand 16..235 to 0..255 (JPEG: always) */
 #define HDXCAM_CFG_JPEG422	(1u << 1)	/* MJPEG with 4:2:2 chroma (default 4:2:0) */
+
+/* v1.2: cfg_vc2 = slice width | slice height << 8 | depth << 16 (luma pixels; 0 = 32x16, 3) */
+#define HDXCAM_VC2(sw, sh, d)	((unsigned int)(sw) | (unsigned int)(sh) << 8 | (unsigned int)(d) << 16)
 
 /* done flags */
 #define HDXCAM_DONE_ERROR	(1u << 0)	/* the frame is not valid (bytesused may be 0) */
@@ -113,7 +125,9 @@ struct hdxcam_dent {
 	unsigned int flags;		/* HDXCAM_DONE_* */
 	unsigned int capture_us;	/* DSP time of the start of the frame, microseconds */
 	unsigned int done_us;		/* DSP time when the buffer was complete */
-	unsigned int rsvd[2];
+	unsigned int hdr_bytes;		/* v1.2: VC-2: bytes of headers before the first slice
+					 * (stripe 0; 0 in the others); MJPEG: SOI..SOS (stripe 0) */
+	unsigned int units;		/* v1.2: first | end << 16 coded units (as stripe_u0u1) */
 };
 
 struct hdxcam_ctl {
@@ -131,7 +145,9 @@ struct hdxcam_ctl {
 	unsigned int proto_minor;	/* v1.1: HDXCAM_VERSION_MINOR (0 in a v1.0 firmware) */
 	unsigned int src_vtotal;	/* v1.1: lines per frame, blanking included (0: no signal) */
 	unsigned int src_line_ns;	/* v1.1: the measured line period, in nanoseconds */
-	unsigned int rsvd0[3];
+	unsigned int st_sync_us;	/* v1.2: from seeing START to the start of frame 0 (us) */
+	unsigned int stripe_units;	/* v1.2: units of the frame (MCU rows / slice rows) */
+	unsigned int stripe_u0u1;	/* v1.2: units this DSP codes: first | end << 16 */
 
 	/* 0x040: written by the host */
 	unsigned int cmd;
@@ -153,7 +169,16 @@ struct hdxcam_ctl {
 	 */
 	unsigned int cfg_src_width;
 	unsigned int cfg_src_height;
-	unsigned int rsvd1[4];
+	/*
+	 * v1.2.  cfg_frame_bytes: VC-2, bytes per frame of the whole picture (headers included;
+	 * 0 = 90 Mb/s at the source rate).  cfg_vc2: HDXCAM_VC2() (0 = 32x16, depth 3).
+	 * cfg_stripe_count: 0 or 1 = the DSP codes the whole frame; N = the frame is split in N
+	 * horizontal stripes and this DSP codes stripe cfg_stripe_index (0..N-1).  Read at START.
+	 */
+	unsigned int cfg_frame_bytes;
+	unsigned int cfg_vc2;
+	unsigned int cfg_stripe_index;
+	unsigned int cfg_stripe_count;
 
 	/* 0x080: the buffer ring */
 	unsigned int q_head;		/* host: entries queued (free-running) */
